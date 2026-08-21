@@ -2,7 +2,7 @@
   "cublas_version": "13.0",
   "cuda_version": "13.0",
   "device_name": "NVIDIA Thor",
-  "kernel_build_id": "kb1-72b398f332ec581e84b8489c4d336ddf",
+  "kernel_build_id": "kb1-5c8c12913a9206958668d721742d5168",
   "records": [
     {
       "candidates": {
@@ -598,11 +598,14 @@
     },
     {
       "candidates": {
-        "cublaslt_best_ms": 0.8548778295516968,
+        "cublaslt_best_ms": 0.8278977274894714,
         "cublaslt_best_rank": 7,
-        "cublaslt_default_ms": 1.7307316064834595,
+        "cold_l2_candidate_ms": 0.847696,
+        "cold_l2_control_ms": 0.867232,
+        "cublaslt_custom_find_ms": 0.653878,
+        "cublaslt_default_ms": 1.535004734992981,
         "cublaslt_returned_algorithms": 8,
-        "vendor_ms": 1.6742826700210571
+        "vendor_ms": 1.4847786664962768
       },
       "key": {
         "activation_dtype": "bf16",
@@ -617,13 +620,13 @@
         "weight_dtype": "bf16",
         "workspace_limit": 18446744073709551615
       },
-      "milliseconds": 0.8548778295516968,
+      "milliseconds": 0.818528,
       "profiles": [
         "2v/t10/language.gate_up"
       ],
       "tactic": {
-        "backend": "cublaslt",
-        "id": 7
+        "backend": "cutlass_bf16_dual_geglu_m522",
+        "id": 0
       }
     },
     {
@@ -1276,11 +1279,13 @@
     },
     {
       "candidates": {
-        "cublaslt_best_ms": 1.0071284770965576,
-        "cublaslt_best_rank": 6,
-        "cublaslt_default_ms": 1.0141270160675049,
+        "cublaslt_best_ms": 1.0069695711135864,
+        "cublaslt_best_rank": 0,
+        "cublaslt_custom_find_control_ms": 0.83375,
+        "cublaslt_custom_find_ms": 0.811149,
+        "cublaslt_default_ms": 1.0069695711135864,
         "cublaslt_returned_algorithms": 8,
-        "vendor_ms": 1.0118655959765117
+        "vendor_ms": 1.0154367903868358
       },
       "key": {
         "activation_dtype": "bf16",
@@ -1295,13 +1300,13 @@
         "weight_dtype": "bf16",
         "workspace_limit": 18446744073709551615
       },
-      "milliseconds": 1.0071284770965576,
+      "milliseconds": 0.811149,
       "profiles": [
         "3v/t10/language.gate_up"
       ],
       "tactic": {
-        "backend": "cublaslt",
-        "id": 6
+        "backend": "cublaslt_custom",
+        "id": 18377904
       }
     },
     {
@@ -1396,11 +1401,11 @@
     },
     {
       "candidates": {
-        "cublaslt_best_ms": 0.9856223464012146,
+        "cublaslt_best_ms": 0.954319953918457,
         "cublaslt_best_rank": 6,
-        "cublaslt_default_ms": 0.9941631555557251,
+        "cublaslt_default_ms": 0.9577428102493286,
         "cublaslt_returned_algorithms": 8,
-        "vendor_ms": 1.0001215934753418
+        "vendor_ms": 0.939004800717036
       },
       "key": {
         "activation_dtype": "bf16",
@@ -1415,13 +1420,13 @@
         "weight_dtype": "bf16",
         "workspace_limit": 18446744073709551615
       },
-      "milliseconds": 0.9856223464012146,
+      "milliseconds": 1.04176,
       "profiles": [
         "3v/t21/language.gate_up"
       ],
       "tactic": {
-        "backend": "cublaslt",
-        "id": 6
+        "backend": "cublaslt_custom_split_serial",
+        "id": 18377904
       }
     },
     {
