@@ -46,4 +46,3 @@ target-p92i/
 # per device and never belong in the tree.
 /crates/*/configs/tuning/**/*.recipe
 /crates/*/configs/tuning/**/*.recipe.*.tmp
-target-new/
