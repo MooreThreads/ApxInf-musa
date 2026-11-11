@@ -22,6 +22,8 @@ pub mod gemm;
 pub mod norm;
 pub mod preprocess;
 pub mod quantization;
+#[cfg(apxinf_musa_available)]
+pub mod qwen38;
 pub mod rope;
 #[cfg(test)]
 pub(crate) mod test_support;
