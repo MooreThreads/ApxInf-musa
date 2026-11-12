@@ -31,6 +31,8 @@ pub mod metal_qwen3;
 pub mod musa_gr00t;
 #[cfg(feature = "musa")]
 pub mod musa_pi05;
+#[cfg(feature = "musa")]
+pub mod musa_qwen38;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
