@@ -228,11 +228,16 @@ impl LoadedModel {
     }
 
     pub fn prepare_images(
-        &self, tokens: &[u32], images: &[crate::vision_preprocess::DecodedImage], limit: usize,
+        &self,
+        tokens: &[u32],
+        images: &[crate::vision_preprocess::DecodedImage],
+        limit: usize,
     ) -> Result<crate::vision_preprocess::PreparedVision> {
         match self {
             Self::Text { model, .. } => model.prepare_images(tokens, images, limit),
-            _ => Err(Error::Other("decoded image generation needs a text runtime".into())),
+            _ => Err(Error::Other(
+                "decoded image generation needs a text runtime".into(),
+            )),
         }
     }
 
@@ -577,6 +582,15 @@ impl AutoModel {
             ));
         }
 
+        if matches!(
+            model_name,
+            "gr00t" | "gr00t_n1_7" | "Gr00tN1d7" | "gr00t-musa"
+        ) {
+            #[cfg(feature = "musa")]
+            if matches!(device, Device::Musa(_)) {
+                return crate::musa_gr00t::load(path, device, options);
+            }
+        }
         // On Metal, fall through to the registered `metal_d3` port, which
         // `metal_registry_name` resolves from the detected `d3` name.
         if matches!(model_name, "d3" | "d3-cuda") && !matches!(device, Device::Metal(_)) {
@@ -604,16 +618,17 @@ impl AutoModel {
             #[cfg(feature = "cuda")]
             return crate::cuda_minimax_h3_image::load::load_with_cuda_new(path, device, options);
             #[cfg(not(feature = "cuda"))]
-            return Err(Error::Other("MiniMax-H3-Image requires CUDA support".into()));
+            return Err(Error::Other(
+                "MiniMax-H3-Image requires CUDA support".into(),
+            ));
         }
 
         register_builtin_models();
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            // A family that brings a MUSA port registers `<family>-musa`, the
-            // same way a CUDA or HIP family registers its own suffix. None does
-            // yet: PI0.5 resolves through its seam above.
+            // No family registers a `<family>-musa` suffix yet; PI0.5 and
+            // GR00T resolve through the seams above.
             Device::Musa(_) => Some("musa"),
             // Metal owns its own admission below; CPU has no registry suffix.
             Device::Metal(_) | Device::Cpu => None,
@@ -1151,11 +1166,7 @@ mod tests {
     #[test]
     fn gr00t_hip_resolves_from_config_json_through_the_registry() {
         let path = temporary_directory("gr00t-hip-routing");
-        std::fs::write(
-            path.join("config.json"),
-            r#"{"model_type": "Gr00tN1d7"}"#,
-        )
-        .unwrap();
+        std::fs::write(path.join("config.json"), r#"{"model_type": "Gr00tN1d7"}"#).unwrap();
         assert_eq!(
             AutoModel::detect_model_name(&path).unwrap(),
             "Gr00tN1d7",
