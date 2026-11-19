@@ -28,6 +28,7 @@ pub(crate) mod ffi;
 mod graph;
 pub mod kernels;
 pub mod mttx;
+pub mod native_gdn;
 pub mod ops;
 pub mod sampling;
 pub mod stream;
