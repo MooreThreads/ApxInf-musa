@@ -51,6 +51,8 @@ hip = ["dep:apxinf-hip", "apxinf-model/hip"]
 # separate feature so a deployment that never profiles does not link them.
 musa = ["dep:apxinf-musa", "apxinf-model/musa"]
 musa-mttx = ["musa", "apxinf-musa/mttx"]
+# TileLang-generated operators (apxinf-musa's `tilelang` feature).
+musa-tilelang = ["musa", "apxinf-musa/tilelang"]
 # Optional CPU GEMM acceleration. Requires an installed OpenBLAS library.
 # May be combined with GPU features; OpenBLAS only affects the CPU backend.
 openblas = ["apxinf-cpu/openblas"]
