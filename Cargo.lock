@@ -220,6 +220,7 @@ dependencies = [
  "apxinf-core",
  "bytemuck",
  "half",
+ "libc",
  "serde",
  "serde_json",
 ]

@@ -70,10 +70,14 @@ namespace {
 // destroyed capture stream, which is what made capture unusable before. The map
 // is the whole state — a handle is looked up and used within the call, so
 // nothing has to remember "the current one".
-thread_local std::map<std::pair<int, musaStream_t>, mublasHandle_t> g_handles;
+struct HandleState {
+  mublasHandle_t handle;
+  bool split_rows;
+};
+thread_local std::map<std::pair<int, musaStream_t>, HandleState> g_handles;
 
 // Returns the handle bound to `stream`, or nullptr with `*status` set.
-mublasHandle_t initialize(musaStream_t stream, int* status) {
+mublasHandle_t initialize(musaStream_t stream, int* status, bool* split_rows = nullptr) {
   const int device = apxinf_adapters::stream_device(stream);
   if (device < 0) {
     // Status 1 — "handle not initialized, invalid or null". 5.1 declares both
@@ -87,6 +91,11 @@ mublasHandle_t initialize(musaStream_t stream, int* status) {
   const auto key = std::make_pair(device, stream);
   auto found = g_handles.find(key);
   if (found == g_handles.end()) {
+    musaDeviceProp properties{};
+    if (musaGetDeviceProperties(&properties, device) != musaSuccess) {
+      *status = MUBLAS_STATUS_INVALID_HANDLE;
+      return nullptr;
+    }
     mublasHandle_t handle = nullptr;
     *status = mublasCreate(&handle);
     if (*status != MUBLAS_STATUS_SUCCESS) return nullptr;
@@ -95,10 +104,12 @@ mublasHandle_t initialize(musaStream_t stream, int* status) {
       mublasDestroy(handle);
       return nullptr;
     }
-    found = g_handles.emplace(key, handle).first;
+    found = g_handles.emplace(key, HandleState{
+        handle, properties.major == 2 && properties.minor == 2}).first;
   }
+  if (split_rows != nullptr) *split_rows = found->second.split_rows;
   *status = MUBLAS_STATUS_SUCCESS;
-  return found->second;
+  return found->second.handle;
 }
 
 }  // namespace
@@ -106,7 +117,7 @@ mublasHandle_t initialize(musaStream_t stream, int* status) {
 extern "C" void apxinf_musa_mublas_release_stream(musaStream_t stream) {
   for (auto it = g_handles.begin(); it != g_handles.end();) {
     if (it->first.second == stream) {
-      mublasDestroy(it->second);
+      mublasDestroy(it->second.handle);
       it = g_handles.erase(it);
     } else ++it;
   }
@@ -123,7 +134,8 @@ extern "C" int apxinf_musa_bf16_gemm(const void* activation, const void* weight,
     return MUBLAS_STATUS_INVALID_VALUE;
   }
   int status = MUBLAS_STATUS_SUCCESS;
-  mublasHandle_t g_handle = initialize(stream, &status);
+  bool split_rows = false;
+  mublasHandle_t g_handle = initialize(stream, &status, &split_rows);
   if (g_handle == nullptr) return status;
   // No `mublasSetStream` here: `initialize` only returns a handle already bound
   // to this stream, because that is the key it is stored under.
@@ -152,7 +164,9 @@ extern "C" int apxinf_musa_bf16_gemm(const void* activation, const void* weight,
   constexpr int kTileRows = 256;
   constexpr int kSplitMinColumns = 8192;
   const int padded_rows = ((m + kTileRows - 1) / kTileRows) * kTileRows;
-  if (padded_rows != m && n >= kSplitMinColumns && m > kTileRows) {
+  // This padding tradeoff was measured on MP22. MP31's 10k projections are
+  // faster as one GEMM; splitting also adds a second launch and weight read.
+  if (split_rows && padded_rows != m && n >= kSplitMinColumns && m > kTileRows) {
     const int whole_rows = (m / kTileRows) * kTileRows;
     int status = mublasGemmEx(g_handle, MUBLAS_OP_N, MUBLAS_OP_N, n, whole_rows, k,
                               &alpha, weight, MUSA_R_16BF, n, activation,
@@ -173,6 +187,71 @@ extern "C" int apxinf_musa_bf16_gemm(const void* activation, const void* weight,
 
   return mublasGemmEx(g_handle, MUBLAS_OP_N, MUBLAS_OP_N, n, m, k, &alpha,
                       weight, MUSA_R_16BF, n,        // lda
+                      activation, MUSA_R_16BF, k,    // ldb
+                      &beta, output, MUSA_R_16BF, n,  // ldc
+                      MUBLAS_COMPUTE_32F, MUBLAS_GEMM_DEFAULT);
+}
+extern "C" int apxinf_musa_bf16_gemm_nt(const void* activation, const void* weight,
+                                     void* output, int m, int n, int k,
+                                     float alpha, musaStream_t stream) {
+  if (activation == nullptr || weight == nullptr || output == nullptr ||
+      m <= 0 || n <= 0 || k <= 0) {
+    return MUBLAS_STATUS_INVALID_VALUE;
+  }
+  int status = MUBLAS_STATUS_SUCCESS;
+  bool split_rows = false;
+  mublasHandle_t g_handle = initialize(stream, &status, &split_rows);
+  if (g_handle == nullptr) return status;
+  // No `mublasSetStream` here: `initialize` only returns a handle already bound
+  // to this stream, because that is the key it is stored under.
+
+  // `alpha` and `beta` are host-stack locals read during the call: the default
+  // pointer mode is host. Switching to device pointer mode would silently
+  // break that.
+  const float beta = 0.0f;
+
+  // Rows not on a 256 boundary are padded, and on M=522 that padding is a third
+  // of the last tile. `msplit_probe.mu` measures what recovering it is worth:
+  // `m x k x n = 522 x 2048 x 32768` runs 11.52 ms as one call and 9.91 as
+  // 512 + 10 (a full two tiles plus a narrow remainder), which is 27 ms a pass
+  // over its 17 calls. But the same split *loses* on `m x k x n = 522 x 16384 x
+  // 2048` (4.89 -> 5.87) and
+  // on the 2048-column shapes, because the narrow call re-reads the whole
+  // weight and its grid is only `N / 256` blocks -- 128 blocks read 134 MB in
+  // ~3 ms, 8 blocks read 67 MB in ~8.6 ms (`weight_read_bw.mu` measures that
+  // block-count curve: 8 blocks 7.8 GB/s, 32 blocks 26.8, 256 blocks 53.8).
+  //
+  // So the split is taken only where the remainder's grid is wide enough to
+  // carry its own weight read. `kSplitMinColumns` is where the measured curve
+  // crosses the threshold that makes the trade positive: at 128 blocks the
+  // remainder pass costs about `weight / 45 GB/s` against a padding saving of
+  // `pad * 2 * K * N / 8.55 TFLOPS`, and that is only a win for N this wide.
+  constexpr int kTileRows = 256;
+  constexpr int kSplitMinColumns = 8192;
+  const int padded_rows = ((m + kTileRows - 1) / kTileRows) * kTileRows;
+  // This padding tradeoff was measured on MP22. MP31's 10k projections are
+  // faster as one GEMM; splitting also adds a second launch and weight read.
+  if (split_rows && padded_rows != m && n >= kSplitMinColumns && m > kTileRows) {
+    const int whole_rows = (m / kTileRows) * kTileRows;
+    int status = mublasGemmEx(g_handle, MUBLAS_OP_T, MUBLAS_OP_N, n, whole_rows, k,
+                              &alpha, weight, MUSA_R_16BF, k, activation,
+                              MUSA_R_16BF, k, &beta, output, MUSA_R_16BF, n,
+                              MUBLAS_COMPUTE_32F, MUBLAS_GEMM_DEFAULT);
+    if (status != MUBLAS_STATUS_SUCCESS) return status;
+    // The remainder's rows start where the whole tiles ended, in both operands
+    // and in the output. Row-major, so that is a row offset times the row
+    // stride of each.
+    const char* tail_activation =
+        static_cast<const char*>(activation) + static_cast<size_t>(whole_rows) * k * 2;
+    char* tail_output = static_cast<char*>(output) + static_cast<size_t>(whole_rows) * n * 2;
+    return mublasGemmEx(g_handle, MUBLAS_OP_T, MUBLAS_OP_N, n, m - whole_rows, k,
+                        &alpha, weight, MUSA_R_16BF, k, tail_activation,
+                        MUSA_R_16BF, k, &beta, tail_output, MUSA_R_16BF, n,
+                        MUBLAS_COMPUTE_32F, MUBLAS_GEMM_DEFAULT);
+  }
+
+  return mublasGemmEx(g_handle, MUBLAS_OP_T, MUBLAS_OP_N, n, m, k, &alpha,
+                      weight, MUSA_R_16BF, k,        // lda
                       activation, MUSA_R_16BF, k,    // ldb
                       &beta, output, MUSA_R_16BF, n,  // ldc
                       MUBLAS_COMPUTE_32F, MUBLAS_GEMM_DEFAULT);

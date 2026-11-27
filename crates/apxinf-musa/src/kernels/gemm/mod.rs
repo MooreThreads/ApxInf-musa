@@ -27,7 +27,7 @@ mod tilelang;
 
 pub use assembly::{prepare_bf16_nn_weight, prepare_bf16_nt_weight};
 
-pub use bf16::{
+pub use bf16::{gemm_bf16_nt_into,
     gemm_bf16 as bf16, gemm_bf16_geglu_fused as bf16_geglu_fused, gemm_bf16_into,
     gemm_bf16_into_with,
 };

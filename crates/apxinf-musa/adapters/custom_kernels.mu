@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 // Stable C ABI and launch configuration for the custom MUSA operators.
 //
 // The pattern is `crates/apxinf-cuda/adapters/custom_kernels.cu`'s: the device
@@ -2178,6 +2180,15 @@ extern "C" musaError_t apxinf_musa_qwen38_gdn_recurrent_step(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_qwen38_mate_step(
+    void* state, const void* q, const void* k, const void* v,
+    const void* a_log, const void* a, const void* dt_bias, const void* b,
+    void* out, int v_heads, int k_heads, int v_dim, int k_dim, musaStream_t stream) {
+  if (!state || !q || !k || !v || !a_log || !a || !dt_bias || !b || !out) return musaErrorInvalidValue;
+  qwen38_gdn_mate_step_kernel<<<v_heads, v_dim, 0, stream>>>(static_cast<float*>(state), static_cast<const __mt_bfloat16*>(q), static_cast<const __mt_bfloat16*>(k), static_cast<const __mt_bfloat16*>(v), static_cast<const float*>(a_log), static_cast<const __mt_bfloat16*>(a), static_cast<const float*>(dt_bias), static_cast<const __mt_bfloat16*>(b), static_cast<__mt_bfloat16*>(out), v_heads, k_heads, v_dim, k_dim);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_qwen38_gdn_decay_beta_step(
     const void* a, const void* b, const void* a_log, const void* dt_bias,
     void* decay, void* beta, int heads, musaStream_t stream) {
@@ -2201,11 +2212,55 @@ extern "C" musaError_t apxinf_musa_qwen38_gdn_decay_beta_sequence(
     return musaErrorInvalidValue;
   }
   const int64_t count = static_cast<int64_t>(tokens) * heads;
-  qwen38_gdn_decay_beta_sequence_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+  qwen38_gdn_decay_beta_sequence_kernel<true><<<elementwise_grid(count), kThreads, 0, stream>>>(
       static_cast<const __mt_bfloat16*>(a), static_cast<const __mt_bfloat16*>(b),
       static_cast<const __mt_bfloat16*>(a_log),
       static_cast<const __mt_bfloat16*>(dt_bias), static_cast<float*>(decay),
-      static_cast<float*>(beta), tokens, heads);
+      static_cast<float*>(beta), tokens, heads, heads);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_decay_beta_packed_sequence(
+    const void* ab, const void* a_log, const void* dt_bias,
+    void* decay, void* beta, int tokens, int heads, musaStream_t stream) {
+  if (!ab || !a_log || !dt_bias || !decay || !beta || tokens <= 0 ||
+      heads <= 0 || heads > 1073741823) return musaErrorInvalidValue;
+  const auto* a = static_cast<const __mt_bfloat16*>(ab);
+  const int64_t count = static_cast<int64_t>(tokens) * heads;
+  qwen38_gdn_decay_beta_sequence_kernel<true><<<elementwise_grid(count), kThreads, 0, stream>>>(
+      a, a + heads, static_cast<const __mt_bfloat16*>(a_log),
+      static_cast<const __mt_bfloat16*>(dt_bias), static_cast<float*>(decay),
+      static_cast<float*>(beta), tokens, heads, 2 * heads);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_decay_beta_sequence_fp32(
+    const void* a, const void* b, const void* a_log, const void* dt_bias,
+    void* decay, void* beta, int tokens, int heads, musaStream_t stream) {
+  if (a == nullptr || b == nullptr || a_log == nullptr || dt_bias == nullptr ||
+      decay == nullptr || beta == nullptr || tokens <= 0 || heads <= 0) {
+    return musaErrorInvalidValue;
+  }
+  const int64_t count = static_cast<int64_t>(tokens) * heads;
+  qwen38_gdn_decay_beta_sequence_kernel<false><<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(a), static_cast<const __mt_bfloat16*>(b),
+      static_cast<const __mt_bfloat16*>(a_log),
+      static_cast<const __mt_bfloat16*>(dt_bias), static_cast<float*>(decay),
+      static_cast<float*>(beta), tokens, heads, heads);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_decay_beta_packed_sequence_fp32(
+    const void* ab, const void* a_log, const void* dt_bias,
+    void* decay, void* beta, int tokens, int heads, musaStream_t stream) {
+  if (!ab || !a_log || !dt_bias || !decay || !beta || tokens <= 0 ||
+      heads <= 0 || heads > 1073741823) return musaErrorInvalidValue;
+  const auto* a = static_cast<const __mt_bfloat16*>(ab);
+  const int64_t count = static_cast<int64_t>(tokens) * heads;
+  qwen38_gdn_decay_beta_sequence_kernel<false><<<elementwise_grid(count), kThreads, 0, stream>>>(
+      a, a + heads, static_cast<const __mt_bfloat16*>(a_log),
+      static_cast<const __mt_bfloat16*>(dt_bias), static_cast<float*>(decay),
+      static_cast<float*>(beta), tokens, heads, 2 * heads);
   return musaGetLastError();
 }
 
@@ -2236,14 +2291,15 @@ extern "C" musaError_t apxinf_musa_qwen38_gdn_causal_conv_step(
       channels, width);
   return musaGetLastError();
 }
-
 extern "C" musaError_t apxinf_musa_qwen38_gdn_l2_normalize_heads(
     void* data, int heads, int head_dim, float eps, musaStream_t stream) {
   if (data == nullptr || heads <= 0 || head_dim <= 0 || head_dim > 1024) {
     return musaErrorInvalidValue;
   }
   const int threads = head_dim < kThreads ? head_dim : kThreads;
-  qwen38_gdn_l2_normalize_heads_kernel<<<heads, threads, 0, stream>>>(
+  if(head_dim==128) {
+    qwen38_gdn_l2_warp_kernel<<<(heads+7)/8,256,0,stream>>>(static_cast<__mt_bfloat16*>(data),heads,eps);
+  } else qwen38_gdn_l2_normalize_heads_kernel<<<heads, threads, 0, stream>>>(
       static_cast<__mt_bfloat16*>(data), heads, head_dim, eps);
   return musaGetLastError();
 }
@@ -2267,7 +2323,10 @@ extern "C" musaError_t apxinf_musa_qwen38_split_query_and_gate(
     return musaErrorInvalidValue;
   }
   const int64_t count = static_cast<int64_t>(rows) * cols;
-  qwen38_split_query_and_gate_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+  if(cols==256&&rows<=2147483647LL) {
+    qwen38_split_query_gate_256_kernel<<<static_cast<unsigned int>(rows),256,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(fused),static_cast<__mt_bfloat16*>(q),static_cast<__mt_bfloat16*>(gate));
+  } else qwen38_split_query_and_gate_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
       static_cast<const __mt_bfloat16*>(fused), static_cast<__mt_bfloat16*>(q),
       static_cast<__mt_bfloat16*>(gate), rows, cols);
   return musaGetLastError();
@@ -2301,16 +2360,219 @@ extern "C" musaError_t apxinf_musa_qwen38_rope(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_vllm_gemma_rms(const void*,const void*,void*,int,int,float,musaStream_t);
 extern "C" musaError_t apxinf_musa_qwen38_offset_rms(const void* x,const void* w,
  void* out,int rows,int cols,float eps,musaStream_t stream) {
+ static thread_local const bool use_vllm = [] {
+  const char* mode = std::getenv("APXINF_MUSA_REFERENCE_RMS");
+  return mode && std::strcmp(mode, "vllm") == 0;
+ }();
+ if (use_vllm) return apxinf_musa_vllm_gemma_rms(x,w,out,rows,cols,eps,stream);
  if(!x||!w||!out||rows<=0||cols<=0||!std::isfinite(eps)||eps<=0) return musaErrorInvalidValue;
- qwen38_offset_rms_kernel<<<rows,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<__mt_bfloat16*>(out),cols,eps);
+ if(cols==128||cols==256) {
+  qwen38_rms_warp_kernel<false><<<(rows+7)/8,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),nullptr,static_cast<__mt_bfloat16*>(out),rows,cols,eps);
+ } else if(cols==5120) {
+  qwen38_offset_rms_cached_kernel<5120><<<rows,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<__mt_bfloat16*>(out),rows,eps);
+ } else qwen38_offset_rms_kernel<<<rows,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<__mt_bfloat16*>(out),cols,eps);
  return musaGetLastError();
 }
 
 extern "C" musaError_t apxinf_musa_qwen38_gated_rms(const void* x,const void* w,
  const void* z,void* out,int rows,int cols,float eps,musaStream_t stream) {
  if(!x||!w||!z||!out||rows<=0||cols<=0||!std::isfinite(eps)||eps<=0) return musaErrorInvalidValue;
- qwen38_gated_rms_kernel<<<rows,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<const __mt_bfloat16*>(z),static_cast<__mt_bfloat16*>(out),cols,eps);
+ if(cols==128||cols==256) {
+  qwen38_rms_warp_kernel<true><<<(rows+7)/8,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<const __mt_bfloat16*>(z),static_cast<__mt_bfloat16*>(out),rows,cols,eps);
+ } else qwen38_gated_rms_kernel<<<rows,256,0,stream>>>(static_cast<const __mt_bfloat16*>(x),static_cast<const __mt_bfloat16*>(w),static_cast<const __mt_bfloat16*>(z),static_cast<__mt_bfloat16*>(out),cols,eps);
+ return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_swiglu_rounded_bf16(
+    const void* input, void* output, int rows, int cols, musaStream_t stream) {
+  if (!input || !output || rows <= 0 || cols <= 0) return musaErrorInvalidValue;
+  const long long count = static_cast<long long>(rows) * cols;
+  const long long blocks = (count + 255) / 256;
+  if (blocks > 2147483647LL) return musaErrorInvalidValue;
+  if(cols%8==0 && count>=65536 && ((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(output))&15)==0) {
+    qwen38_swiglu_packed_vec8_bf16_kernel<<<static_cast<unsigned int>((count/8+255)/256),256,0,stream>>>(
+        static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(output),count/8,cols);
+    return musaGetLastError();
+  }
+  qwen38_swiglu_rounded_bf16_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(input) + cols,
+      static_cast<__mt_bfloat16*>(output), rows, cols, 2LL * cols);
+  return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_swiglu_f32_bf16(
+    const void* input, void* output, int rows, int cols, musaStream_t stream) {
+  if (!input || !output || rows <= 0 || cols <= 0) return musaErrorInvalidValue;
+  const long long count = static_cast<long long>(rows) * cols;
+  const long long blocks = (count + 255) / 256;
+  if (blocks > 2147483647LL) return musaErrorInvalidValue;
+  if(cols%8==0 && count>=65536 && ((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(output))&15)==0) {
+    qwen38_swiglu_packed_vec8_bf16_kernel<true><<<static_cast<unsigned int>((count/8+255)/256),256,0,stream>>>(
+        static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(output),count/8,cols);
+    return musaGetLastError();
+  }
+  qwen38_swiglu_rounded_bf16_kernel<true><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(input) + cols,
+      static_cast<__mt_bfloat16*>(output), rows, cols, 2LL * cols);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_swiglu_separate_bf16(
+    const void* gate, const void* up, void* output, int rows, int cols, musaStream_t stream) {
+  if (!gate || !up || !output || rows <= 0 || cols <= 0) return musaErrorInvalidValue;
+  const long long count=static_cast<long long>(rows)*cols;
+  const bool aligned=((reinterpret_cast<uintptr_t>(gate)|reinterpret_cast<uintptr_t>(up)|reinterpret_cast<uintptr_t>(output))&15)==0;
+  if(count>=65536 && count%8==0 && aligned) {
+    const long long vectors=count/8, blocks=(vectors+255)/256;
+    if(blocks>2147483647LL)return musaErrorInvalidValue;
+    qwen38_swiglu_vec8_bf16_kernel<<<static_cast<unsigned int>(blocks),256,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(gate),static_cast<const __mt_bfloat16*>(up),
+      static_cast<__mt_bfloat16*>(output),vectors);
+    return musaGetLastError();
+  }
+  const long long blocks = (count + 255) / 256;
+  if (blocks > 2147483647LL) return musaErrorInvalidValue;
+  qwen38_swiglu_flat_bf16_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(gate), static_cast<const __mt_bfloat16*>(up),
+      static_cast<__mt_bfloat16*>(output), static_cast<long long>(rows)*cols);
+  return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_swiglu_separate_f32_bf16(
+    const void* gate, const void* up, void* output, int rows, int cols, musaStream_t stream) {
+  if (!gate || !up || !output || rows <= 0 || cols <= 0) return musaErrorInvalidValue;
+  const long long count=static_cast<long long>(rows)*cols;
+  const bool aligned=((reinterpret_cast<uintptr_t>(gate)|reinterpret_cast<uintptr_t>(up)|reinterpret_cast<uintptr_t>(output))&15)==0;
+  if(count>=65536 && count%8==0 && aligned) {
+    const long long vectors=count/8, blocks=(vectors+255)/256;
+    if(blocks>2147483647LL)return musaErrorInvalidValue;
+    qwen38_swiglu_vec8_bf16_kernel<true><<<static_cast<unsigned int>(blocks),256,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(gate),static_cast<const __mt_bfloat16*>(up),
+      static_cast<__mt_bfloat16*>(output),vectors);
+    return musaGetLastError();
+  }
+  const long long blocks = (count + 255) / 256;
+  if (blocks > 2147483647LL) return musaErrorInvalidValue;
+  qwen38_swiglu_flat_bf16_kernel<true><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(gate), static_cast<const __mt_bfloat16*>(up),
+      static_cast<__mt_bfloat16*>(output), static_cast<long long>(rows)*cols);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_conv_chunk(
+    const void* input, const void* weight, void* window, void* output,
+    int tokens, int channels, int width, musaStream_t stream) {
+  if (!input || !weight || !window || !output || tokens <= 0 || channels <= 0 || width <= 0 || width > 8)
+    return musaErrorInvalidValue;
+  const bool wide_aligned=((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(weight)|reinterpret_cast<uintptr_t>(output))&15)==0;
+  if(width==4&&tokens>=64&&tokens<=262140&&channels%8==0&&channels<=262144&&wide_aligned) {
+    qwen38_gdn_conv_chunk4_vec8_kernel<false><<<dim3((channels/8+127)/128,(tokens+7)/8),128,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),
+      static_cast<const float*>(window),static_cast<__mt_bfloat16*>(output),tokens,channels,nullptr,nullptr,nullptr,0.f);
+  } else if(width==4&&tokens<=262140) {
+    qwen38_gdn_conv_chunk4_tiled_kernel<<<dim3((channels+kThreads-1)/kThreads,(tokens+3)/4),kThreads,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),
+      static_cast<const float*>(window),static_cast<__mt_bfloat16*>(output),tokens,channels);
+  } else qwen38_gdn_conv_chunk_kernel<<<elementwise_grid((long long)tokens*channels),kThreads,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(weight),
+      static_cast<const float*>(window), static_cast<__mt_bfloat16*>(output),tokens,channels,width);
+  auto status = musaGetLastError();
+  if (status != musaSuccess) return status;
+  qwen38_gdn_conv_chunk_state_kernel<<<elementwise_grid(channels),kThreads,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input),static_cast<float*>(window),tokens,channels,width);
+  return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_gdn_conv_split_normalize(
+ const void* input,const void* weight,void* window,void* q,void* k,void* v,
+ int tokens,float eps,musaStream_t stream) {
+ if(!input||!weight||!window||!q||!k||!v||tokens<=0||tokens>262144||!std::isfinite(eps)||eps<=0.f) return musaErrorInvalidValue;
+ if((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(weight)|reinterpret_cast<uintptr_t>(q)|reinterpret_cast<uintptr_t>(k)|reinterpret_cast<uintptr_t>(v))&15) return musaErrorInvalidValue;
+ qwen38_gdn_conv_chunk4_vec8_kernel<true><<<dim3(10,(tokens+7)/8),128,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),
+  static_cast<const float*>(window),nullptr,tokens,10240,static_cast<__mt_bfloat16*>(q),
+  static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v),eps);
+ auto status=musaGetLastError();if(status!=musaSuccess)return status;
+ qwen38_gdn_conv_chunk_state_kernel<<<elementwise_grid(10240),kThreads,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<float*>(window),tokens,10240,4);
+ return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_gdn_conv_split_normalize_mate(
+ const void* input,const void* weight,void* window,void* q,void* k,void* v,
+ int tokens,float eps,musaStream_t stream) {
+ if(!input||!weight||!window||!q||!k||!v||tokens<=0||tokens>262144||!std::isfinite(eps)||eps<=0.f) return musaErrorInvalidValue;
+ if((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(weight)|reinterpret_cast<uintptr_t>(q)|reinterpret_cast<uintptr_t>(k)|reinterpret_cast<uintptr_t>(v))&15) return musaErrorInvalidValue;
+ qwen38_gdn_conv_chunk4_vec8_kernel<true,true><<<dim3(10,(tokens+7)/8),128,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),
+  static_cast<const float*>(window),nullptr,tokens,10240,static_cast<__mt_bfloat16*>(q),
+  static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v),eps);
+ auto status=musaGetLastError();if(status!=musaSuccess)return status;
+ qwen38_gdn_conv_chunk_state_kernel<<<elementwise_grid(10240),kThreads,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<float*>(window),tokens,10240,4);
+ return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_gdn_conv_split_normalize_vllm(
+ const void* input,const void* weight,void* window,void* q,void* k,void* v,
+ int tokens,float eps,musaStream_t stream) {
+ if(!input||!weight||!window||!q||!k||!v||tokens<=0||tokens>262144||!std::isfinite(eps)||eps<=0.f) return musaErrorInvalidValue;
+ if((reinterpret_cast<uintptr_t>(input)|reinterpret_cast<uintptr_t>(weight)|reinterpret_cast<uintptr_t>(q)|reinterpret_cast<uintptr_t>(k)|reinterpret_cast<uintptr_t>(v))&15) return musaErrorInvalidValue;
+ qwen38_gdn_conv_chunk4_vec8_kernel<true,true,true><<<dim3(10,(tokens+7)/8),128,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),
+  static_cast<const float*>(window),nullptr,tokens,10240,static_cast<__mt_bfloat16*>(q),
+  static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v),eps);
+ auto status=musaGetLastError();if(status!=musaSuccess)return status;
+ qwen38_gdn_conv_chunk_state_kernel<<<elementwise_grid(10240),kThreads,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<float*>(window),tokens,10240,4);
+ return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_qwen38_gdn_split_sequence(
+    const void* input, void* q, void* k, void* v, int tokens, musaStream_t stream) {
+  if (!input || !q || !k || !v || tokens <= 0) return musaErrorInvalidValue;
+  if(tokens<=65535) {
+    qwen38_gdn_split_sequence_tiled_kernel<<<dim3(40,tokens),256,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(q),
+      static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v));
+  } else qwen38_gdn_split_sequence_kernel<<<elementwise_grid((long long)tokens*10240),kThreads,0,stream>>>(
+      static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(q),
+      static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v),tokens);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_split_normalize_sequence(
+ const void* input,void* q,void* k,void* v,int tokens,float eps,musaStream_t stream) {
+ if(!input||!q||!k||!v||tokens<=0||tokens>2147483647/4||!std::isfinite(eps)||eps<=0)return musaErrorInvalidValue;
+ qwen38_gdn_split_normalize_sequence_kernel<<<tokens*4,256,0,stream>>>(
+  static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(q),
+  static_cast<__mt_bfloat16*>(k),static_cast<__mt_bfloat16*>(v),tokens,eps);
+ return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_positions(void* out, int start,int tokens,musaStream_t stream) {
+ if(!out||start<0||tokens<=0||start>2147483647-tokens) return musaErrorInvalidValue;
+ qwen38_positions_kernel<<<(tokens+255)/256,256,0,stream>>>(
+   static_cast<int*>(out),start,tokens);
+ return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_gdn_l2_mate(void* data,int rows,float eps,musaStream_t stream) {
+ if(!data||rows<=0||!std::isfinite(eps)||eps<=0.f)return musaErrorInvalidValue;
+ qwen38_gdn_l2_mate_kernel<<<(rows+31)/32,128,0,stream>>>(static_cast<__mt_bfloat16*>(data),rows,eps);
+ return musaGetLastError();
+}
+
+__global__ void qwen38_split_projection_kernel(const __mt_bfloat16* input,__mt_bfloat16* left,__mt_bfloat16* right,int rows,int l,int r) {
+ const int i=blockIdx.x*blockDim.x+threadIdx.x,total=rows*(l+r);
+ if(i<total){const int row=i/(l+r),col=i%(l+r);if(col<l)left[row*l+col]=input[i];else right[row*r+col-l]=input[i];}
+}
+extern "C" musaError_t apxinf_musa_qwen38_split_projection(const void* input,void* left,void* right,int rows,int l,int r,musaStream_t stream) {
+ if(!input||!left||!right||rows<=0||l<=0||r<=0||static_cast<int64_t>(rows)*(static_cast<int64_t>(l)+r)>INT_MAX)return musaErrorInvalidValue;
+ qwen38_split_projection_kernel<<<(rows*(l+r)+255)/256,256,0,stream>>>(static_cast<const __mt_bfloat16*>(input),static_cast<__mt_bfloat16*>(left),static_cast<__mt_bfloat16*>(right),rows,l,r);
+ return musaGetLastError();
+}
+
+// Default vLLM Triton decode rounds BF16 products before FP32 accumulation.
+extern "C" musaError_t apxinf_musa_qwen38_gdn_causal_conv_step_vllm(void* window,const void* input,const void* weight,void* out,int channels,int width,musaStream_t stream) {
+ if(!window||!input||!weight||!out||channels<=0||width<=0||width>8)return musaErrorInvalidValue;
+ qwen38_gdn_causal_conv_step_kernel<true,true><<<elementwise_grid(channels),kThreads,0,stream>>>(static_cast<float*>(window),static_cast<const __mt_bfloat16*>(input),static_cast<const __mt_bfloat16*>(weight),static_cast<__mt_bfloat16*>(out),channels,width);
  return musaGetLastError();
 }

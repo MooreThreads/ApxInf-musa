@@ -86,10 +86,10 @@ struct Matmul {
   md::Tensor a, w, y;
   md::MatMul operation;
   Scratch scratch;
-  Matmul(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+  Matmul(int m,int n,int k,musaStream_t stream,bool nt=false) : scratch(stream) {
     for(auto p:{&a,&w,&y}) check(p->SetType(md::Tensor::Type::BFLOAT16));
-    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n})); check(y.SetNdInfo({m,n}));
-    check(operation.SetTranspose(false,false));
+    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({nt?n:k,nt?k:n})); check(y.SetNdInfo({m,n}));
+    check(operation.SetTranspose(false,nt));
     check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
     check(operation.SetAlpha(1)); check(operation.SetBeta(0));
     check(operation.SetDeterministic(true));
@@ -134,6 +134,21 @@ struct MatmulFp8Bias {
     check(operation.SetDeterministic(true));
   }
 };
+// One-row tactic with two independent 48-column groups. Qualified at K=5120.
+struct PairedNarrowMatmul {
+ md::Tensor a,w,y;
+ md::BatchMatMul operation;
+ Scratch scratch;
+ PairedNarrowMatmul(int k,musaStream_t stream):scratch(stream) {
+  for(auto* t:{&a,&w,&y})check(t->SetType(md::Tensor::Type::BFLOAT16));
+  check(a.SetNdInfo({1,1,k},{0,k,1}));
+  check(w.SetNdInfo({2,k,48},{48,96,1}));
+  check(y.SetNdInfo({2,1,48},{48,96,1}));
+  check(operation.SetComputeMode(md::BatchMatMul::ComputeMode::TENSOR));
+  check(operation.SetTranspose(false,false));
+ }
+};
+
 struct Flash {
   md::Tensor q,k,v,y,lse,mask,dropout;
   md::ScaledDotProductAttention operation;
@@ -270,6 +285,8 @@ struct Stream {
   std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
+  std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls_nt;
+  std::map<int,std::unique_ptr<PairedNarrowMatmul>> paired_narrow;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
   std::map<std::tuple<int,int,int,int,int,int,bool,bool>,std::unique_ptr<GeneralFlash>> general_flashes;
   std::map<std::tuple<int,int,int,int,int,bool>,std::unique_ptr<Qwen38Sdpa>> qwen38_sdpa;
@@ -342,7 +359,20 @@ extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
    return kStatusInvalidArgument;
  }
  try {
-  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.matmuls.find(key);
+  auto& s=state(stream);
+  if(m==1 && n==96 && k==5120) {
+    auto it=s.paired_narrow.find(k);
+    if(it==s.paired_narrow.end()) {
+      if(capturing(stream)) {record_failure(kStatusCaptureInProgress,"muDNN paired narrow GEMM");return kStatusCaptureInProgress;}
+      it=s.paired_narrow.emplace(k,std::make_unique<PairedNarrowMatmul>(k,stream)).first;
+    }
+    auto& p=*it->second;check(p.a.SetAddr(const_cast<void*>(a)));
+    check(p.w.SetAddr(const_cast<void*>(w)));check(p.y.SetAddr(y));p.scratch.cursor=0;
+    const int status=int(p.operation.Run(s.handle,p.y,p.a,p.w,[&](size_t bytes){return p.scratch.get(bytes);}));
+    if(status!=0)record_failure(status,"muDNN paired narrow GEMM");
+    return status;
+  }
+  auto key=std::make_tuple(m,n,k); auto it=s.matmuls.find(key);
   if(it==s.matmuls.end()) {
     if(capturing(stream)) {
       record_failure(kStatusCaptureInProgress, "muDNN BF16 GEMM");
@@ -360,6 +390,35 @@ extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
    return e.status;
  } catch(...) {
    record_failure(kStatusUnknown, "muDNN BF16 GEMM");
+   return kStatusUnknown;
+ }
+}
+extern "C" int apxinf_musa_mudnn_bf16_gemm_nt(const void* a,const void* w,void* y,
+ int m,int n,int k,musaStream_t stream) {
+ if(!a||!w||!y||m<=0||n<=0||k<=0) {
+   record_failure(kStatusInvalidArgument, "muDNN NT BF16 GEMM");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream);
+  auto key=std::make_tuple(m,n,k); auto it=s.matmuls_nt.find(key);
+  if(it==s.matmuls_nt.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN NT BF16 GEMM");
+      return kStatusCaptureInProgress;
+    }
+    it=s.matmuls_nt.emplace(key,std::make_unique<Matmul>(m,n,k,stream,true)).first;
+  }
+  auto& p=*it->second; check(p.a.SetAddr(const_cast<void*>(a)));
+  check(p.w.SetAddr(const_cast<void*>(w))); check(p.y.SetAddr(y)); p.scratch.cursor=0;
+  const int status = int(p.operation.Run(s.handle,p.y,p.a,p.w,[&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN NT BF16 GEMM");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN NT BF16 GEMM");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN NT BF16 GEMM");
    return kStatusUnknown;
  }
 }

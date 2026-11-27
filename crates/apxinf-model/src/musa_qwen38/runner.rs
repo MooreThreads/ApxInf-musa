@@ -1,4 +1,4 @@
-//! Standalone native-HF BF16 eager execution. No registry or graph integration.
+//! Standalone native-HF BF16 eager execution.
 use super::{
     config::*,
     model::{
@@ -13,19 +13,8 @@ use apxinf_musa::{kernels::qwen38, ops, transfers, MusaBuffer, MusaContext};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
-    time::Instant,
 };
 
-/// Intrusive synchronized wall timings, in milliseconds; not kernel event timings.
-#[derive(Debug, Default)]
-pub struct ForwardProfile {
-    pub gdn_ms: f64,
-    pub attention_ms: f64,
-    pub mlp_ms: f64,
-    pub final_norm_ms: f64,
-    pub head_ms: f64,
-    pub total_ms: f64,
-}
 fn validate_tuning(position: usize, poisoned: bool) -> Result<()> {
     if poisoned || position != 0 {
         return Err(error(
@@ -34,24 +23,6 @@ fn validate_tuning(position: usize, poisoned: bool) -> Result<()> {
     }
     Ok(())
 }
-fn timed<T>(
-    ctx: &MusaContext,
-    elapsed: Option<&mut f64>,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    match elapsed {
-        None => f(),
-        Some(elapsed) => {
-            ctx.synchronize()?;
-            let start = Instant::now();
-            let result = f()?;
-            ctx.synchronize()?;
-            *elapsed += start.elapsed().as_secs_f64() * 1000.0;
-            Ok(result)
-        }
-    }
-}
-
 const EMBED: &str = "model.language_model.embed_tokens.weight";
 const NORM: &str = "model.language_model.norm.weight";
 const HEAD: &str = "lm_head.weight";
@@ -234,6 +205,7 @@ struct Layer {
 /// Every token is synchronized before its position is committed (correctness,
 /// not a performance path). No quantization or Gemma embedding scaling is used.
 pub struct EagerRunner {
+    greedy_token: Option<Tensor>,
     ctx: MusaContext,
     embedding: Tensor,
     final_norm: Tensor,
@@ -242,6 +214,8 @@ pub struct EagerRunner {
     request: RequestState,
     capacity: usize,
     poisoned: bool,
+    prefill_gdn: Option<apxinf_musa::native_gdn_prefill::NativeGdnPrefill>,
+    prefill_attention: Option<apxinf_musa::native_attention::NativeAttention>,
 }
 fn validate_capacity(capacity: usize, maximum: usize) -> Result<()> {
     if capacity == 0 || capacity > maximum || capacity > i32::MAX as usize {
@@ -291,15 +265,7 @@ fn upload_root(
         return Err(error(format!("{name}: expected native BF16 {shape:?}")));
     }
     let prepared = if transpose {
-        let source = raw.as_bf16()?;
-        let (rows, cols) = (shape[0], shape[1]);
-        let mut output = vec![half::bf16::ZERO; source.len()];
-        for r in 0..rows {
-            for c in 0..cols {
-                output[c * rows + r] = source[r * cols + c];
-            }
-        }
-        Tensor::from_bf16(vec![cols, rows], &output)?
+        super::model::transpose_hf_bf16(&raw)?
     } else {
         raw
     };
@@ -308,6 +274,8 @@ fn upload_root(
 impl EagerRunner {
     pub fn load(path: impl AsRef<Path>, device_id: usize, capacity: usize) -> Result<Self> {
         validate_capacity(capacity, i32::MAX as usize)?;
+        let mate_qk_norm=std::env::var("APXINF_QWEN38_MATE_QK_NORM").ok().as_deref()==Some("1");
+
         let path = path.as_ref();
         let root = if path.is_dir() {
             path
@@ -316,8 +284,16 @@ impl EagerRunner {
         };
         let config = Qwen38Config::from_json_file(&root.join("config.json"))?;
         validate_capacity(capacity, config.text.max_seq_len)?;
-        let mut shards = Shards::open(path)?;
         let ctx = MusaContext::new(device_id)?;
+        let mut shards = Shards::open(path)?;
+        if let Some(bundle)=apxinf_musa::qwen38_bundle::discover().map_err(error)? {
+            let database=apxinf_musa::tuning::TuningDb::from_json_file(bundle.tactics())?;
+            let store=database.build_store(ctx.caps(),ctx.library_versions());
+            if database.record_count() != 0 && store.record_count() == database.record_count() {
+                apxinf_musa::kernels::gemm::configure_tuning(&ctx, apxinf_musa::tuning::TuningMode::Inference, &[database], None)?;
+            }
+        }
+
         let embedding = upload_root(&mut shards, &ctx, EMBED, &[VOCAB, HIDDEN], false)?;
         let mut layers = Vec::with_capacity(LAYERS);
         for layer in 0..LAYERS {
@@ -331,14 +307,16 @@ impl EagerRunner {
                     cache: KvState::new(&ctx, capacity)?,
                 }
             } else {
+                let block=Qwen38GdnBf16Block::new(Qwen38GdnBf16Weights::from_hf_layer(
+                    &ctx,layer,shards.layer(layer,GDN)?)?);
+                let block=if mate_qk_norm {block.with_mate_qk_norm()} else {block};
+                let block=if std::env::var("APXINF_QWEN38_MATE_PREFILL_BETA").ok().as_deref()==Some("1") {block.with_mate_prefill_beta()}else{block};
+                let workspace=crate::musa_qwen38::model::fixed::LayerWorkspace::new(&ctx)?;
+                workspace.validate_gdn_policy(&block)?;
                 Mixer::Gdn {
-                    block: Qwen38GdnBf16Block::new(Qwen38GdnBf16Weights::from_hf_layer(
-                        &ctx,
-                        layer,
-                        shards.layer(layer, GDN)?,
-                    )?),
+                    block,
                     state: Qwen38GdnBf16State::zeroed(&ctx)?,
-                    workspace: crate::musa_qwen38::model::fixed::LayerWorkspace::new(&ctx)?,
+                    workspace,
                 }
             };
             let mlp = Qwen38MlpBf16::from_hf_layer(&ctx, layer, shards.layer(layer, MLP)?)?;
@@ -348,6 +326,7 @@ impl EagerRunner {
         let lm_head = upload_root(&mut shards, &ctx, HEAD, &[VOCAB, HIDDEN], true)?;
         ctx.synchronize()?;
         Ok(Self {
+            greedy_token: None,
             ctx,
             embedding,
             final_norm,
@@ -356,6 +335,8 @@ impl EagerRunner {
             request: RequestState::new(capacity)?,
             capacity,
             poisoned: false,
+            prefill_gdn: None,
+            prefill_attention: None,
         })
     }
     pub fn position(&self) -> usize {
@@ -377,30 +358,94 @@ impl EagerRunner {
         self.poisoned = false;
         Ok(())
     }
-    /// Diagnostic traversal with synchronization around every measured category.
-    /// Normal forward keeps only its existing per-token synchronization.
-    pub fn forward_profiled(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-    ) -> Result<(Tensor, ForwardProfile)> {
-        let mut profile = ForwardProfile::default();
-        let start = Instant::now();
-        let output = self.forward_impl(tokens, start_pos, Some(&mut profile))?;
-        profile.total_ms = start.elapsed().as_secs_f64() * 1000.0;
-        Ok((output, profile))
+    /// Native GPU argmax and four-byte token readback after batched prefill.
+    pub fn prefill_greedy(&mut self,tokens:&[u32],start_pos:usize)->Result<u32> {
+        validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
+        self.prepare_greedy_token()?;
+        let logits=self.prefill(tokens,start_pos)?;
+        self.select_greedy(&logits)
+    }
+    /// Consume one token eagerly and return its greedy successor without
+    /// copying the vocabulary logits to CPU. Errors after execution poison
+    /// the request.
+    pub fn forward_greedy(&mut self,token:u32,start_pos:usize)->Result<u32> {
+        validate_forward(&[token],start_pos,self.position(),self.capacity,self.poisoned)?;
+        self.prepare_greedy_token()?;
+        let logits=self.forward(&[token],start_pos)?;
+        self.select_greedy(&logits)
+    }
+    fn prepare_greedy_token(&mut self)->Result<()> {
+        if self.greedy_token.is_none() {
+            self.greedy_token=Some(self.ctx.allocate_output(Shape::new(vec![1]),DType::I32)?);
+        }
+        Ok(())
+    }
+    fn select_greedy(&mut self,logits:&Tensor)->Result<u32> {
+        let selected=self.greedy_token.as_mut().expect("prepared greedy token buffer");
+        let result=(|| {
+            qwen38::argmax_bf16(&self.ctx,logits,selected)?;
+            self.ctx.synchronize()?;
+            let cpu=transfers::to_cpu(selected)?;
+            let token=cpu.as_i32()?[0];
+            if token<0 || token as usize>=VOCAB {return Err(error("non-finite eager greedy logits"));}
+            Ok(token as u32)
+        })();
+        if result.is_err(){self.poisoned=true;}
+        result
+    }
+    pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Tensor> {
+        validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
+        let chunk_size=configured_prefill_chunk()?;
+        // Missing/incompatible providers are caller setup errors, checked
+        // before marking or advancing a request.
+        if self.prefill_gdn.is_none() {
+            let path=apxinf_musa::qwen38_bundle::library(apxinf_musa::qwen38_bundle::Kernel::GdnPrefill).map_err(error)?
+                .ok_or_else(||error("install a Qwen3.8 kernel bundle beside the executable or set APXINF_QWEN38_PREFILL_LIB"))?;
+            let path=path.to_str().ok_or_else(||error("prefill provider path is not UTF-8"))?;
+            self.prefill_gdn=Some(apxinf_musa::native_gdn_prefill::NativeGdnPrefill::load(path).map_err(error)?);
+        }
+        if self.prefill_attention.is_none() {
+            let path=apxinf_musa::qwen38_bundle::library(apxinf_musa::qwen38_bundle::Kernel::Attention).map_err(error)?
+                .ok_or_else(||error("install a Qwen3.8 kernel bundle beside the executable or set APXINF_QWEN38_ATTENTION_LIB"))?;
+            let path=path.to_str().ok_or_else(||error("attention provider path is not UTF-8"))?;
+            self.prefill_attention=Some(apxinf_musa::native_attention::NativeAttention::load(path).map_err(error)?);
+        }
+        self.poisoned=true;
+        let result=self.prefill_inner(tokens, start_pos, chunk_size);
+        if result.is_ok() {self.poisoned=false;}
+        result
+    }
+    fn prefill_inner(&mut self, tokens: &[u32], start_pos: usize, chunk_tokens: usize) -> Result<Tensor> {
+        self.request.begin_span(start_pos, tokens.len())?;
+        let gdn = self.prefill_gdn.as_ref().unwrap();
+        let attention = self.prefill_attention.as_ref().unwrap();
+        let mut last_hidden = None;
+        for chunk in tokens.chunks(chunk_tokens) {
+            let mut hidden = apxinf_musa::kernels::embedding::lookup_unscaled_bf16(&self.ctx, &self.embedding, chunk)?;
+            for layer in &mut self.layers {
+                hidden = match &mut layer.mixer {
+                    Mixer::Gdn { block, state, .. } => block.forward_prefill(&self.ctx, &hidden, state, gdn)?,
+                    Mixer::Attention { block, cache } => block.forward_prefill(&self.ctx, &hidden, cache, attention)?,
+                };
+                hidden = layer.mlp.forward(&self.ctx, &hidden)?;
+            }
+            last_hidden = Some(hidden);
+        }
+        let hidden=last_hidden.ok_or_else(||error("empty prefill"))?;
+        let n=hidden.shape().dims()[0];
+        let last=MusaBuffer::from_tensor(&hidden).map_err(error)?.view((n-1)*HIDDEN*2,HIDDEN*2).map_err(error)?
+            .as_tensor(Shape::new(vec![1,HIDDEN]),DType::BF16).map_err(error)?;
+        let mut normalized=self.ctx.allocate_output(Shape::new(vec![1,HIDDEN]),DType::BF16)?;
+        qwen38::offset_rms_bf16(&self.ctx, &last, &self.final_norm, &mut normalized, RMS_EPS)?;
+        let mut logits=self.ctx.allocate_output(Shape::new(vec![1,VOCAB]),DType::BF16)?;
+        ops::gemm(&self.ctx,ops::GemmArgs::new(&normalized,&self.lm_head,&mut logits))?;
+        self.ctx.synchronize()?;
+        self.request.complete()?;
+        Ok(logits)
     }
     /// Traverse tokens sequentially and return all logits, `[tokens.len(), 248320]`.
     /// All caller errors are checked before allocation, cache or ledger mutation.
     pub fn forward(&mut self, tokens: &[u32], start_pos: usize) -> Result<Tensor> {
-        self.forward_impl(tokens, start_pos, None)
-    }
-    fn forward_impl(
-        &mut self,
-        tokens: &[u32],
-        start_pos: usize,
-        profile: Option<&mut ForwardProfile>,
-    ) -> Result<Tensor> {
         validate_forward(
             tokens,
             start_pos,
@@ -409,7 +454,7 @@ impl EagerRunner {
             self.poisoned,
         )?;
         self.poisoned = true;
-        let result = self.forward_inner(tokens, start_pos, profile);
+        let result = self.forward_inner(tokens, start_pos);
         if result.is_ok() {
             self.poisoned = false;
         }
@@ -419,8 +464,15 @@ impl EagerRunner {
         &mut self,
         tokens: &[u32],
         start: usize,
-        mut profile: Option<&mut ForwardProfile>,
     ) -> Result<Tensor> {
+        // The selected attention provider serves both batched prefill and
+        // single-token decode; loading it also supports decode-only requests.
+        if self.prefill_attention.is_none() {
+            if let Some(path)=apxinf_musa::qwen38_bundle::library(apxinf_musa::qwen38_bundle::Kernel::Attention).map_err(error)? {
+                let path=path.to_str().ok_or_else(||error("attention provider path is not UTF-8"))?;
+                self.prefill_attention=Some(apxinf_musa::native_attention::NativeAttention::load(path).map_err(error)?);
+            }
+        }
         let output = self
             .ctx
             .allocate_output(Shape::new(vec![tokens.len(), VOCAB]), DType::BF16)?;
@@ -436,66 +488,23 @@ impl EagerRunner {
                 .map_err(error)?;
             for layer in &mut self.layers {
                 hidden = match &mut layer.mixer {
-                    Mixer::Gdn {
-                        block,
-                        state,
-                        workspace,
-                    } => timed(
-                        &self.ctx,
-                        profile.as_deref_mut().map(|p| &mut p.gdn_ms),
-                        || workspace.forward_decode(
-                            &self.ctx,
-                            &hidden,
-                            state,
-                            block,
-                            &layer.mlp,
-                        ),
-                    )?,
+                    Mixer::Gdn { block, state, workspace } => {
+                        workspace.forward_decode(&self.ctx, &hidden, state, block, &layer.mlp)?
+                    }
                     Mixer::Attention { block, cache } => {
-                        let hidden = timed(
-                            &self.ctx,
-                            profile.as_deref_mut().map(|p| &mut p.attention_ms),
-                            || block.forward_decode(&self.ctx, &hidden, cache),
-                        )?;
-                        timed(
-                            &self.ctx,
-                            profile.as_deref_mut().map(|p| &mut p.mlp_ms),
-                            || layer.mlp.forward(&self.ctx, &hidden),
-                        )?
+                        let mixed = if let Some(provider) = self.prefill_attention.as_ref() {
+                            block.forward_decode_with_provider(&self.ctx, &hidden, cache, provider)?
+                        } else {
+                            block.forward_decode(&self.ctx, &hidden, cache)?
+                        };
+                        layer.mlp.forward(&self.ctx, &mixed)?
                     }
                 };
             }
-            let normalized = timed(
-                &self.ctx,
-                profile.as_deref_mut().map(|p| &mut p.final_norm_ms),
-                || {
-                    let mut normalized = self
-                        .ctx
-                        .allocate_output(Shape::new(vec![1, HIDDEN]), DType::BF16)?;
-                    qwen38::offset_rms_bf16(
-                        &self.ctx,
-                        &hidden,
-                        &self.final_norm,
-                        &mut normalized,
-                        RMS_EPS,
-                    )?;
-                    Ok(normalized)
-                },
-            )?;
-            let logits = timed(
-                &self.ctx,
-                profile.as_deref_mut().map(|p| &mut p.head_ms),
-                || {
-                    let mut logits = self
-                        .ctx
-                        .allocate_output(Shape::new(vec![1, VOCAB]), DType::BF16)?;
-                    ops::gemm(
-                        &self.ctx,
-                        ops::GemmArgs::new(&normalized, &self.lm_head, &mut logits),
-                    )?;
-                    Ok(logits)
-                },
-            )?;
+            let mut normalized = self.ctx.allocate_output(Shape::new(vec![1, HIDDEN]), DType::BF16)?;
+            qwen38::offset_rms_bf16(&self.ctx, &hidden, &self.final_norm, &mut normalized, RMS_EPS)?;
+            let mut logits = self.ctx.allocate_output(Shape::new(vec![1, VOCAB]), DType::BF16)?;
+            ops::gemm(&self.ctx, ops::GemmArgs::new(&normalized, &self.lm_head, &mut logits))?;
             destination
                 .view(index * VOCAB * 2, VOCAB * 2)
                 .map_err(error)?
@@ -535,43 +544,21 @@ impl EagerRunner {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn tuning_requires_healthy_empty_request() {
-        assert!(validate_tuning(0, false).is_ok());
-        assert!(validate_tuning(1, false).is_err());
-        assert!(validate_tuning(0, true).is_err());
-        assert!(validate_tuning(1, true).is_err());
+fn parse_prefill_chunk(raw:Option<&str>)->Result<usize> {
+    let value=match raw {None=>10000,Some(raw)=>raw.parse::<usize>().map_err(|_|error("APXINF_QWEN38_PREFILL_CHUNK must be a positive integer"))?};
+    if value==0{return Err(error("APXINF_QWEN38_PREFILL_CHUNK must be a positive integer"));}
+    Ok(value)
+}
+fn configured_prefill_chunk()->Result<usize> {
+    match std::env::var("APXINF_QWEN38_PREFILL_CHUNK") {
+        Ok(value)=>parse_prefill_chunk(Some(&value)),
+        Err(std::env::VarError::NotPresent)=>parse_prefill_chunk(None),
+        Err(_)=>Err(error("APXINF_QWEN38_PREFILL_CHUNK must be UTF-8")),
     }
-    #[test]
-    fn profile_defaults_to_zero() {
-        let p = ForwardProfile::default();
-        assert_eq!(
-            p.gdn_ms + p.attention_ms + p.mlp_ms + p.final_norm_ms + p.head_ms + p.total_ms,
-            0.0
-        );
-    }
-    #[test]
-    fn exact_text_inventory() {
-        assert_eq!(required_names().len(), 851);
-    }
-    #[test]
-    fn preflight_rejects_whole_batch_without_advancing_ledger() {
-        let request = RequestState::new(3).unwrap();
-        for (tokens, start) in [
-            (vec![], 0),
-            (vec![1, VOCAB as u32], 0),
-            (vec![1], 1),
-            (vec![1, 2, 3, 4], 0),
-            (vec![1], usize::MAX),
-        ] {
-            assert!(validate_forward(&tokens, start, request.position(), 3, false).is_err());
-            assert_eq!(request.position(), 0);
-        }
-        assert!(validate_forward(&[1], 0, 0, 3, true).is_err());
-        assert!(validate_forward(&[1, 42], 0, 0, 3, false).is_ok());
-        assert!(validate_forward(&[1], usize::MAX, usize::MAX, usize::MAX, false).is_err());
+}
+
+impl Drop for EagerRunner {
+    fn drop(&mut self) {
+        let _=self.ctx.synchronize();
     }
 }

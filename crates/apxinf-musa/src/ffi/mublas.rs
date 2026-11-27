@@ -35,6 +35,16 @@ extern "C" {
         alpha: f32,
         stream: *mut c_void,
     ) -> mublasStatus_t;
+    pub fn apxinf_musa_bf16_gemm_nt(
+        activation: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        stream: *mut c_void,
+    ) -> mublasStatus_t;
 
     /// mublas's own name for a status. Returns a static string.
     pub fn mublasGetStatusString(status: mublasStatus_t) -> *const c_char;

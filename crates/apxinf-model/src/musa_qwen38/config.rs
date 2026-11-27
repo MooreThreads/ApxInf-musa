@@ -63,7 +63,11 @@ impl Qwen38Config {
                 n_heads: HEADS,
                 n_kv_heads: KV_HEADS,
                 vocab_size: VOCAB,
-                max_seq_len: 32_768,
+                // Qwen3.8's advertised context window is 262144 tokens.  The
+                // MUSA runner allocates KV storage from this bound, so keeping
+                // the model-level limit at 32768 would reject valid long
+                // requests before execution begins.
+                max_seq_len: 262_144,
                 rope_theta: ROPE_THETA,
                 rms_norm_eps: RMS_EPS,
             },

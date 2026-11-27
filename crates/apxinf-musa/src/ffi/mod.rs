@@ -3,6 +3,8 @@
 #![allow(non_camel_case_types)]
 
 pub mod custom;
+#[cfg(target_os="linux")]
+pub(crate) mod dylib;
 pub mod mubin;
 pub mod mublas;
 pub mod musa;

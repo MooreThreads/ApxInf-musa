@@ -492,3 +492,36 @@ mod tests {
         println!("  position embedding refused: {error}");
     }
 }
+
+/// Unscaled embedding gather from validated public host token IDs.
+///
+/// Unlike the Gemma-style scaled lookup, this preserves checkpoint rows exactly.
+/// Validation happens before the one input upload. No device-to-host ID check
+/// or embedding transfer is performed. Synchronization keeps the temporary
+/// index allocation alive until the kernel has consumed it.
+pub fn lookup_unscaled_bf16(ctx:&MusaContext,table:&Tensor,token_ids:&[u32])->Result<Tensor> {
+    let (vocab,width)=require_matrix_bf16(ctx,table,"unscaled embedding","table")?;
+    if token_ids.is_empty() || token_ids.iter().any(|&id|id as usize>=vocab) {
+        return Err(Error::Other("unscaled embedding requires nonempty valid token IDs".into()));
+    }
+    let n=token_ids.len();
+    let mut out=matrix_tensor(ctx,n,width,bf16_output(ctx,n,width)?);
+    require_output_matrix(ctx,&mut out,n,width,"unscaled embedding","output")?;
+    let bytes:Vec<u8>=token_ids.iter().flat_map(|id|id.to_le_bytes()).collect();
+    let ids=MusaBuffer::alloc(bytes.len(),ctx.device_id()).map_err(Error::Other)?;
+    ids.copy_from_host(&bytes).map_err(Error::Other)?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let n=checked_i32("unscaled embedding","tokens",n)?;
+        let width=checked_i32("unscaled embedding","width",width)?;
+        // SAFETY: validated IDs, BF16 shapes/devices, disjoint fresh output;
+        // index storage stays alive until the synchronization below.
+        let launch=unsafe{check_native(ffi::custom::apxinf_musa_embedding_bf16_scaled(
+            tensor_ptr(table)?,ids.ptr(),tensor_ptr(&out)?,n,width,1.0,ctx.stream().handle()),"unscaled embedding")};
+        let completed=ctx.synchronize();
+        launch?;completed?;
+        Ok(out)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {Err(native_unavailable("unscaled embedding"))}
+}

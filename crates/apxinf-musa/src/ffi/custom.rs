@@ -131,11 +131,22 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
+    pub fn apxinf_musa_qwen38_swiglu_separate_bf16(
+        gate: *const c_void, up: *const c_void, output: *mut c_void,
+        rows: i32, cols: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_qwen38_swiglu_separate_f32_bf16(
+        gate: *const c_void, up: *const c_void, output: *mut c_void,
+        rows: i32, cols: i32, stream: *mut c_void) -> musaError_t;
     pub fn apxinf_musa_qwen38_gated_rms(x:*const c_void,w:*const c_void,z:*const c_void,out:*mut c_void,rows:i32,cols:i32,eps:f32,stream:*mut c_void)->musaError_t;
+    pub fn apxinf_musa_vllm_gated_rms(x:*const c_void,w:*const c_void,z:*const c_void,out:*mut c_void,rows:i32,cols:i32,eps:f32,stream:*mut c_void)->musaError_t;
+    pub fn apxinf_musa_vllm_gemma_rms(input:*const c_void,weight:*const c_void,
+        output:*mut c_void,rows:i32,cols:i32,eps:f32,stream:*mut c_void)->musaError_t;
     pub fn apxinf_musa_qwen38_offset_rms(x:*const c_void,w:*const c_void,out:*mut c_void,rows:i32,cols:i32,eps:f32,stream:*mut c_void)->musaError_t;
     /// Row-wise SiLU(first half) times second half, BF16.
-    pub fn apxinf_musa_qwen38_swiglu_bf16(input: *const c_void, output: *mut c_void,
-        rows: i32, cols: i32, stream: *mut c_void) -> i32;
+    pub fn apxinf_musa_qwen38_swiglu_rounded_bf16(input: *const c_void, output: *mut c_void,
+        rows: i32, cols: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_qwen38_swiglu_f32_bf16(input: *const c_void, output: *mut c_void,
+        rows: i32, cols: i32, stream: *mut c_void) -> musaError_t;
 
     pub fn apxinf_musa_capture_anchor(stream: *mut c_void) -> musaError_t;
     pub fn apxinf_musa_mublas_release_stream(stream: *mut c_void);
@@ -156,6 +167,15 @@ extern "C" {
     /// muDNN BF16 GEMM. Returns 0 on success; on failure
     /// [`apxinf_musa_mudnn_last_error`] names the reason.
     pub fn apxinf_musa_mudnn_bf16_gemm(
+        a: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn apxinf_musa_mudnn_bf16_gemm_nt(
         a: *const c_void,
         w: *const c_void,
         y: *mut c_void,
@@ -1124,6 +1144,7 @@ extern "C" {
     /// read-modify-write in place; q/k `[k_heads, k_dim]`, v `[v_heads, v_dim]`
     /// BF16; decay/beta `[v_heads]` F32 (decay is log-space; kernel applies
     /// exp); out `[v_heads, v_dim]` BF16.
+    pub fn apxinf_musa_qwen38_mate_step(state:*mut std::ffi::c_void,q:*const std::ffi::c_void,k:*const std::ffi::c_void,v:*const std::ffi::c_void,a_log:*const std::ffi::c_void,a:*const std::ffi::c_void,dt_bias:*const std::ffi::c_void,b:*const std::ffi::c_void,out:*mut std::ffi::c_void,v_heads:i32,k_heads:i32,v_dim:i32,k_dim:i32,stream:*mut std::ffi::c_void)->i32;
     pub fn apxinf_musa_qwen38_gdn_recurrent_step(
         state: *mut c_void,
         q: *const c_void,
@@ -1163,6 +1184,40 @@ extern "C" {
         heads: i32,
         stream: *mut c_void,
     ) -> musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_decay_beta_sequence_fp32(
+        a: *const c_void,
+        b: *const c_void,
+        a_log: *const c_void,
+        dt_bias: *const c_void,
+        decay: *mut c_void,
+        beta: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_decay_beta_packed_sequence(
+        ab: *const c_void,
+        a_log: *const c_void,
+        dt_bias: *const c_void,
+        decay: *mut c_void,
+        beta: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    /// Causal conv over a whole sequence: input `[tokens, channels]` BF16,
+    /// weight `[channels, width]` BF16, out `[tokens, channels]` BF16 with
+    /// zero left-padding and silu.
+    pub fn apxinf_musa_qwen38_gdn_decay_beta_packed_sequence_fp32(
+        ab: *const c_void,
+        a_log: *const c_void,
+        dt_bias: *const c_void,
+        decay: *mut c_void,
+        beta: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
     /// Causal conv over a whole sequence: input `[tokens, channels]` BF16,
     /// weight `[channels, width]` BF16, out `[tokens, channels]` BF16 with
     /// zero left-padding and silu.
@@ -1177,6 +1232,34 @@ extern "C" {
     ) -> musaError_t;
     /// Decode causal conv: `window` `[channels, width]` F32 shift-register
     /// advanced in place by one BF16 token.
+    pub fn apxinf_musa_qwen38_gdn_conv_chunk(
+        input: *const c_void, weight: *const c_void, window: *mut c_void,
+        output: *mut c_void, tokens: i32, channels: i32, width: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_conv_split_normalize(
+        input:*const c_void,weight:*const c_void,window:*mut c_void,
+        q:*mut c_void,k:*mut c_void,v:*mut c_void,tokens:i32,eps:f32,
+        stream:*mut c_void,
+    )->musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_conv_split_normalize_mate(
+        input:*const c_void,weight:*const c_void,window:*mut c_void,
+        q:*mut c_void,k:*mut c_void,v:*mut c_void,tokens:i32,eps:f32,
+        stream:*mut c_void,
+    )->musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_conv_split_normalize_vllm(
+        input:*const c_void,weight:*const c_void,window:*mut c_void,
+        q:*mut c_void,k:*mut c_void,v:*mut c_void,tokens:i32,eps:f32,
+        stream:*mut c_void,
+    )->musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_split_normalize_sequence(
+        input:*const c_void,q:*mut c_void,k:*mut c_void,v:*mut c_void,
+        tokens:i32,eps:f32,stream:*mut c_void,
+    )->musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_split_sequence(
+        input: *const c_void, q: *mut c_void, k: *mut c_void, v: *mut c_void,
+        tokens: i32, stream: *mut c_void,
+    ) -> musaError_t;
     pub fn apxinf_musa_qwen38_gdn_causal_conv_step(
         window: *mut c_void,
         input: *const c_void,
@@ -1186,7 +1269,12 @@ extern "C" {
         width: i32,
         stream: *mut c_void,
     ) -> musaError_t;
+    pub fn apxinf_musa_qwen38_gdn_causal_conv_step_vllm(
+        window:*mut c_void,input:*const c_void,weight:*const c_void,out:*mut c_void,
+        channels:i32,width:i32,stream:*mut c_void,
+    ) -> musaError_t;
     /// Per-head L2 normalization, in place, `[heads, head_dim]` BF16.
+    pub fn apxinf_musa_qwen38_gdn_l2_mate(data:*mut c_void,rows:i32,eps:f32,stream:*mut c_void)->musaError_t;
     pub fn apxinf_musa_qwen38_gdn_l2_normalize_heads(
         data: *mut c_void,
         heads: i32,
@@ -1262,4 +1350,14 @@ pub fn check_mudnn(status: i32, operation: impl FnOnce() -> String) -> Result<()
     crate::ffi::check_status(status, || {
         format!("{}: {}", operation(), mudnn_detail(status))
     })
+}
+
+extern "C" {
+    pub fn apxinf_musa_qwen38_positions(out: *mut std::ffi::c_void,
+        start: i32, tokens: i32,
+        stream: *mut std::ffi::c_void) -> i32;
+}
+
+extern "C" {
+    pub fn apxinf_musa_qwen38_split_projection(input:*const std::ffi::c_void,left:*mut std::ffi::c_void,right:*mut std::ffi::c_void,rows:i32,l:i32,r:i32,stream:*mut std::ffi::c_void)->i32;
 }

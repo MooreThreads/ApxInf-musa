@@ -655,3 +655,31 @@ mod policy_tests {
         );
     }
 }
+
+/// BF16 `A[M,K] * W[N,K]^T`, retaining original NK weight storage.
+/// Uses muDNN at M=1 and muBLAS for batches; KN tactics do not apply.
+/// Warm the M=1 plan on the same context before graph capture.
+pub fn gemm_bf16_nt_into(ctx:&MusaContext,activation:&Tensor,weight:&Tensor,output:&mut Tensor)->Result<()> {
+    let (rows,inner)=require_matrix_bf16(ctx,activation,"NT GEMM","activation")?;
+    let (cols,wk)=require_matrix_bf16(ctx,weight,"NT GEMM","weight")?;
+    if rows==0 || cols==0 || inner==0 || wk!=inner {return Err(Error::Other("NT GEMM expects nonempty [M,K] and [N,K]".into()));}
+    require_output_matrix(ctx,output,rows,cols,"NT GEMM","output")?;
+    #[cfg(apxinf_musa_available)] {
+    for input in [activation,weight] {
+        let a=tensor_ptr(input)? as usize;let b=tensor_ptr(output)? as usize;
+        let ae=a.checked_add(input.numel().checked_mul(2).ok_or_else(||Error::Other("NT GEMM size overflow".into()))?).ok_or_else(||Error::Other("NT GEMM address overflow".into()))?;
+        let be=b.checked_add(output.numel().checked_mul(2).ok_or_else(||Error::Other("NT GEMM size overflow".into()))?).ok_or_else(||Error::Other("NT GEMM address overflow".into()))?;
+        if a<be && b<ae {return Err(Error::Other("NT GEMM output must not overlap inputs".into()));}
+    }
+
+        let m=checked_i32("NT GEMM","rows",rows)?;let n=checked_i32("NT GEMM","cols",cols)?;let k=checked_i32("NT GEMM","inner",inner)?;
+        // SAFETY: device/contiguity/dtype/shape and disjoint output validated.
+        unsafe {if rows==1 {
+            ffi::custom::check_mudnn(ffi::custom::apxinf_musa_mudnn_bf16_gemm_nt(tensor_ptr(activation)?,tensor_ptr(weight)?,tensor_ptr(output)?,m,n,k,ctx.stream().handle()),||"muDNN NT BF16 GEMM".into()).map_err(musa_error)?;
+        } else {
+            ffi::mublas::check_mublas(ffi::mublas::apxinf_musa_bf16_gemm_nt(tensor_ptr(activation)?,tensor_ptr(weight)?,tensor_ptr(output)?,m,n,k,1.0,ctx.stream().handle())).map_err(musa_error)?;
+        }}
+        Ok(())
+    }
+    #[cfg(not(apxinf_musa_available))] {Err(not_ported("gemm_bf16_nt_into"))}
+}

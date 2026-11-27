@@ -111,6 +111,14 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
         vendor_flags: false,
         only_with_vendor_fmha: &[],
     },
+    KernelTree {
+        path: "kernels/vllm_norm",
+        recursive: false,
+        compiled: &["mu"],
+        includes: &[],
+        vendor_flags: false,
+        only_with_vendor_fmha: &[],
+    },
     // The MP22 attention assembly, which is not compiled by `mcc` but still has
     // to be in the hash: its bytes decide what the backend runs, so a change to
     // it must produce a different kernel build id.
@@ -638,11 +646,19 @@ fn main() {
     // hint at which library is missing.
     println!("cargo:rustc-link-lib=mublasLt");
     println!("cargo:rustc-link-lib=mublas");
-    // muDNN's C++ API (`musa::dnn`, which `adapters/mudnn_adapter.mu` drives)
-    // sits in its own `libmudnncxx.so` on 5.1 and inside `libmudnn.so` on
-    // 4.3.5. Asking for a library that is not there is a link error, so link
-    // the separate DSO only when this toolkit ships it.
-    if library_directories
+    // Prefer the current main DSO when it exports the C++ MatMul ABI. Some
+    // SDKs also ship an older compatibility DSO with the same symbol names.
+    // Linking both can silently interpose implementations of the same class.
+    let main_has_cpp=library_directories.iter().any(|directory| {
+        let library=directory.join("libmudnn.so");
+        if !library.is_file() {return false;}
+        println!("cargo:rerun-if-changed={}",library.display());
+        Command::new("nm").args(["-D","--defined-only"]).arg(&library).output()
+            .ok().filter(|output|output.status.success())
+            .is_some_and(|output|String::from_utf8_lossy(&output.stdout).lines()
+                .any(|line|line.split_whitespace().last()==Some("_ZN4musa3dnn6MatMulC1Ev")))
+    });
+    if !main_has_cpp && library_directories
         .iter()
         .any(|directory| directory.join("libmudnncxx.so").is_file())
     {
@@ -1031,6 +1047,25 @@ fn compile_kernels(
             command.args(VENDOR_FMHA_FLAGS);
         } else {
             command.arg("-O3");
+        }
+        if tree.path == "kernels/vllm_norm" && source.file_name().and_then(|x|x.to_str()) == Some("gemma_rms.mu") {
+            // Match the original norm JIT, confined to its translation unit.
+            command.args([
+                "-ffast-math", "-fmusa-flush-denormals-to-zero", "-fno-signed-zeros",
+                "-mllvm", "-mtgpu-opt-level=1",
+                "-mllvm", "-mtgpu-load-store-opt=1",
+                "-mllvm", "-mtgpu-fold-global-ldst=1",
+                "-mllvm", "-mtgpu-load-cluster-mutation=1",
+                "-mllvm", "-mtgpu-store-cluster-mutation=1",
+                "-mllvm", "-mtgpu-memory-sched-mutation=1",
+                "-mllvm", "-mtgpu-alloc-shared-memory-from-zero=1",
+            ]);
+        }
+        if tree.path == "kernels/vllm_norm" && source.file_name().and_then(|x|x.to_str()) == Some("gated_rms.mu") {
+            // Mixed host/device compilation cannot accept TileLang's device
+            // scheduler flags on MUSA 5.2 (x86 scheduler crash). Keep its
+            // math/denormal flags; same-input parity qualifies the native TU.
+            command.args(["-Od3", "-fno-signed-zeros", "-fmusa-flush-denormals-to-zero"]);
         }
         for include in tree.includes {
             command.arg(format!("-I{}", manifest_dir.join(include).display()));
