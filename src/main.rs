@@ -543,6 +543,10 @@ fn main() {
                 eprintln!("queue and token limits must be positive");
                 std::process::exit(1);
             }
+            let Some(text_sequence_capacity) = max_input_tokens.checked_add(max_output_tokens) else {
+                eprintln!("combined input and output token limits overflow");
+                std::process::exit(1);
+            };
             let device = match parse_device(&device) {
                 Ok(device) => device,
                 Err(error) => {
@@ -585,6 +589,7 @@ fn main() {
                 model_name,
                 model_variant,
                 text_weight_dtype,
+                text_sequence_capacity: Some(text_sequence_capacity),
                 assets,
                 autotune,
                 tuning_path: tuning_dir,

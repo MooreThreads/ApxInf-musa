@@ -53,12 +53,8 @@ struct KernelTree {
     vendor_flags: bool,
     /// Files in this tree that are compiled only alongside the vendored FMHA.
     ///
-    /// `mutlass_fa_adapter.mu` is the whole of that list: it exists to drive
-    /// the frozen kernels, so on a build without them it would be an object
-    /// whose only content is a reference to a symbol nothing defines. Leaving
-    /// it in would work — a static archive is only searched for what is
-    /// referenced — but the backend's own rule is that a target carries the
-    /// kernels it can run and no others.
+    /// These adapters use the same MP31 toolkit and vendored headers or
+    /// kernels as FMHA.
     only_with_vendor_fmha: &'static [&'static str],
 }
 
@@ -78,6 +74,7 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
             "mutlass_fa_adapter.mu",
             "mp31_fp8_adapter.mu",
             "mp31_attention_adapter.mu",
+            "mp31_qwen38_down_adapter.mu",
         ],
     },
     KernelTree {
@@ -1047,6 +1044,9 @@ fn compile_kernels(
             command.args(VENDOR_FMHA_FLAGS);
         } else {
             command.arg("-O3");
+        }
+        if source.file_name().and_then(|name| name.to_str()) == Some("mp31_qwen38_down_adapter.mu") {
+            command.arg("-Od3");
         }
         if tree.path == "kernels/vllm_norm" && source.file_name().and_then(|x|x.to_str()) == Some("gemma_rms.mu") {
             // Match the original norm JIT, confined to its translation unit.

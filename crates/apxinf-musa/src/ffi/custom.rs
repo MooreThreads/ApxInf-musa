@@ -15,6 +15,13 @@ use super::musa::musaError_t;
 
 extern "C" {
     #[cfg(apxinf_musa_mutlass_fmha)]
+    pub fn apxinf_musa_mp31_qwen38_decode_down(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    #[cfg(apxinf_musa_mutlass_fmha)]
     pub fn apxinf_musa_mp31_attention_prepare() -> musaError_t;
     #[cfg(apxinf_musa_mutlass_fmha)]
     pub fn apxinf_musa_mp31_attention_descriptors(
@@ -1136,6 +1143,18 @@ extern "C" {
     pub fn apxinf_musa_qwen38_argmax_bf16(
         values: *const c_void,
         count: i32,
+        output: *mut c_void,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    pub fn apxinf_musa_qwen38_sample_bf16(
+        values: *const c_void,
+        count: i32,
+        temperature: f32,
+        top_k: i32,
+        top_p: f32,
+        draw: f32,
+        scratch: *mut c_void,
         output: *mut c_void,
         stream: *mut c_void,
     ) -> musaError_t;

@@ -126,6 +126,10 @@ fn launch(
     cols: usize,
     tactic: TacticDispatch,
 ) -> Result<()> {
+    let tuning = ctx.tuning();
+    if let Some(provider) = tuning.fixed_bf16((rows, cols, inner)) {
+        return dispatch(ctx, activation, weight, output, rows, cols, inner, provider);
+    }
     let assembly = if super::in_decode_scope() {
         super::assembly::launch(ctx, activation, weight, output, rows, cols, inner)?
     } else if super::assembly::launch_exact(ctx, activation, weight, output, rows, cols, inner)? {
@@ -136,7 +140,6 @@ fn launch(
     if assembly {
         return Ok(());
     }
-    let tuning = ctx.tuning();
     let decision = choose_bf16(
         tuning.bf16_provider(rows, cols, inner),
         tuning.autotune_enabled(),
@@ -208,6 +211,22 @@ fn dispatch(
             format!("muDNN BF16 GEMM {rows}x{inner}x{cols}")
         })
         .map_err(musa_error);
+    }
+    #[cfg(apxinf_musa_mutlass_fmha)]
+    if (rows, inner, cols) == (1, 17408, 5120) && ctx.caps().mp == 31 {
+        let input = tensor_ptr(activation)?;
+        let weights = tensor_ptr(weight)?;
+        if (input as usize | weights as usize) & 15 == 0 {
+            return ffi::check_runtime(unsafe {
+                ffi::custom::apxinf_musa_mp31_qwen38_decode_down(
+                    input,
+                    weights,
+                    tensor_ptr(output)?,
+                    ctx.stream().handle(),
+                )
+            })
+            .map_err(musa_error);
+        }
     }
     // SAFETY: `require_matrix_bf16` has established that both operands are
     // contiguous 2-D BF16 tensors on this context's device, and `matrix_tensor`

@@ -13,6 +13,7 @@ use apxinf_musa::{kernels::qwen38, ops, transfers, MusaBuffer, MusaContext};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 fn validate_tuning(position: usize, poisoned: bool) -> Result<()> {
@@ -206,13 +207,14 @@ struct Layer {
 /// not a performance path). No quantization or Gemma embedding scaling is used.
 pub struct EagerRunner {
     greedy_token: Option<Tensor>,
-    ctx: MusaContext,
+    ctx: Arc<MusaContext>,
     embedding: Tensor,
     final_norm: Tensor,
     lm_head: Tensor,
     layers: Vec<Layer>,
     request: RequestState,
     capacity: usize,
+    prefill_chunk: usize,
     poisoned: bool,
     prefill_gdn: Option<apxinf_musa::native_gdn_prefill::NativeGdnPrefill>,
     prefill_attention: Option<apxinf_musa::native_attention::NativeAttention>,
@@ -273,10 +275,36 @@ fn upload_root(
 }
 impl EagerRunner {
     pub fn load(path: impl AsRef<Path>, device_id: usize, capacity: usize) -> Result<Self> {
+        Self::load_impl(path.as_ref(), device_id, capacity, None, false)
+    }
+
+    pub(super) fn load_with_tuning(
+        path: impl AsRef<Path>,
+        device_id: usize,
+        capacity: usize,
+        tuning: Option<(apxinf_musa::tuning::TuningMode, apxinf_musa::tuning::TuningPaths)>,
+    ) -> Result<Self> {
+        Self::load_impl(path.as_ref(), device_id, capacity, tuning, true)
+    }
+
+    fn load_impl(
+        path: &Path,
+        device_id: usize,
+        capacity: usize,
+        tuning: Option<(apxinf_musa::tuning::TuningMode, apxinf_musa::tuning::TuningPaths)>,
+        serving: bool,
+    ) -> Result<Self> {
+        use apxinf_musa::tuning::{TuningDb, TuningMode};
+
         validate_capacity(capacity, i32::MAX as usize)?;
+        let prefill_chunk = configured_prefill_chunk()?;
+        if serving && std::env::var("APXINF_QWEN38_FFN_DOWN_NT").as_deref() == Ok("1") {
+            return Err(error(
+                "MUSA Qwen3.8 serving requires the qualified KN FFN down projection",
+            ));
+        }
         let mate_qk_norm=std::env::var("APXINF_QWEN38_MATE_QK_NORM").ok().as_deref()==Some("1");
 
-        let path = path.as_ref();
         let root = if path.is_dir() {
             path
         } else {
@@ -284,13 +312,27 @@ impl EagerRunner {
         };
         let config = Qwen38Config::from_json_file(&root.join("config.json"))?;
         validate_capacity(capacity, config.text.max_seq_len)?;
-        let ctx = MusaContext::new(device_id)?;
+        let ctx = Arc::new(MusaContext::new(device_id)?);
         let mut shards = Shards::open(path)?;
-        if let Some(bundle)=apxinf_musa::qwen38_bundle::discover().map_err(error)? {
-            let database=apxinf_musa::tuning::TuningDb::from_json_file(bundle.tactics())?;
+        if serving {
+            let (mode, database, paths) = if let Some((mode, paths)) = tuning {
+                let database = paths.tactics.is_file().then(|| paths.load_database()).transpose()?;
+                (mode, database, Some(paths))
+            } else {
+                let database = apxinf_musa::qwen38_bundle::discover()
+                    .map_err(error)?
+                    .map(|bundle| TuningDb::from_json_file(bundle.tactics()))
+                    .transpose()?;
+                (TuningMode::Inference, database, None)
+            };
+            apxinf_musa::qwen38_bundle::configure_serving_tuning(
+                &ctx, mode, database.as_slice(), paths,
+            )?;
+        } else if let Some(bundle)=apxinf_musa::qwen38_bundle::discover().map_err(error)? {
+            let database=TuningDb::from_json_file(bundle.tactics())?;
             let store=database.build_store(ctx.caps(),ctx.library_versions());
             if database.record_count() != 0 && store.record_count() == database.record_count() {
-                apxinf_musa::kernels::gemm::configure_tuning(&ctx, apxinf_musa::tuning::TuningMode::Inference, &[database], None)?;
+                apxinf_musa::kernels::gemm::configure_tuning(&ctx, TuningMode::Inference, &[database], None)?;
             }
         }
 
@@ -307,12 +349,15 @@ impl EagerRunner {
                     cache: KvState::new(&ctx, capacity)?,
                 }
             } else {
+                let workspace = crate::musa_qwen38::model::fixed::LayerWorkspace::new(&ctx)?;
                 let block=Qwen38GdnBf16Block::new(Qwen38GdnBf16Weights::from_hf_layer(
                     &ctx,layer,shards.layer(layer,GDN)?)?);
-                let block=if mate_qk_norm {block.with_mate_qk_norm()} else {block};
+                let block = if mate_qk_norm || workspace.requires_raw_qk() {
+                    block.with_mate_qk_norm()
+                } else {
+                    block
+                };
                 let block=if std::env::var("APXINF_QWEN38_MATE_PREFILL_BETA").ok().as_deref()==Some("1") {block.with_mate_prefill_beta()}else{block};
-                let workspace=crate::musa_qwen38::model::fixed::LayerWorkspace::new(&ctx)?;
-                workspace.validate_gdn_policy(&block)?;
                 Mixer::Gdn {
                     block,
                     state: Qwen38GdnBf16State::zeroed(&ctx)?,
@@ -334,6 +379,7 @@ impl EagerRunner {
             layers,
             request: RequestState::new(capacity)?,
             capacity,
+            prefill_chunk,
             poisoned: false,
             prefill_gdn: None,
             prefill_attention: None,
@@ -341,6 +387,9 @@ impl EagerRunner {
     }
     pub fn position(&self) -> usize {
         self.request.position()
+    }
+    pub(super) fn context(&self) -> &Arc<MusaContext> {
+        &self.ctx
     }
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
@@ -371,8 +420,24 @@ impl EagerRunner {
     pub fn forward_greedy(&mut self,token:u32,start_pos:usize)->Result<u32> {
         validate_forward(&[token],start_pos,self.position(),self.capacity,self.poisoned)?;
         self.prepare_greedy_token()?;
-        let logits=self.forward(&[token],start_pos)?;
-        self.select_greedy(&logits)
+        self.forward_sampled(token, start_pos, Self::select_greedy)
+    }
+
+    pub(super) fn forward_sampled<T>(
+        &mut self,
+        token: u32,
+        start_pos: usize,
+        sample: impl FnOnce(&mut Self, &Tensor) -> Result<T>,
+    ) -> Result<T> {
+        validate_forward(&[token],start_pos,self.position(),self.capacity,self.poisoned)?;
+        self.prepare_decode_attention()?;
+        let mut logits = self.ctx.allocate_output(Shape::new(vec![1, VOCAB]), DType::BF16)?;
+        self.poisoned = true;
+        self.decode_logits_into(token, start_pos, &mut logits)?;
+        let next = sample(self, &logits)?;
+        self.request.complete()?;
+        self.poisoned = false;
+        Ok(next)
     }
     fn prepare_greedy_token(&mut self)->Result<()> {
         if self.greedy_token.is_none() {
@@ -385,19 +450,16 @@ impl EagerRunner {
         let result=(|| {
             qwen38::argmax_bf16(&self.ctx,logits,selected)?;
             self.ctx.synchronize()?;
-            let cpu=transfers::to_cpu(selected)?;
-            let token=cpu.as_i32()?[0];
+            let mut bytes = [0; std::mem::size_of::<i32>()];
+            MusaBuffer::from_tensor(selected).map_err(error)?.copy_to_host(&mut bytes).map_err(error)?;
+            let token = i32::from_ne_bytes(bytes);
             if token<0 || token as usize>=VOCAB {return Err(error("non-finite eager greedy logits"));}
             Ok(token as u32)
         })();
         if result.is_err(){self.poisoned=true;}
         result
     }
-    pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Tensor> {
-        validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
-        let chunk_size=configured_prefill_chunk()?;
-        // Missing/incompatible providers are caller setup errors, checked
-        // before marking or advancing a request.
+    pub(super) fn prepare_prefill(&mut self) -> Result<()> {
         if self.prefill_gdn.is_none() {
             let path=apxinf_musa::qwen38_bundle::library(apxinf_musa::qwen38_bundle::Kernel::GdnPrefill).map_err(error)?
                 .ok_or_else(||error("install a Qwen3.8 kernel bundle beside the executable or set APXINF_QWEN38_PREFILL_LIB"))?;
@@ -410,8 +472,13 @@ impl EagerRunner {
             let path=path.to_str().ok_or_else(||error("attention provider path is not UTF-8"))?;
             self.prefill_attention=Some(apxinf_musa::native_attention::NativeAttention::load(path).map_err(error)?);
         }
+        Ok(())
+    }
+    pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Tensor> {
+        validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
+        self.prepare_prefill()?;
         self.poisoned=true;
-        let result=self.prefill_inner(tokens, start_pos, chunk_size);
+        let result=self.prefill_inner(tokens, start_pos, self.prefill_chunk);
         if result.is_ok() {self.poisoned=false;}
         result
     }
@@ -420,11 +487,17 @@ impl EagerRunner {
         let gdn = self.prefill_gdn.as_ref().unwrap();
         let attention = self.prefill_attention.as_ref().unwrap();
         let mut last_hidden = None;
-        for chunk in tokens.chunks(chunk_tokens) {
+        let mut chunks = tokens.chunks(chunk_tokens).peekable();
+        let final_layer = self.layers.len() - 1;
+        while let Some(chunk) = chunks.next() {
+            let final_chunk = chunks.peek().is_none();
             let mut hidden = apxinf_musa::kernels::embedding::lookup_unscaled_bf16(&self.ctx, &self.embedding, chunk)?;
-            for layer in &mut self.layers {
+            for (index, layer) in self.layers.iter_mut().enumerate() {
                 hidden = match &mut layer.mixer {
                     Mixer::Gdn { block, state, .. } => block.forward_prefill(&self.ctx, &hidden, state, gdn)?,
+                    Mixer::Attention { block, cache } if final_chunk && index == final_layer => {
+                        block.forward_prefill_last(&self.ctx, &hidden, cache, attention)?
+                    }
                     Mixer::Attention { block, cache } => block.forward_prefill(&self.ctx, &hidden, cache, attention)?,
                 };
                 hidden = layer.mlp.forward(&self.ctx, &hidden)?;
@@ -460,11 +533,7 @@ impl EagerRunner {
         }
         result
     }
-    fn forward_inner(
-        &mut self,
-        tokens: &[u32],
-        start: usize,
-    ) -> Result<Tensor> {
+    fn prepare_decode_attention(&mut self) -> Result<()> {
         // The selected attention provider serves both batched prefill and
         // single-token decode; loading it also supports decode-only requests.
         if self.prefill_attention.is_none() {
@@ -473,52 +542,55 @@ impl EagerRunner {
                 self.prefill_attention=Some(apxinf_musa::native_attention::NativeAttention::load(path).map_err(error)?);
             }
         }
+        Ok(())
+    }
+
+    fn forward_inner(&mut self, tokens: &[u32], start: usize) -> Result<Tensor> {
+        self.prepare_decode_attention()?;
         let output = self
             .ctx
             .allocate_output(Shape::new(vec![tokens.len(), VOCAB]), DType::BF16)?;
         let destination = MusaBuffer::from_tensor(&output).map_err(error)?;
         for (index, &token) in tokens.iter().enumerate() {
-            self.request.begin(start + index)?;
-            // MusaBuffer views retain the allocation owner; no host embedding readback.
-            let mut hidden = MusaBuffer::from_tensor(&self.embedding)
-                .map_err(error)?
-                .view(token as usize * HIDDEN * 2, HIDDEN * 2)
-                .map_err(error)?
-                .as_tensor(Shape::new(vec![1, HIDDEN]), DType::BF16)
-                .map_err(error)?;
-            for layer in &mut self.layers {
-                hidden = match &mut layer.mixer {
-                    Mixer::Gdn { block, state, workspace } => {
-                        workspace.forward_decode(&self.ctx, &hidden, state, block, &layer.mlp)?
-                    }
-                    Mixer::Attention { block, cache } => {
-                        let mixed = if let Some(provider) = self.prefill_attention.as_ref() {
-                            block.forward_decode_with_provider(&self.ctx, &hidden, cache, provider)?
-                        } else {
-                            block.forward_decode(&self.ctx, &hidden, cache)?
-                        };
-                        layer.mlp.forward(&self.ctx, &mixed)?
-                    }
-                };
-            }
-            let mut normalized = self.ctx.allocate_output(Shape::new(vec![1, HIDDEN]), DType::BF16)?;
-            qwen38::offset_rms_bf16(&self.ctx, &hidden, &self.final_norm, &mut normalized, RMS_EPS)?;
-            let mut logits = self.ctx.allocate_output(Shape::new(vec![1, VOCAB]), DType::BF16)?;
-            ops::gemm(&self.ctx, ops::GemmArgs::new(&normalized, &self.lm_head, &mut logits))?;
-            destination
+            let mut row = destination
                 .view(index * VOCAB * 2, VOCAB * 2)
                 .map_err(error)?
-                .copy_from_device_async(
-                    &MusaBuffer::from_tensor(&logits).map_err(error)?,
-                    VOCAB * 2,
-                    self.ctx.stream(),
-                )
+                .as_tensor(Shape::new(vec![1, VOCAB]), DType::BF16)
                 .map_err(error)?;
+            self.decode_logits_into(token, start + index, &mut row)?;
             // Async faults must not turn a partially advanced request into a reusable session.
             self.ctx.synchronize()?;
             self.request.complete()?;
         }
         Ok(output)
+    }
+
+    fn decode_logits_into(&mut self, token: u32, start: usize, logits: &mut Tensor) -> Result<()> {
+        self.request.begin(start)?;
+        let mut hidden = MusaBuffer::from_tensor(&self.embedding)
+            .map_err(error)?
+            .view(token as usize * HIDDEN * 2, HIDDEN * 2)
+            .map_err(error)?
+            .as_tensor(Shape::new(vec![1, HIDDEN]), DType::BF16)
+            .map_err(error)?;
+        for layer in &mut self.layers {
+            hidden = match &mut layer.mixer {
+                Mixer::Gdn { block, state, workspace } => {
+                    workspace.forward_decode(&self.ctx, &hidden, state, block, &layer.mlp)?
+                }
+                Mixer::Attention { block, cache } => {
+                    let mixed = if let Some(provider) = self.prefill_attention.as_ref() {
+                        block.forward_decode_with_provider(&self.ctx, &hidden, cache, provider)?
+                    } else {
+                        block.forward_decode(&self.ctx, &hidden, cache)?
+                    };
+                    layer.mlp.forward(&self.ctx, &mixed)?
+                }
+            };
+        }
+        let mut normalized = self.ctx.allocate_output(Shape::new(vec![1, HIDDEN]), DType::BF16)?;
+        qwen38::offset_rms_bf16(&self.ctx, &hidden, &self.final_norm, &mut normalized, RMS_EPS)?;
+        ops::gemm(&self.ctx, ops::GemmArgs::new(&normalized, &self.lm_head, logits))
     }
     /// Clear all GDN state and invalidate KV prefixes. Failed reset stays poisoned.
     pub fn reset(&mut self) -> Result<()> {

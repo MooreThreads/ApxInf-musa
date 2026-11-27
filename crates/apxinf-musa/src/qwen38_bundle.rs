@@ -102,3 +102,18 @@ fn module_path()->Option<PathBuf> {
     #[cfg(not(all(target_os="linux",apxinf_musa_available)))]
     None
 }
+
+pub fn configure_serving_tuning(
+    ctx: &crate::MusaContext,
+    mode: crate::tuning::TuningMode,
+    databases: &[crate::tuning::TuningDb],
+    paths: Option<crate::tuning::TuningPaths>,
+) -> apxinf_core::Result<()> {
+    crate::tuning::configure_with_fixed_bf16(
+        ctx,
+        mode,
+        databases,
+        paths,
+        Some(((1, 5120, 17408), crate::tuning::Bf16Provider::Mublas)),
+    )
+}

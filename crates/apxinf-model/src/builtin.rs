@@ -30,6 +30,8 @@ pub fn register_builtin_models() {
     registry::register("qwen3_vl", load_qwen3vl);
     registry::register("qwen3vl", load_qwen3vl);
     registry::register("qwen_drive", load_qwen_drive);
+    #[cfg(feature = "musa")]
+    registry::register("musa_qwen38", crate::musa_qwen38::load);
     #[cfg(feature = "cuda")]
     registry::register("qwen38", load_qwen38);
     #[cfg(feature = "cuda")]

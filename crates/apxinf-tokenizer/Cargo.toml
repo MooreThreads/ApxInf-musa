@@ -12,7 +12,7 @@ sentencepiece = ["dep:sentencepiece"]
 apxinf-core = { path = "../apxinf-core" }
 tokenizers = "0.20"
 sentencepiece = { version = "0.14", optional = true, features = ["static"] }
-minijinja = { version = "2", features = ["preserve_order"] }
+minijinja = { version = "2", features = ["preserve_order", "unstable_machinery"] }
 # Python-compatible string/dict methods (startswith, endswith, ...) used by
 # HF chat templates.
 minijinja-contrib = { version = "2", features = ["pycompat"] }

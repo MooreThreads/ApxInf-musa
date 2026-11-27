@@ -8,6 +8,35 @@ use minijinja::Environment;
 use serde::{Deserialize, Serialize};
 use tokenizers::{AddedToken, Tokenizer as HfTokenizer};
 
+fn renderable_chat_template(template: &str) -> std::result::Result<String, minijinja::Error> {
+    use minijinja::machinery::{tokenize, Token, WhitespaceConfig};
+
+    let mut rendered = String::with_capacity(template.len());
+    let mut tokens = tokenize(template, false, Default::default(), WhitespaceConfig::default());
+    let mut copied = 0;
+    while let Some(token) = tokens.next() {
+        if !matches!(token?.0, Token::BlockStart) {
+            continue;
+        }
+        let Some((Token::Ident(name @ ("generation" | "endgeneration")), span)) =
+            tokens.next().transpose()?
+        else {
+            continue;
+        };
+        if !matches!(tokens.next().transpose()?, Some((Token::BlockEnd, _))) {
+            return Err(minijinja::Error::new(
+                minijinja::ErrorKind::SyntaxError,
+                format!("{name} does not take arguments"),
+            ));
+        }
+        rendered.push_str(&template[copied..span.start_offset as usize]);
+        rendered.push_str(if name == "generation" { "with" } else { "endwith" });
+        copied = span.end_offset as usize;
+    }
+    rendered.push_str(&template[copied..]);
+    Ok(rendered)
+}
+
 /// Transformers overrides Jinja's HTML-oriented `tojson` with Python
 /// json.dumps: Unicode is preserved by default, HTML is not escaped, object
 /// insertion order is retained, and default separators include spaces.
@@ -497,6 +526,10 @@ impl Tokenizer {
             .map_err(|e| Error::Other(format!("tokenizer decode: {e}")))
     }
 
+    pub fn is_byte_level_decoder(&self) -> bool {
+        matches!(self.inner.get_decoder(), Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_)))
+    }
+
     /// Get the vocabulary size.
     pub fn vocab_size(&self) -> usize {
         self.inner.get_vocab_size(true)
@@ -615,6 +648,7 @@ impl Tokenizer {
     ) -> Result<String> {
         let template_str = self.chat_template.as_ref()
             .ok_or_else(|| Error::Other("no chat template available (missing tokenizer_config.json with chat_template field)".to_string()))?;
+        let compatible_template;
 
         // Create environment and template on demand
         let mut env = Environment::new();
@@ -635,8 +669,16 @@ impl Tokenizer {
         // HF chat templates are written for Jinja2 and freely use Python
         // methods (str.startswith etc.); enable minijinja's pycompat shims.
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        env.add_template("chat", template_str)
-            .map_err(|e| Error::Other(format!("template error: {e}")))?;
+        match env.add_template("chat", template_str) {
+            Err(error) if error.detail() == Some("unknown statement generation") => {
+                compatible_template = renderable_chat_template(template_str)
+                    .map_err(|e| Error::Other(format!("template error: {e}")))?;
+                env.add_template("chat", &compatible_template)
+                    .map_err(|e| Error::Other(format!("template error: {e}")))?;
+            }
+            Err(error) => return Err(Error::Other(format!("template error: {error}"))),
+            Ok(()) => {}
+        }
 
         let tmpl = env
             .get_template("chat")

@@ -159,6 +159,25 @@ impl TuningDb {
         self.records.len()
     }
 
+    pub(crate) fn require_bf16_provider(
+        &self,
+        (rows, cols, inner): (usize, usize, usize),
+        provider: Bf16Provider,
+    ) -> Result<()> {
+        if self.records.iter().any(|record| {
+            record["m"] == rows
+                && record["n"] == cols
+                && record["k"] == inner
+                && record["backend"] != provider.name()
+        }) {
+            return Err(Error::Other(format!(
+                "qualified Qwen3.8 GEMM {rows}x{inner}x{cols} must use {}; choose a fresh tuning directory or a qualified bundle",
+                provider.name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Build the snapshot a session resolves against.
     ///
     /// Degrades instead of failing. A tuning database is an optimisation cache,
@@ -715,6 +734,7 @@ pub struct TuningSession {
     store: RwLock<TacticStore>,
     generation: AtomicU64,
     paths: Option<TuningPaths>,
+    fixed_bf16: Option<((usize, usize, usize), Bf16Provider)>,
 }
 
 impl TuningSession {
@@ -724,6 +744,7 @@ impl TuningSession {
             store: RwLock::new(store),
             generation: AtomicU64::new(next_generation()),
             paths,
+            fixed_bf16: None,
         }
     }
 
@@ -757,6 +778,12 @@ impl TuningSession {
             .read()
             .expect("MUSA tuning store lock is poisoned")
             .lookup_bf16(m, n, k)
+    }
+
+    pub(crate) fn fixed_bf16(&self, shape: (usize, usize, usize)) -> Option<Bf16Provider> {
+        self.fixed_bf16
+            .filter(|(fixed, _)| *fixed == shape)
+            .map(|(_, provider)| provider)
     }
 
     pub(crate) fn record_bf16(
@@ -846,8 +873,21 @@ pub(crate) fn configure(
     databases: &[TuningDb],
     paths: Option<TuningPaths>,
 ) -> Result<()> {
+    configure_with_fixed_bf16(ctx, mode, databases, paths, None)
+}
+
+pub(crate) fn configure_with_fixed_bf16(
+    ctx: &MusaContext,
+    mode: TuningMode,
+    databases: &[TuningDb],
+    paths: Option<TuningPaths>,
+    fixed_bf16: Option<((usize, usize, usize), Bf16Provider)>,
+) -> Result<()> {
     let mut store = TacticStore::default();
     for database in databases {
+        if let Some((shape, provider)) = fixed_bf16 {
+            database.require_bf16_provider(shape, provider)?;
+        }
         let resolved = database.build_store(ctx.caps(), ctx.library_versions());
         store.bf16.extend(resolved.bf16);
         store.records.extend(resolved.records);
@@ -855,8 +895,9 @@ pub(crate) fn configure(
     // After the merge, not per database: extending a bucket index one database
     // at a time would make a collision between them order-dependent.
     store.rebuild_buckets();
-    ctx.install_tuning(TuningSession::new(mode, store, paths))
-        .map_err(musa_error)
+    let mut session = TuningSession::new(mode, store, paths);
+    session.fixed_bf16 = fixed_bf16;
+    ctx.install_tuning(session).map_err(musa_error)
 }
 
 #[cfg(test)]

@@ -10,6 +10,8 @@
 //! module comment in the device file for why this is pinned in writing.
 
 mod sequence;
+mod sampling;
+pub use sampling::create_token_sampler;
 pub use sequence::gdn_causal_conv_prefill;
 
 use apxinf_core::{Error, Result, Tensor};

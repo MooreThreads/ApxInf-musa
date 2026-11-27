@@ -112,21 +112,31 @@ impl AttentionBlock {
     /// Asynchronous device faults require discarding the request state.
     pub fn forward_decode(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState)->Result<Tensor> {
         if input.shape().dims()!=[1,5120] {return Err(Error::Other("attention decode expects [1,5120]".into()));}
-        self.forward_inner(ctx,input,cache,None)
+        self.forward_inner(ctx, input, cache, None, false)
     }
     pub fn forward_decode_with_provider(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState,
         provider:&apxinf_musa::native_attention::NativeAttention)->Result<Tensor> {
         if input.shape().dims()!=[1,5120] {return Err(Error::Other("attention decode expects [1,5120]".into()));}
-        self.forward_inner(ctx,input,cache,Some(provider))
+        self.forward_inner(ctx, input, cache, Some(provider), false)
     }
     /// Batched attention with suffix-aligned causal masking against the entire
     /// existing KV prefix. No token-wise decode traversal or host KV transfer.
     pub fn forward_prefill(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState,
         provider:&apxinf_musa::native_attention::NativeAttention)->Result<Tensor> {
-        self.forward_inner(ctx,input,cache,Some(provider))
+        self.forward_inner(ctx, input, cache, Some(provider), false)
     }
+    pub(crate) fn forward_prefill_last(
+        &self,
+        ctx: &MusaContext,
+        input: &Tensor,
+        cache: &mut KvState,
+        provider: &apxinf_musa::native_attention::NativeAttention,
+    ) -> Result<Tensor> {
+        self.forward_inner(ctx, input, cache, Some(provider), true)
+    }
+
     fn forward_inner(&self, ctx: &MusaContext, input: &Tensor, cache: &mut KvState,
-        provider: Option<&apxinf_musa::native_attention::NativeAttention>) -> Result<Tensor> {
+        provider: Option<&apxinf_musa::native_attention::NativeAttention>, last_query_only: bool) -> Result<Tensor> {
         use apxinf_musa::kernels::qwen38;
         let dims=input.shape().dims();
         if dims.len()!=2 || dims[0]==0 || dims[1]!=5120 {return Err(Error::Other("attention expects nonempty [tokens,5120]".into()));}
@@ -145,33 +155,46 @@ impl AttentionBlock {
             }
         }
         let normalized = offset_norm(ctx, input, &self.input_norm)?;
-        let fused=super::gemm(ctx,&normalized,&self.q,vec![n,12288])?.reshape(vec![n*24,512])?;
-        let mut query=ctx.allocate_output(Shape::new(vec![n*24,256]),DType::BF16)?;
-        let mut gate=ctx.allocate_output(Shape::new(vec![n*24,256]),DType::BF16)?;
+        let queries = if last_query_only { 1 } else { n };
+        let last_query = (queries != n).then(|| last_row(&normalized, n, 5120)).transpose()?;
+        let query_source = last_query.as_ref().unwrap_or(&normalized);
+        let fused=super::gemm(ctx,query_source,&self.q,vec![queries,12288])?.reshape(vec![queries*24,512])?;
+        let mut query=ctx.allocate_output(Shape::new(vec![queries*24,256]),DType::BF16)?;
+        let mut gate=ctx.allocate_output(Shape::new(vec![queries*24,256]),DType::BF16)?;
         qwen38::split_query_and_gate(ctx,&fused,&mut query,&mut gate)?;
         let key=super::gemm(ctx,&normalized,&self.k,vec![n,1024])?.reshape(vec![n*4,256])?;
         let value=super::gemm(ctx,&normalized,&self.v,vec![n,1024])?.reshape(vec![n,4,256])?;
-        let mut query=offset_norm(ctx,&query,&self.q_norm)?.reshape(vec![n,24,256])?;
+        let mut query=offset_norm(ctx,&query,&self.q_norm)?.reshape(vec![queries,24,256])?;
         let mut key=offset_norm(ctx,&key,&self.k_norm)?.reshape(vec![n,4,256])?;
         let mut positions=ctx.allocate_output(Shape::new(vec![n,3]),DType::I32)?;
         qwen38::text_positions(ctx,&mut positions,cache.valid)?;
-        qwen38::rope(ctx, &mut query, &positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
+        let last_position = (queries != n).then(|| last_row(&positions, n, 3)).transpose()?;
+        let query_positions = last_position.as_ref().unwrap_or(&positions);
+        qwen38::rope(ctx, &mut query, query_positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
         qwen38::rope(ctx, &mut key, &positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
         cache.with_appended(ctx, &key, &value, |cache| {
             let (keys, values) = cache.prefix()?;
-            let mut attended = ctx.allocate_output(Shape::new(vec![1, n, 24, 256]), DType::BF16)?;
-            let query = query.reshape(vec![1, n, 24, 256])?;
+            let mut attended = ctx.allocate_output(Shape::new(vec![1, queries, 24, 256]), DType::BF16)?;
+            let query = query.reshape(vec![1, queries, 24, 256])?;
             if let Some(provider) = provider {
                 provider.run(ctx, &query, &keys, &values, &mut attended).map_err(Error::Other)?;
             } else {
                 qwen38::sdpa_bf16(ctx, &query, &keys, &values, &mut attended, false)?;
             }
-            let mut attended = attended.reshape(vec![n * 24, 256])?;
+            let mut attended = attended.reshape(vec![queries * 24, 256])?;
             qwen38::apply_output_gate(ctx, &mut attended, &gate)?;
-            let mut out = super::gemm(ctx, &attended.reshape(vec![n, 6144])?, &self.o, vec![n, 5120])?;
-            qwen38::add_into(ctx, &mut out, input)?;
+            let mut out = super::gemm(ctx, &attended.reshape(vec![queries, 6144])?, &self.o, vec![queries, 5120])?;
+            let last_residual = (queries != n).then(|| last_row(input, n, 5120)).transpose()?;
+            qwen38::add_into(ctx, &mut out, last_residual.as_ref().unwrap_or(input))?;
             Ok(out)
         })
     }
 
+}
+
+fn last_row(input: &Tensor, rows: usize, cols: usize) -> Result<Tensor> {
+    let bytes = cols * input.dtype().size_in_bytes();
+    MusaBuffer::from_tensor(input).map_err(Error::Other)?
+        .view((rows - 1) * bytes, bytes).map_err(Error::Other)?
+        .as_tensor(Shape::new(vec![1, cols]), input.dtype()).map_err(Error::Other)
 }

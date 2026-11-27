@@ -432,14 +432,9 @@ impl ChatEngine for ApxInfChatEngine {
     }
 }
 
-/// Cumulative decoding is required because byte-fallback tokens may not be
-/// valid UTF-8 in isolation. We publish only the prefix that was unchanged by
-/// the following token, then flush the final suffix when generation ends. This
-/// usually adds a one-token stabilization delay. Byte-fallback sequences can
-/// need more tokens: defer replacement characters until final decoding so a
-/// later byte never repairs text that has already been published.
 struct IncrementalTextDecoder<'a> {
     tokenizer: &'a Tokenizer,
+    byte_level: bool,
     token_ids: Vec<u32>,
     previous: String,
     emitted_bytes: usize,
@@ -449,6 +444,7 @@ impl<'a> IncrementalTextDecoder<'a> {
     fn new(tokenizer: &'a Tokenizer) -> Self {
         Self {
             tokenizer,
+            byte_level: tokenizer.is_byte_level_decoder(),
             token_ids: Vec::new(),
             previous: String::new(),
             emitted_bytes: 0,
@@ -461,19 +457,21 @@ impl<'a> IncrementalTextDecoder<'a> {
             .tokenizer
             .decode_with_options(&self.token_ids, false)
             .map_err(|error| error.to_string())?;
-        let mut stable_end = common_prefix_bytes(&self.previous, &current);
+        let stable = if self.byte_level {
+            current.as_str()
+        } else {
+            &self.previous[..common_prefix_bytes(&self.previous, &current)]
+        };
         // Two incomplete prefixes of a three/four-byte code point can both
         // decode to the same replacement character. Equality alone does not
         // make that character stable. A genuine replacement in final output
         // is still preserved by finish().
-        if let Some(replacement) = self.previous[..stable_end].find('\u{fffd}') {
-            stable_end = replacement;
-        }
-        if stable_end < self.emitted_bytes {
+        let stable = stable.split_once('\u{fffd}').map_or(stable, |(text, _)| text);
+        if stable.len() < self.emitted_bytes || !stable.starts_with(&self.previous[..self.emitted_bytes]) {
             return Err("tokenizer changed text that was already streamed".into());
         }
-        let delta = self.previous[self.emitted_bytes..stable_end].to_owned();
-        self.emitted_bytes = stable_end;
+        let delta = stable[self.emitted_bytes..].to_owned();
+        self.emitted_bytes = stable.len();
         self.previous = current;
         Ok((!delta.is_empty()).then_some(delta))
     }

@@ -93,8 +93,13 @@ impl LayerWorkspace {
         })
     }
 
-    pub(crate) fn validate_gdn_policy(&self,gdn:&Qwen38GdnBf16Block)->Result<bool> {
-        let raw=self.native_gdn_enabled && self.native_gdn.as_ref().is_some_and(|l|l.requires_raw_qk());
+    pub(crate) fn requires_raw_qk(&self) -> bool {
+        self.native_gdn_enabled
+            && self.native_gdn.as_ref().is_some_and(NativeGdnLauncher::requires_raw_qk)
+    }
+
+    fn validate_gdn_policy(&self,gdn:&Qwen38GdnBf16Block)->Result<bool> {
+        let raw=self.requires_raw_qk();
         if raw && !gdn.uses_mate_qk_norm() {
             return Err(Error::Other("raw-Q/K native GDN requires the prepared MATE Q/K normalization policy".into()));
         }

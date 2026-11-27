@@ -256,6 +256,17 @@ pub trait LlmTrait {
     /// Backend that owns model tensors and creates the model-neutral sampler.
     fn backend(&self) -> &dyn Backend;
 
+    #[doc(hidden)]
+    fn prepare_token_sampler(
+        &self,
+        spec: TokenSamplingSpec,
+        init: TokenSamplingInit<'_>,
+    ) -> Result<Box<dyn TokenSampler>> {
+        let mut sampler = self.backend().create_token_sampler(spec)?;
+        sampler.begin(init)?;
+        Ok(sampler)
+    }
+
     /// Modalities accepted by [`Self::prefill`]. Text is always supported.
     fn capabilities(&self) -> LlmCapabilities {
         LlmCapabilities::TEXT_ONLY
@@ -463,12 +474,14 @@ where
         vocab_size: model.vocab_size(),
         max_sequence_len: capacity,
     };
-    let mut sampler = model.backend().create_token_sampler(spec)?;
-    sampler.begin(TokenSamplingInit {
-        prompt_token_ids: prompt_tokens,
-        params: &options.sampling,
-        rng: options.rng,
-    })?;
+    let sampler = model.prepare_token_sampler(
+        spec,
+        TokenSamplingInit {
+            prompt_token_ids: prompt_tokens,
+            params: &options.sampling,
+            rng: options.rng,
+        },
+    )?;
 
     model.reset();
     model.prewarm_decode(prompt_tokens.len(), options.max_new_tokens);

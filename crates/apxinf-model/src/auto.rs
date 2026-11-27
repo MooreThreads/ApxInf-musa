@@ -62,6 +62,7 @@ pub struct LoadOptions {
     /// Optional text-model weight dtype. `None` preserves checkpoint dtype
     /// (except CPU backends, which currently require f32).
     pub text_weight_dtype: Option<DType>,
+    pub text_sequence_capacity: Option<usize>,
     pub calibration_path: Option<PathBuf>,
     /// For cuda-new, override the recipe directory. None uses the shared
     /// hardware/toolkit tuning directory; legacy JSON records are not loaded.
@@ -631,14 +632,22 @@ impl AutoModel {
                     ))
                 })?
         };
+        let backend_device = if cfg!(feature = "musa")
+            && model_name == "musa_qwen38"
+            && matches!(device, Device::Musa(_))
+        {
+            Device::Cpu
+        } else {
+            device
+        };
         // Resolve admission before touching a device or loading checkpoint data.
         #[cfg(feature = "cuda")]
         let backend = {
             let recipe = cuda_recipe_options(options)?;
-            create_backend_with_recipe_options(device, recipe.online_tune, recipe.cache_dir)?
+            create_backend_with_recipe_options(backend_device, recipe.online_tune, recipe.cache_dir)?
         };
         #[cfg(not(feature = "cuda"))]
-        let backend = create_backend_with_recipe_options(device, options.autotune, None)?;
+        let backend = create_backend_with_recipe_options(backend_device, options.autotune, None)?;
         let mut loaded = factory(path, device, backend, options)?;
         if let LoadedModel::Text {
             generation_defaults,

@@ -334,6 +334,122 @@ extern "C" musaError_t apxinf_musa_qwen38_argmax_bf16(
   return musaGetLastError();
 }
 
+struct Qwen38RankedLogit {
+  float value;
+  int token;
+};
+
+constexpr int QWEN38_SAMPLE_THREADS = 256;
+constexpr int QWEN38_SAMPLE_TILE = 1024;
+constexpr int QWEN38_SAMPLE_MAX_K = 32;
+
+__device__ bool qwen38_ranks_before(Qwen38RankedLogit left, Qwen38RankedLogit right) {
+  if (left.token < 0) return false;
+  if (right.token < 0 || left.value > right.value) return true;
+  if (left.value != right.value) return false;
+  if (left.value == 0.0f && signbit(left.value) != signbit(right.value))
+    return !signbit(left.value);
+  return left.token < right.token;
+}
+
+__device__ Qwen38RankedLogit qwen38_next_rank(
+    const __mt_bfloat16* logits, const Qwen38RankedLogit* candidates,
+    int start, int end, float temperature, Qwen38RankedLogit upper) {
+  Qwen38RankedLogit best{-INFINITY, -1};
+  for (int index = start + threadIdx.x; index < end; index += blockDim.x) {
+    Qwen38RankedLogit current;
+    if (logits) {
+      float value = __bfloat162float(logits[index]);
+      if (isnan(value) || value == -INFINITY) continue;
+      if (value == INFINITY) value = __int_as_float(0x7f7fffff);
+      current = {value / temperature, index};
+    } else {
+      current = candidates[index];
+    }
+    if ((upper.token < 0 || qwen38_ranks_before(upper, current)) &&
+        qwen38_ranks_before(current, best)) best = current;
+  }
+  return best;
+}
+
+__device__ void qwen38_rank_tile(
+    const __mt_bfloat16* logits, const Qwen38RankedLogit* candidates,
+    int start, int end, float temperature, int top_k,
+    Qwen38RankedLogit* ranked, Qwen38RankedLogit* reduce) {
+  auto next = qwen38_next_rank(logits, candidates, start, end, temperature, {-INFINITY, -1});
+  for (int rank = 0; rank < top_k; ++rank) {
+    reduce[threadIdx.x] = next;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+      if (threadIdx.x < stride && qwen38_ranks_before(reduce[threadIdx.x + stride], reduce[threadIdx.x]))
+        reduce[threadIdx.x] = reduce[threadIdx.x + stride];
+      __syncthreads();
+    }
+    auto winner = reduce[0];
+    if (threadIdx.x == 0) ranked[rank] = winner;
+    __syncthreads();
+    if (winner.token >= 0 && next.token == winner.token)
+      next = qwen38_next_rank(logits, candidates, start, end, temperature, winner);
+  }
+}
+
+__global__ void qwen38_sample_tiles(const __mt_bfloat16* logits, int count,
+                                    float temperature, int top_k, Qwen38RankedLogit* output) {
+  __shared__ Qwen38RankedLogit reduce[QWEN38_SAMPLE_THREADS];
+  const int start = blockIdx.x * QWEN38_SAMPLE_TILE;
+  qwen38_rank_tile(logits, nullptr, start, start + min(count - start, QWEN38_SAMPLE_TILE),
+                   temperature, top_k, output + blockIdx.x * top_k, reduce);
+}
+
+__global__ void qwen38_sample_top_p(const Qwen38RankedLogit* candidates, int count,
+                                    int top_k, float top_p, float draw, int* output) {
+  __shared__ Qwen38RankedLogit reduce[QWEN38_SAMPLE_THREADS];
+  __shared__ Qwen38RankedLogit ranked[QWEN38_SAMPLE_MAX_K];
+  qwen38_rank_tile(nullptr, candidates, 0, count, 1.0f, top_k, ranked, reduce);
+  if (threadIdx.x != 0) return;
+  output[0] = -1;
+  if (ranked[0].token < 0 || !isfinite(ranked[0].value)) return;
+  float weights[QWEN38_SAMPLE_MAX_K];
+  float total = 0.0f;
+  int valid = 0;
+  while (valid < top_k && ranked[valid].token >= 0) {
+    weights[valid] = expf(ranked[valid].value - ranked[0].value);
+    total += weights[valid++];
+  }
+  float retained = 0.0f;
+  int nucleus = 0;
+  const float cutoff = top_p * total;
+  do {
+    retained += weights[nucleus++];
+  } while (nucleus < valid && retained < cutoff);
+  const float target = draw * retained;
+  float cumulative = 0.0f;
+  int selected = 0;
+  while (selected + 1 < nucleus) {
+    cumulative += weights[selected];
+    if (target < cumulative) break;
+    ++selected;
+  }
+  output[0] = ranked[selected].token;
+  output[1] = __float_as_int(logf(weights[selected] / retained));
+}
+
+extern "C" musaError_t apxinf_musa_qwen38_sample_bf16(
+    const void* values, int count, float temperature, int top_k,
+    float top_p, float draw, void* scratch, void* output, musaStream_t stream) {
+  if (!values || !scratch || !output || count <= 0 || top_k <= 0 ||
+      top_k > QWEN38_SAMPLE_MAX_K || top_k > count) return musaErrorInvalidValue;
+  const int tiles = (count - 1) / QWEN38_SAMPLE_TILE + 1;
+  auto* candidates = static_cast<Qwen38RankedLogit*>(scratch);
+  qwen38_sample_tiles<<<tiles, QWEN38_SAMPLE_THREADS, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(values), count, temperature, top_k, candidates);
+  const auto status = musaGetLastError();
+  if (status != musaSuccess) return status;
+  qwen38_sample_top_p<<<1, QWEN38_SAMPLE_THREADS, 0, stream>>>(
+      candidates, tiles * top_k, top_k, top_p, draw, static_cast<int*>(output));
+  return musaGetLastError();
+}
+
 // HF Qwen RMSNorm: form (1 + raw offset) in F32, round only final output.
 __global__ void qwen38_offset_rms_kernel(const __mt_bfloat16* x,
  const __mt_bfloat16* weight, __mt_bfloat16* out, int cols, float eps) {
