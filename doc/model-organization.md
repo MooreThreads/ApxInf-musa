@@ -33,7 +33,8 @@ There is no Python `AutoModel` binding or Python PI0.5 network class.
 | `hip_gr00t/` | GR00T N1.7 written directly against HIP: `model/` (`HipGr00tModel<B>`, `ModelVariant`, public stage methods, `blocks/`), `model_runner/` (validation, plan cache, embodiment selection, `prepare.rs` lifecycle), `weights/` (host tree, BF16 device tree, `EmbodimentSource`); registered as `Gr00tN1d7-hip`; [HIP port notes](hip-gr00t.md) |
 | `llama/` | `GeneralLlama` in `general.rs`, family weights and decode graph; legacy `LlamaModel` remains in `model.rs` |
 | `qwen_drive/` | Planning VLA: `load.rs`, `model/mod.rs`, one `model/blocks/bf16.rs`, `model_runner/` execution state/local GDN graphs, and `weights/`; [scope and current limits](qwen-drive-benchmark.md) |
-| `qwen3vl/` | `GeneralQwen3VL` in `general.rs`, text/vision weights, vision computation and family-specific multimodal/decode state |
+| `qwen3vl/` | General Qwen3-VL model and checkpoint loader |
+| `musa_qwen3vl/` | Self-contained native MUSA port: local checkpoint config and weights, BF16 text/image inference, and decode state |
 
 New VLA code names forward computation `Model` and execution ownership
 `ModelRunner`. These are roles inside the family, not new shared base classes.
