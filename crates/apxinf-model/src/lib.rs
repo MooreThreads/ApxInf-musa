@@ -44,6 +44,8 @@ pub mod pi0fast;
 pub mod profiling;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
+#[cfg(any(feature = "cuda", feature = "musa"))]
+mod qwen38_vision;
 pub mod qwen3vl;
 pub mod qwen_drive;
 pub mod registry;

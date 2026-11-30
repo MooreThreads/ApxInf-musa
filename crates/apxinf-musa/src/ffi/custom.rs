@@ -14,6 +14,18 @@ use std::ffi::c_void;
 use super::musa::musaError_t;
 
 extern "C" {
+    pub fn apxinf_musa_bilinear_position_add_bf16(
+        table: *const c_void,
+        patches: *mut c_void,
+        positions: *mut c_void,
+        source_side: i32,
+        height: i32,
+        width: i32,
+        hidden: i32,
+        merge: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
     #[cfg(apxinf_musa_mutlass_fmha)]
     pub fn apxinf_musa_mp31_qwen38_decode_down(
         input: *const c_void,

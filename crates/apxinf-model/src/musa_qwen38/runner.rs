@@ -7,7 +7,13 @@ use super::{
         Qwen38GdnBf16Block, Qwen38GdnBf16State, Qwen38GdnBf16Weights,
     },
     request::RequestState,
+    vision,
 };
+use crate::qwen38_vision::{
+    rope_positions, single_image_grid, VisionWeights, IMAGE_TOKEN_ID, PATCH_WIDTH, VISION_MERGE,
+    VISION_PATCH_SIZE, VISION_TEMPORAL_PATCH_SIZE,
+};
+use crate::{vision_preprocess::VisionContract, ImageInput};
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use apxinf_musa::{kernels::qwen38, ops, transfers, MusaBuffer, MusaContext};
 use std::{
@@ -201,6 +207,29 @@ struct Layer {
     mlp: Qwen38MlpBf16,
 }
 
+struct ImagePrefill {
+    offset: usize,
+    embeddings: Tensor,
+    positions: Tensor,
+}
+
+impl ImagePrefill {
+    fn insert(&self, ctx: &MusaContext, hidden: &Tensor, start: usize, rows: usize) -> Result<()> {
+        let first = self.offset.max(start);
+        let end = (self.offset + self.embeddings.shape().dims()[0]).min(start + rows);
+        if first < end {
+            let row_bytes = HIDDEN * DType::BF16.size_in_bytes();
+            let bytes = (end - first) * row_bytes;
+            let source = MusaBuffer::from_tensor(&self.embeddings).map_err(error)?
+                .view((first - self.offset) * row_bytes, bytes).map_err(error)?;
+            MusaBuffer::from_tensor(hidden).map_err(error)?
+                .view((first - start) * row_bytes, bytes).map_err(error)?
+                .copy_from_device_async(&source, bytes, ctx.stream()).map_err(error)?;
+        }
+        Ok(())
+    }
+}
+
 /// Single-sequence eager runner. Outputs remain on the MUSA device in BF16.
 /// An execution error poisons the whole request until a successful reset.
 /// Every token is synchronized before its position is committed (correctness,
@@ -211,8 +240,10 @@ pub struct EagerRunner {
     embedding: Tensor,
     final_norm: Tensor,
     lm_head: Tensor,
+    vision: Option<(VisionContract, VisionWeights)>,
     layers: Vec<Layer>,
     request: RequestState,
+    rope_delta: isize,
     capacity: usize,
     prefill_chunk: usize,
     poisoned: bool,
@@ -267,7 +298,7 @@ fn upload_root(
         return Err(error(format!("{name}: expected native BF16 {shape:?}")));
     }
     let prepared = if transpose {
-        super::model::transpose_hf_bf16(&raw)?
+        super::model::transpose_hf_bf16(&raw.reshape(vec![shape[0], shape[1..].iter().product()])?)?
     } else {
         raw
     };
@@ -314,6 +345,17 @@ impl EagerRunner {
         validate_capacity(capacity, config.text.max_seq_len)?;
         let ctx = Arc::new(MusaContext::new(device_id)?);
         let mut shards = Shards::open(path)?;
+        let vision_contract = if serving && shards.locations.keys().any(|key| key.starts_with("model.visual.")) {
+            let contract = VisionContract::from_dir(root, "musa_qwen38", 1, DType::BF16)?;
+            if (contract.patch_size, contract.temporal_patch_size, contract.spatial_merge_size, contract.image_token_id)
+                != (VISION_PATCH_SIZE, VISION_TEMPORAL_PATCH_SIZE, VISION_MERGE, IMAGE_TOKEN_ID)
+            {
+                return Err(error("unsupported MUSA Qwen3.8 image processor geometry or token ID"));
+            }
+            Some(contract)
+        } else {
+            None
+        };
         if serving {
             let (mode, database, paths) = if let Some((mode, paths)) = tuning {
                 let database = paths.tactics.is_file().then(|| paths.load_database()).transpose()?;
@@ -369,6 +411,11 @@ impl EagerRunner {
         }
         let final_norm = upload_root(&mut shards, &ctx, NORM, &[HIDDEN], false)?;
         let lm_head = upload_root(&mut shards, &ctx, HEAD, &[VOCAB, HIDDEN], true)?;
+        let vision = vision_contract.map(|contract| {
+            VisionWeights::from_checkpoint(|name, shape, transpose| {
+                upload_root(&mut shards, &ctx, name, shape, transpose)
+            }).map(|weights| (contract, weights))
+        }).transpose()?;
         ctx.synchronize()?;
         Ok(Self {
             greedy_token: None,
@@ -376,8 +423,10 @@ impl EagerRunner {
             embedding,
             final_norm,
             lm_head,
+            vision,
             layers,
             request: RequestState::new(capacity)?,
+            rope_delta: 0,
             capacity,
             prefill_chunk,
             poisoned: false,
@@ -478,27 +527,81 @@ impl EagerRunner {
         validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
         self.prepare_prefill()?;
         self.poisoned=true;
-        let result=self.prefill_inner(tokens, start_pos, self.prefill_chunk);
+        let result=self.prefill_inner(tokens, start_pos, None);
         if result.is_ok() {self.poisoned=false;}
         result
     }
-    fn prefill_inner(&mut self, tokens: &[u32], start_pos: usize, chunk_tokens: usize) -> Result<Tensor> {
+    pub(super) fn vision_contract(&self) -> Option<&VisionContract> {
+        self.vision.as_ref().map(|(contract, _)| contract)
+    }
+
+    pub(super) fn prefill_with_image(&mut self, tokens: &[u32], image: ImageInput<'_>) -> Result<Tensor> {
+        validate_forward(tokens, 0, self.position(), self.capacity, self.poisoned)?;
+        let (_, weights) = self.vision.as_ref().ok_or_else(|| error("MUSA Qwen3.8 checkpoint has no vision tower"))?;
+        let pixels = image.pixel_values;
+        let [patches, PATCH_WIDTH] = *pixels.shape().dims() else {
+            return Err(error(format!("MUSA Qwen3.8 pixel values must be [patches, {PATCH_WIDTH}]")));
+        };
+        if pixels.dtype() != DType::BF16 {
+            return Err(error("MUSA Qwen3.8 pixel values must be BF16"));
+        }
+        let (height, width) = single_image_grid(image.grid_thw, patches)?;
+        let positions = rope_positions(tokens, image.grid_thw)?;
+        let offset = tokens.iter().position(|&token| token == IMAGE_TOKEN_ID)
+            .ok_or_else(|| error("MUSA Qwen3.8 image prompt has no image placeholders"))?;
+        let next_position = positions.iter().flatten().copied().max().unwrap_or(0) as isize + 1;
+        let position_values: Vec<i32> = positions.into_iter().flatten().map(|value| value as i32).collect();
+        let positions = Tensor::from_i32(vec![tokens.len(), 3], &position_values)?;
+        let positions = transfers::to_device(&positions, self.ctx.device_id())?;
+        self.poisoned = true;
+        let embeddings = vision::forward(&self.ctx, weights, pixels, height, width)?;
+        let result = self.prefill_inner(tokens, 0, Some(&ImagePrefill { offset, embeddings, positions }));
+        if result.is_ok() {
+            self.rope_delta = next_position - tokens.len() as isize;
+            self.poisoned = false;
+        }
+        result
+    }
+
+    fn shifted_positions(&self, start: usize, rows: usize) -> Result<Option<Tensor>> {
+        if self.rope_delta == 0 {
+            return Ok(None);
+        }
+        let start = start.checked_add_signed(self.rope_delta)
+            .ok_or_else(|| error("MUSA Qwen3.8 shifted mRoPE position is out of range"))?;
+        let mut positions = self.ctx.allocate_output(Shape::new(vec![rows, 3]), DType::I32)?;
+        qwen38::text_positions(&self.ctx, &mut positions, start)?;
+        Ok(Some(positions))
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32], start_pos: usize, image: Option<&ImagePrefill>) -> Result<Tensor> {
         self.request.begin_span(start_pos, tokens.len())?;
         let gdn = self.prefill_gdn.as_ref().unwrap();
         let attention = self.prefill_attention.as_ref().unwrap();
         let mut last_hidden = None;
-        let mut chunks = tokens.chunks(chunk_tokens).peekable();
+        let mut chunks = tokens.chunks(self.prefill_chunk).enumerate().peekable();
         let final_layer = self.layers.len() - 1;
-        while let Some(chunk) = chunks.next() {
+        while let Some((chunk_index, chunk)) = chunks.next() {
             let final_chunk = chunks.peek().is_none();
             let mut hidden = apxinf_musa::kernels::embedding::lookup_unscaled_bf16(&self.ctx, &self.embedding, chunk)?;
+            let start = chunk_index * self.prefill_chunk;
+            let positions = if let Some(image) = image {
+                image.insert(&self.ctx, &hidden, start, chunk.len())?;
+                let row_bytes = 3 * DType::I32.size_in_bytes();
+                let positions = MusaBuffer::from_tensor(&image.positions).map_err(error)?
+                    .view(start * row_bytes, chunk.len() * row_bytes).map_err(error)?
+                    .as_tensor(Shape::new(vec![chunk.len(), 3]), DType::I32).map_err(error)?;
+                Some(positions)
+            } else {
+                self.shifted_positions(start_pos + start, chunk.len())?
+            };
             for (index, layer) in self.layers.iter_mut().enumerate() {
                 hidden = match &mut layer.mixer {
                     Mixer::Gdn { block, state, .. } => block.forward_prefill(&self.ctx, &hidden, state, gdn)?,
-                    Mixer::Attention { block, cache } if final_chunk && index == final_layer => {
-                        block.forward_prefill_last(&self.ctx, &hidden, cache, attention)?
-                    }
-                    Mixer::Attention { block, cache } => block.forward_prefill(&self.ctx, &hidden, cache, attention)?,
+                    Mixer::Attention { block, cache } => block.forward_positioned(
+                        &self.ctx, &hidden, cache, Some(attention),
+                        final_chunk && index == final_layer, positions.as_ref(),
+                    )?,
                 };
                 hidden = layer.mlp.forward(&self.ctx, &hidden)?;
             }
@@ -567,6 +670,7 @@ impl EagerRunner {
 
     fn decode_logits_into(&mut self, token: u32, start: usize, logits: &mut Tensor) -> Result<()> {
         self.request.begin(start)?;
+        let positions = self.shifted_positions(start, 1)?;
         let mut hidden = MusaBuffer::from_tensor(&self.embedding)
             .map_err(error)?
             .view(token as usize * HIDDEN * 2, HIDDEN * 2)
@@ -579,11 +683,9 @@ impl EagerRunner {
                     workspace.forward_decode(&self.ctx, &hidden, state, block, &layer.mlp)?
                 }
                 Mixer::Attention { block, cache } => {
-                    let mixed = if let Some(provider) = self.prefill_attention.as_ref() {
-                        block.forward_decode_with_provider(&self.ctx, &hidden, cache, provider)?
-                    } else {
-                        block.forward_decode(&self.ctx, &hidden, cache)?
-                    };
+                    let mixed = block.forward_positioned(
+                        &self.ctx, &hidden, cache, self.prefill_attention.as_ref(), false, positions.as_ref(),
+                    )?;
                     layer.mlp.forward(&self.ctx, &mixed)?
                 }
             };
@@ -611,6 +713,7 @@ impl EagerRunner {
         }
         self.ctx.synchronize()?;
         self.request.reset();
+        self.rope_delta = 0;
         self.poisoned = false;
         Ok(())
     }

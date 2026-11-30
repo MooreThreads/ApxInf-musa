@@ -3,6 +3,7 @@ pub mod model;
 pub mod request;
 pub mod runner;
 mod config;
+mod vision;
 mod weights;
 pub(crate) use config::Qwen38Config;
 
@@ -20,7 +21,7 @@ use apxinf_musa::tuning::{TuningMode, TuningPaths};
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::llm_trait::{GeneratedToken, TokenSequence};
-use crate::{LlmInput, LlmTrait};
+use crate::{LlmCapabilities, LlmInput, LlmTrait};
 
 pub(crate) fn load(
     path: &Path,
@@ -153,11 +154,11 @@ impl LlmTrait for TextRunner {
     }
 
     fn prefill(&mut self, input: LlmInput<'_>) -> Result<Tensor> {
-        if input.image.is_some() {
-            return Err(Error::Other("MUSA Qwen3.8 is text-only".into()));
-        }
         self.ensure_reset()?;
-        self.runner.prefill(input.token_ids, 0)
+        match input.image {
+            Some(image) => self.runner.prefill_with_image(input.token_ids, image),
+            None => self.runner.prefill(input.token_ids, 0),
+        }
     }
 
     fn prepare_token_sampler(
@@ -204,6 +205,14 @@ impl LlmTrait for TextRunner {
 
     fn sequence_capacity(&self) -> Option<usize> {
         Some(self.capacity)
+    }
+
+    fn capabilities(&self) -> LlmCapabilities {
+        LlmCapabilities { image: self.vision_contract().is_some() }
+    }
+
+    fn vision_contract(&self) -> Option<&crate::vision_preprocess::VisionContract> {
+        self.runner.vision_contract()
     }
 
     fn vocab_size(&self) -> usize {

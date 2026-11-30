@@ -310,7 +310,7 @@ impl Qwen38 {
                         .into(),
                 )
             })?;
-            let positions = vision::rope_positions(token_ids, grid_thw)?;
+        let positions = crate::qwen38_vision::rope_positions(token_ids, grid_thw)?;
             let pixels = vision::upload_pixels(&self.ctx, pixel_values)?;
             // Reuse the scratch and its prepared executions when the patch
             // count repeats; a different shape needs both rebuilt, since the

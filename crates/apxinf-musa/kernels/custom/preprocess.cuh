@@ -1,5 +1,39 @@
 #pragma once
 
+__global__ void bilinear_position_add_bf16_kernel(
+    const __mt_bfloat16* table, __mt_bfloat16* patches, int32_t* positions,
+    int source_side, int height, int width, int hidden, int merge) {
+  const int patch = blockIdx.x;
+  const int tile = patch / (merge * merge);
+  const int row = tile / (width / merge) * merge + patch / merge % merge;
+  const int col = tile % (width / merge) * merge + patch % merge;
+  if (threadIdx.x == 0) {
+    positions[2LL * patch] = row;
+    positions[2LL * patch + 1] = col;
+  }
+  const float y = height > 1 ? float(row) * (source_side - 1) / (height - 1) : 0.0f;
+  const float x = width > 1 ? float(col) * (source_side - 1) / (width - 1) : 0.0f;
+  const int y0 = min(int(y), source_side - 1);
+  const int x0 = min(int(x), source_side - 1);
+  const int y1 = min(y0 + 1, source_side - 1);
+  const int x1 = min(x0 + 1, source_side - 1);
+  const float dy = y - y0, dx = x - x0;
+  const auto* top_left = table + (int64_t(y0) * source_side + x0) * hidden;
+  const auto* top_right = table + (int64_t(y0) * source_side + x1) * hidden;
+  const auto* bottom_left = table + (int64_t(y1) * source_side + x0) * hidden;
+  const auto* bottom_right = table + (int64_t(y1) * source_side + x1) * hidden;
+  auto* output = patches + int64_t(patch) * hidden;
+  for (int channel = threadIdx.x; channel < hidden; channel += blockDim.x) {
+    const float position =
+        (1.0f - dy) * (1.0f - dx) * __bfloat162float(top_left[channel]) +
+        (1.0f - dy) * dx * __bfloat162float(top_right[channel]) +
+        dy * (1.0f - dx) * __bfloat162float(bottom_left[channel]) +
+        dy * dx * __bfloat162float(bottom_right[channel]);
+    output[channel] = __float2bfloat16(__bfloat162float(output[channel]) +
+                                      __bfloat162float(__float2bfloat16(position)));
+  }
+}
+
 // Derived in part from `crates/apxinf-cuda/kernels/custom/` (Apache-2.0,
 // Copyright 2026 apxinf contributors); the differences are explained below.
 

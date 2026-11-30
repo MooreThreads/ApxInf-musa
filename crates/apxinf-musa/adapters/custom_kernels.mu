@@ -1874,6 +1874,16 @@ extern "C" musaError_t apxinf_musa_rgb_u8_to_patches_bf16(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_bilinear_position_add_bf16(
+    const void* table, void* patches, void* positions, int source_side,
+    int height, int width, int hidden, int merge, musaStream_t stream) {
+  bilinear_position_add_bf16_kernel<<<height * width, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(table),
+      static_cast<__mt_bfloat16*>(patches), static_cast<int32_t*>(positions),
+      source_side, height, width, hidden, merge);
+  return musaGetLastError();
+}
+
 // ── W8A8 activation quantization ─────────────────────────────────────────
 
 // Row-quantize a BF16 `[rows, cols]` activation to INT8, with FP16 row scales.

@@ -179,49 +179,8 @@ pub(crate) fn forward(
     Ok(output)
 }
 
-/// The single-image contract, checked before any device work.
-///
-/// The tower runs Attention through the dense semantic, which is one
-/// self-attention span. Several images, or a video's `t > 1`, need Attention
-/// segmented per frame -- Transformers builds `cu_seqlens` with
-/// `repeat_interleave(h * w, t)` -- so fusing them into one span would let
-/// patches attend across an image or frame boundary. Reject instead.
-fn single_image_grid(grid_thw: &[[u32; 3]], total_patches: usize) -> Result<(usize, usize)> {
-    let &[t, h, w] = match grid_thw {
-        [grid] => grid,
-        grids => {
-            return Err(Error::Other(format!(
-                "qwen38 image input takes one image per request, got {} grids",
-                grids.len()
-            )))
-        }
-    };
-    if t != 1 {
-        return Err(Error::Other(format!(
-            "qwen38 image input requires grid t = 1, got {t}; video needs per-frame \
-             attention segmentation and three-axis positions this path does not build"
-        )));
-    }
-    let (h, w) = (h as usize, w as usize);
-    if h == 0 || w == 0 || h % VISION_MERGE != 0 || w % VISION_MERGE != 0 {
-        return Err(Error::Other(format!(
-            "qwen38 image grid [1, {h}, {w}] is invalid for merge {VISION_MERGE}"
-        )));
-    }
-    let patches = h
-        .checked_mul(w)
-        .ok_or_else(|| Error::Other("qwen38 image grid is too large".into()))?;
-    if patches != total_patches {
-        return Err(Error::Other(format!(
-            "qwen38 image grid covers {patches} patches but pixel_values has {total_patches}"
-        )));
-    }
-    Ok((h, w))
-}
-
 fn prepare(pixel_values: &Tensor, grid_thw: &[[u32; 3]]) -> Result<PreparedVision> {
-    let patch_width =
-        VISION_CHANNELS * VISION_TEMPORAL_PATCH_SIZE * VISION_PATCH_SIZE * VISION_PATCH_SIZE;
+    let patch_width = PATCH_WIDTH;
     let dims = pixel_values.shape().dims();
     if grid_thw.is_empty() || dims.len() != 2 || dims[1] != patch_width {
         return Err(Error::Other(format!(
@@ -594,59 +553,6 @@ pub(crate) fn embed_and_replace(
     gather.row_map = Some(&row_map);
     ops::gather(ctx, gather)?;
     Ok(output)
-}
-
-/// Qwen3.5 three-axis language positions for an image-only multimodal prompt.
-pub(crate) fn rope_positions(token_ids: &[u32], grid_thw: &[[u32; 3]]) -> Result<Vec<[u32; 3]>> {
-    let mut positions = Vec::with_capacity(token_ids.len());
-    let mut current = 0u32;
-    let mut grid_index = 0usize;
-    let mut index = 0usize;
-    while index < token_ids.len() {
-        if token_ids[index] != IMAGE_TOKEN_ID {
-            positions.push([current; 3]);
-            current += 1;
-            index += 1;
-            continue;
-        }
-        let &[t, h, w] = grid_thw.get(grid_index).ok_or_else(|| {
-            Error::Other("qwen38 image prompt has more image groups than grids".into())
-        })?;
-        grid_index += 1;
-        if h % VISION_MERGE as u32 != 0 || w % VISION_MERGE as u32 != 0 {
-            return Err(Error::Other(
-                "qwen38 image grid is not merge-aligned".into(),
-            ));
-        }
-        let merged_h = h / VISION_MERGE as u32;
-        let merged_w = w / VISION_MERGE as u32;
-        let image_tokens = t as usize * merged_h as usize * merged_w as usize;
-        if index + image_tokens > token_ids.len()
-            || token_ids[index..index + image_tokens]
-                .iter()
-                .any(|&token| token != IMAGE_TOKEN_ID)
-        {
-            return Err(Error::Other(format!(
-                "qwen38 image placeholder group at token {index} does not contain {image_tokens} tokens"
-            )));
-        }
-        for temporal in 0..t {
-            for row in 0..merged_h {
-                for column in 0..merged_w {
-                    positions.push([current + temporal, current + row, current + column]);
-                }
-            }
-        }
-        current += merged_h.max(merged_w);
-        index += image_tokens;
-    }
-    if grid_index != grid_thw.len() {
-        return Err(Error::Other(format!(
-            "qwen38 image prompt used {grid_index} grids but received {}",
-            grid_thw.len()
-        )));
-    }
-    Ok(positions)
 }
 
 #[cfg(test)]

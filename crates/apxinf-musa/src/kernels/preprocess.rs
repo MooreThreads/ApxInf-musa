@@ -17,6 +17,50 @@ use crate::kernels::check_native;
 use crate::kernels::native_unavailable;
 use crate::kernels::not_ported;
 
+/// Interpolate a square learned position table, add it to merge-major patch
+/// embeddings and write the corresponding axial positions.
+pub fn bilinear_position_add_bf16(
+    ctx: &MusaContext,
+    table: &Tensor,
+    source_side: usize,
+    grid: [usize; 2],
+    merge: usize,
+    patches: &mut Tensor,
+    positions: &mut Tensor,
+) -> Result<()> {
+    const OP: &str = "bilinear position add";
+    let [height, width] = grid;
+    let shape = || Error::Other(format!("MUSA {OP}: invalid grid or position table"));
+    let count = height.checked_mul(width).filter(|&value| value <= i32::MAX as usize)
+        .ok_or_else(shape)?;
+    let source_count = source_side.checked_mul(source_side).ok_or_else(shape)?;
+    let [table_rows, hidden] = *table.shape().dims() else { return Err(shape()); };
+    if count == 0 || source_count == 0 || table_rows != source_count || hidden == 0
+        || merge == 0 || height % merge != 0 || width % merge != 0
+        || positions.shape().dims() != [count, 2]
+    {
+        return Err(shape());
+    }
+    require_dtype_on(ctx, table, DType::BF16, OP, "table")?;
+    require_output_tensor(ctx, patches, &[count, hidden], OP, "patches")?;
+    require_dtype_on(ctx, positions, DType::I32, OP, "positions")?;
+    #[cfg(apxinf_musa_available)]
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_bilinear_position_add_bf16(
+                tensor_ptr(table)?, tensor_ptr(patches)?, tensor_ptr(positions)?,
+                checked_i32(OP, "source_side", source_side)?,
+                checked_i32(OP, "height", height)?, checked_i32(OP, "width", width)?,
+                checked_i32(OP, "hidden", hidden)?, checked_i32(OP, "merge", merge)?,
+                ctx.stream().handle(),
+            ),
+            OP,
+        )
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable(OP))
+}
+
 /// Memory layout of a fixed-shape batch of RGB `uint8` images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageLayout {

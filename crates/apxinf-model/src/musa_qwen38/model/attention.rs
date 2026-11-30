@@ -112,31 +112,28 @@ impl AttentionBlock {
     /// Asynchronous device faults require discarding the request state.
     pub fn forward_decode(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState)->Result<Tensor> {
         if input.shape().dims()!=[1,5120] {return Err(Error::Other("attention decode expects [1,5120]".into()));}
-        self.forward_inner(ctx, input, cache, None, false)
+        self.forward_positioned(ctx, input, cache, None, false, None)
     }
     pub fn forward_decode_with_provider(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState,
         provider:&apxinf_musa::native_attention::NativeAttention)->Result<Tensor> {
         if input.shape().dims()!=[1,5120] {return Err(Error::Other("attention decode expects [1,5120]".into()));}
-        self.forward_inner(ctx, input, cache, Some(provider), false)
+        self.forward_positioned(ctx, input, cache, Some(provider), false, None)
     }
     /// Batched attention with suffix-aligned causal masking against the entire
     /// existing KV prefix. No token-wise decode traversal or host KV transfer.
     pub fn forward_prefill(&self,ctx:&MusaContext,input:&Tensor,cache:&mut KvState,
         provider:&apxinf_musa::native_attention::NativeAttention)->Result<Tensor> {
-        self.forward_inner(ctx, input, cache, Some(provider), false)
+        self.forward_positioned(ctx, input, cache, Some(provider), false, None)
     }
-    pub(crate) fn forward_prefill_last(
+    pub(in crate::musa_qwen38) fn forward_positioned(
         &self,
         ctx: &MusaContext,
         input: &Tensor,
         cache: &mut KvState,
-        provider: &apxinf_musa::native_attention::NativeAttention,
+        provider: Option<&apxinf_musa::native_attention::NativeAttention>,
+        last_query_only: bool,
+        positions: Option<&Tensor>,
     ) -> Result<Tensor> {
-        self.forward_inner(ctx, input, cache, Some(provider), true)
-    }
-
-    fn forward_inner(&self, ctx: &MusaContext, input: &Tensor, cache: &mut KvState,
-        provider: Option<&apxinf_musa::native_attention::NativeAttention>, last_query_only: bool) -> Result<Tensor> {
         use apxinf_musa::kernels::qwen38;
         let dims=input.shape().dims();
         if dims.len()!=2 || dims[0]==0 || dims[1]!=5120 {return Err(Error::Other("attention expects nonempty [tokens,5120]".into()));}
@@ -166,12 +163,18 @@ impl AttentionBlock {
         let value=super::gemm(ctx,&normalized,&self.v,vec![n,1024])?.reshape(vec![n,4,256])?;
         let mut query=offset_norm(ctx,&query,&self.q_norm)?.reshape(vec![queries,24,256])?;
         let mut key=offset_norm(ctx,&key,&self.k_norm)?.reshape(vec![n,4,256])?;
-        let mut positions=ctx.allocate_output(Shape::new(vec![n,3]),DType::I32)?;
-        qwen38::text_positions(ctx,&mut positions,cache.valid)?;
-        let last_position = (queries != n).then(|| last_row(&positions, n, 3)).transpose()?;
-        let query_positions = last_position.as_ref().unwrap_or(&positions);
+        let mut generated_positions;
+        let positions = if let Some(positions) = positions {
+            positions
+        } else {
+            generated_positions = ctx.allocate_output(Shape::new(vec![n, 3]), DType::I32)?;
+            qwen38::text_positions(ctx, &mut generated_positions, cache.valid)?;
+            &generated_positions
+        };
+        let last_position = (queries != n).then(|| last_row(positions, n, 3)).transpose()?;
+        let query_positions = last_position.as_ref().unwrap_or(positions);
         qwen38::rope(ctx, &mut query, query_positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
-        qwen38::rope(ctx, &mut key, &positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
+        qwen38::rope(ctx, &mut key, positions, 64, [11, 11, 10], super::super::config::ROPE_THETA)?;
         cache.with_appended(ctx, &key, &value, |cache| {
             let (keys, values) = cache.prefix()?;
             let mut attended = ctx.allocate_output(Shape::new(vec![1, queries, 24, 256]), DType::BF16)?;
