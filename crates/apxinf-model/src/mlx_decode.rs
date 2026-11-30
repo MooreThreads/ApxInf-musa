@@ -96,8 +96,8 @@ impl<'a, M: DeviceDecode> GreedySequence<'a, M> {
 }
 
 impl<M: DeviceDecode> TokenSequence for GreedySequence<'_, M> {
-    fn next(&mut self, lookahead: bool) -> Result<GeneratedToken> {
-        let result = self.advance(lookahead);
+    fn next(&mut self, remaining: usize) -> Result<GeneratedToken> {
+        let result = self.advance(remaining > 1);
         self.failed |= result.is_err();
         result
     }

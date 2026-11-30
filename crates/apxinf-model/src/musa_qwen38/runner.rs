@@ -6,6 +6,7 @@ use super::{
         mlp::Qwen38MlpBf16,
         Qwen38GdnBf16Block, Qwen38GdnBf16State, Qwen38GdnBf16Weights,
     },
+    mtp::{self, Draft},
     request::RequestState,
     vision,
 };
@@ -241,6 +242,7 @@ pub struct EagerRunner {
     final_norm: Tensor,
     lm_head: Tensor,
     vision: Option<(VisionContract, VisionWeights)>,
+    mtp: Option<Draft>,
     layers: Vec<Layer>,
     request: RequestState,
     rope_delta: isize,
@@ -343,6 +345,20 @@ impl EagerRunner {
         };
         let config = Qwen38Config::from_json_file(&root.join("config.json"))?;
         validate_capacity(capacity, config.text.max_seq_len)?;
+        let mtp_depth = if serving {
+            match std::env::var("APXINF_QWEN38_MTP") {
+                Ok(value) => value.parse::<usize>().ok(),
+                Err(std::env::VarError::NotPresent) => Some(0),
+                Err(_) => None,
+            }
+            .filter(|&depth| depth <= mtp::MAX_DEPTH)
+            .ok_or_else(|| error(format!("APXINF_QWEN38_MTP must be in 0..={}", mtp::MAX_DEPTH)))?
+        } else {
+            0
+        };
+        if mtp_depth > 0 && !config.mtp_supported {
+            return Err(error("MUSA Qwen3.8 MTP requires one prediction layer with shared embeddings"));
+        }
         let ctx = Arc::new(MusaContext::new(device_id)?);
         let mut shards = Shards::open(path)?;
         let vision_contract = if serving && shards.locations.keys().any(|key| key.starts_with("model.visual.")) {
@@ -358,7 +374,15 @@ impl EagerRunner {
         };
         if serving {
             let (mode, database, paths) = if let Some((mode, paths)) = tuning {
-                let database = paths.tactics.is_file().then(|| paths.load_database()).transpose()?;
+                let database = if mode == TuningMode::AutoTune
+                    && !paths.tactics.try_exists().map_err(|cause| {
+                        error(format!("MUSA tuning database {:?}: {cause}", paths.tactics))
+                    })?
+                {
+                    None
+                } else {
+                    Some(paths.load_database()?)
+                };
                 (mode, database, Some(paths))
             } else {
                 let database = apxinf_musa::qwen38_bundle::discover()
@@ -368,7 +392,7 @@ impl EagerRunner {
                 (TuningMode::Inference, database, None)
             };
             apxinf_musa::qwen38_bundle::configure_serving_tuning(
-                &ctx, mode, database.as_slice(), paths,
+                &ctx, mode, database.as_ref(), paths,
             )?;
         } else if let Some(bundle)=apxinf_musa::qwen38_bundle::discover().map_err(error)? {
             let database=TuningDb::from_json_file(bundle.tactics())?;
@@ -416,6 +440,9 @@ impl EagerRunner {
                 upload_root(&mut shards, &ctx, name, shape, transpose)
             }).map(|weights| (contract, weights))
         }).transpose()?;
+        let mtp = (mtp_depth > 0)
+            .then(|| Self::load_mtp(&mut shards, &ctx, capacity, mtp_depth))
+            .transpose()?;
         ctx.synchronize()?;
         Ok(Self {
             greedy_token: None,
@@ -424,6 +451,7 @@ impl EagerRunner {
             final_norm,
             lm_head,
             vision,
+            mtp,
             layers,
             request: RequestState::new(capacity)?,
             rope_delta: 0,
@@ -432,6 +460,36 @@ impl EagerRunner {
             poisoned: false,
             prefill_gdn: None,
             prefill_attention: None,
+        })
+    }
+
+    fn load_mtp(shards: &mut Shards, ctx: &MusaContext, capacity: usize, depth: usize) -> Result<Draft> {
+        let root = if shards.locations.contains_key("model.mtp.fc.weight") { "model.mtp" } else { "mtp" };
+        let prefix = format!("{root}.layers.0");
+        let mut take_layer = |suffixes: &[&str]| -> Result<HashMap<String, Tensor>> {
+            suffixes.iter().map(|suffix| {
+                let name = format!("{prefix}.{suffix}");
+                let tensor = shards.take(&name)?;
+                Ok((name, tensor))
+            }).collect()
+        };
+        let attention = AttentionBlock::from_hf_prefix(ctx, &prefix, take_layer(ATTENTION)?)?;
+        let mlp = Qwen38MlpBf16::from_hf_prefix(ctx, &prefix, take_layer(MLP)?)?;
+        let mut upload = |name: &str, shape: &[usize], transpose| {
+            upload_root(shards, ctx, &format!("{root}.{name}.weight"), shape, transpose)
+        };
+        Ok(Draft {
+            depth,
+            selected: ctx.allocate_output(Shape::new(vec![depth + 1]), DType::I32)?,
+            fc: upload("fc", &[HIDDEN, HIDDEN * 2], true)?,
+            embedding_norm: upload("pre_fc_norm_embedding", &[HIDDEN], false)?,
+            hidden_norm: upload("pre_fc_norm_hidden", &[HIDDEN], false)?,
+            output_norm: upload("norm", &[HIDDEN], false)?,
+            attention,
+            mlp,
+            cache: KvState::new(ctx, capacity)?,
+            pending_hidden: None,
+            accepted_tokens: Vec::with_capacity(depth),
         })
     }
     pub fn position(&self) -> usize {
@@ -494,7 +552,7 @@ impl EagerRunner {
         }
         Ok(())
     }
-    fn select_greedy(&mut self,logits:&Tensor)->Result<u32> {
+    pub(super) fn select_greedy(&mut self,logits:&Tensor)->Result<u32> {
         let selected=self.greedy_token.as_mut().expect("prepared greedy token buffer");
         let result=(|| {
             qwen38::argmax_bf16(&self.ctx,logits,selected)?;
@@ -509,6 +567,9 @@ impl EagerRunner {
         result
     }
     pub(super) fn prepare_prefill(&mut self) -> Result<()> {
+        if self.mtp.is_some() {
+            self.prepare_greedy_token()?;
+        }
         if self.prefill_gdn.is_none() {
             let path=apxinf_musa::qwen38_bundle::library(apxinf_musa::qwen38_bundle::Kernel::GdnPrefill).map_err(error)?
                 .ok_or_else(||error("install a Qwen3.8 kernel bundle beside the executable or set APXINF_QWEN38_PREFILL_LIB"))?;
@@ -524,10 +585,30 @@ impl EagerRunner {
         Ok(())
     }
     pub fn prefill(&mut self, tokens: &[u32], start_pos: usize) -> Result<Tensor> {
+        self.prefill_text(tokens, start_pos, false)
+    }
+
+    pub(super) fn prefill_mtp(&mut self, tokens: &[u32]) -> Result<Tensor> {
+        self.prefill_text(tokens, 0, true)
+    }
+
+    pub(super) fn mtp_loaded(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub(super) fn mtp_ready(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|draft| draft.pending_hidden.is_some())
+    }
+
+    pub(super) fn mtp_depth(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |draft| draft.depth)
+    }
+
+    fn prefill_text(&mut self, tokens: &[u32], start_pos: usize, mtp: bool) -> Result<Tensor> {
         validate_forward(tokens,start_pos,self.position(),self.capacity,self.poisoned)?;
         self.prepare_prefill()?;
         self.poisoned=true;
-        let result=self.prefill_inner(tokens, start_pos, None);
+        let result=self.prefill_inner(tokens, start_pos, None, mtp);
         if result.is_ok() {self.poisoned=false;}
         result
     }
@@ -555,7 +636,7 @@ impl EagerRunner {
         let positions = transfers::to_device(&positions, self.ctx.device_id())?;
         self.poisoned = true;
         let embeddings = vision::forward(&self.ctx, weights, pixels, height, width)?;
-        let result = self.prefill_inner(tokens, 0, Some(&ImagePrefill { offset, embeddings, positions }));
+        let result = self.prefill_inner(tokens, 0, Some(&ImagePrefill { offset, embeddings, positions }), false);
         if result.is_ok() {
             self.rope_delta = next_position - tokens.len() as isize;
             self.poisoned = false;
@@ -574,7 +655,7 @@ impl EagerRunner {
         Ok(Some(positions))
     }
 
-    fn prefill_inner(&mut self, tokens: &[u32], start_pos: usize, image: Option<&ImagePrefill>) -> Result<Tensor> {
+    fn prefill_inner(&mut self, tokens: &[u32], start_pos: usize, image: Option<&ImagePrefill>, mtp: bool) -> Result<Tensor> {
         self.request.begin_span(start_pos, tokens.len())?;
         let gdn = self.prefill_gdn.as_ref().unwrap();
         let attention = self.prefill_attention.as_ref().unwrap();
@@ -600,21 +681,31 @@ impl EagerRunner {
                     Mixer::Gdn { block, state, .. } => block.forward_prefill(&self.ctx, &hidden, state, gdn)?,
                     Mixer::Attention { block, cache } => block.forward_positioned(
                         &self.ctx, &hidden, cache, Some(attention),
-                        final_chunk && index == final_layer, positions.as_ref(),
+                        !mtp && final_chunk && index == final_layer, positions.as_ref(),
                     )?,
                 };
                 hidden = layer.mlp.forward(&self.ctx, &hidden)?;
             }
-            last_hidden = Some(hidden);
+            if mtp {
+                let draft = self.mtp.as_mut().ok_or_else(|| error("Qwen3.8 MTP not loaded"))?;
+                let normalized = mtp::normalize(&self.ctx, &hidden, &self.final_norm)?;
+                let count = chunk.len() - usize::from(final_chunk);
+                if count > 0 {
+                    let rows = mtp::rows(&normalized, 0, count, HIDDEN)?;
+                    draft.append(&self.ctx, attention, &self.embedding, &tokens[start + 1..start + count + 1], &rows)?;
+                }
+                if final_chunk {
+                    let last = mtp::rows(&normalized, count, 1, HIDDEN)?;
+                    draft.pending_hidden = Some(last.clone());
+                    last_hidden = Some(last);
+                }
+            } else if final_chunk {
+                let last = mtp::rows(&hidden, hidden.shape().dims()[0] - 1, 1, HIDDEN)?;
+                last_hidden = Some(mtp::normalize(&self.ctx, &last, &self.final_norm)?);
+            }
         }
-        let hidden=last_hidden.ok_or_else(||error("empty prefill"))?;
-        let n=hidden.shape().dims()[0];
-        let last=MusaBuffer::from_tensor(&hidden).map_err(error)?.view((n-1)*HIDDEN*2,HIDDEN*2).map_err(error)?
-            .as_tensor(Shape::new(vec![1,HIDDEN]),DType::BF16).map_err(error)?;
-        let mut normalized=self.ctx.allocate_output(Shape::new(vec![1,HIDDEN]),DType::BF16)?;
-        qwen38::offset_rms_bf16(&self.ctx, &last, &self.final_norm, &mut normalized, RMS_EPS)?;
-        let mut logits=self.ctx.allocate_output(Shape::new(vec![1,VOCAB]),DType::BF16)?;
-        ops::gemm(&self.ctx,ops::GemmArgs::new(&normalized,&self.lm_head,&mut logits))?;
+        let normalized = last_hidden.ok_or_else(||error("empty prefill"))?;
+        let logits = self.score_hidden(&normalized)?;
         self.ctx.synchronize()?;
         self.request.complete()?;
         Ok(logits)
@@ -669,6 +760,11 @@ impl EagerRunner {
     }
 
     fn decode_logits_into(&mut self, token: u32, start: usize, logits: &mut Tensor) -> Result<()> {
+        let normalized = self.decode_hidden(token, start)?;
+        ops::gemm(&self.ctx, ops::GemmArgs::new(&normalized, &self.lm_head, logits))
+    }
+
+    fn decode_hidden(&mut self, token: u32, start: usize) -> Result<Tensor> {
         self.request.begin(start)?;
         let positions = self.shifted_positions(start, 1)?;
         let mut hidden = MusaBuffer::from_tensor(&self.embedding)
@@ -690,9 +786,146 @@ impl EagerRunner {
                 }
             };
         }
-        let mut normalized = self.ctx.allocate_output(Shape::new(vec![1, HIDDEN]), DType::BF16)?;
-        qwen38::offset_rms_bf16(&self.ctx, &hidden, &self.final_norm, &mut normalized, RMS_EPS)?;
-        ops::gemm(&self.ctx, ops::GemmArgs::new(&normalized, &self.lm_head, logits))
+        mtp::normalize(&self.ctx, &hidden, &self.final_norm)
+    }
+
+    fn score_hidden(&self, normalized: &Tensor) -> Result<Tensor> {
+        super::model::gemm(&self.ctx, normalized, &self.lm_head, vec![normalized.shape().dims()[0], VOCAB])
+    }
+
+    pub(super) fn verify_mtp(&mut self, token: u32, depth: usize) -> Result<Vec<u32>> {
+        let start = self.position();
+        validate_forward(&[token], start, start, self.capacity, self.poisoned)?;
+        if depth == 0 || depth > self.mtp_depth() || depth >= self.capacity - start {
+            return Err(error("invalid MTP proposal depth for the remaining capacity"));
+        }
+        self.poisoned = true;
+        let result = self.verify_mtp_inner(token, start, depth);
+        if result.is_ok() {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    fn mtp_draft_hidden(&mut self, inputs: &[u32], hidden: &Tensor) -> Result<Tensor> {
+        let attention = self.prefill_attention.as_ref().ok_or_else(|| error("MTP attention provider is not prepared"))?;
+        let draft = self.mtp.as_mut().ok_or_else(|| error("Qwen3.8 MTP not loaded"))?;
+        let mixed = draft.append(&self.ctx, attention, &self.embedding, inputs, hidden)?;
+        draft.predict(&self.ctx, &mixed)
+    }
+
+    fn mtp_target_hidden(
+        &mut self,
+        tokens: &[u32],
+        mut rollback: Option<&mut Vec<Qwen38GdnBf16State>>,
+    ) -> Result<Tensor> {
+        self.request.begin_span(self.position(), tokens.len())?;
+        let attention = self.prefill_attention.as_ref().ok_or_else(|| error("MTP attention provider is not prepared"))?;
+        let gdn = self.prefill_gdn.as_ref().ok_or_else(|| error("MTP GDN provider is not prepared"))?;
+        let mut hidden = apxinf_musa::kernels::embedding::lookup_unscaled_bf16(&self.ctx, &self.embedding, tokens)?;
+        for layer in &mut self.layers {
+            let mixed = match &mut layer.mixer {
+                Mixer::Gdn { block, state, .. } => {
+                    if let Some(states) = rollback.as_deref_mut() {
+                        let conv = self.ctx.allocate_output(state.conv_window.shape().clone(), state.conv_window.dtype())?;
+                        let source = MusaBuffer::from_tensor(&state.conv_window).map_err(error)?;
+                        MusaBuffer::from_tensor(&conv).map_err(error)?
+                            .copy_from_device_async(&source, source.len(), self.ctx.stream()).map_err(error)?;
+                        states.push(Qwen38GdnBf16State {
+                            recurrent: state.recurrent.clone(),
+                            conv_window: std::mem::replace(&mut state.conv_window, conv),
+                        });
+                    }
+                    block.forward_prefill(&self.ctx, &hidden, state, gdn)?
+                }
+                Mixer::Attention { block, cache } => block.forward_prefill(&self.ctx, &hidden, cache, attention)?,
+            };
+            hidden = layer.mlp.forward(&self.ctx, &mixed)?;
+        }
+        mtp::normalize(&self.ctx, &hidden, &self.final_norm)
+    }
+
+    fn mtp_verified_tokens(&self, normalized: &Tensor, count: usize) -> Result<Vec<u32>> {
+        let logits = self.score_hidden(&normalized)?;
+        let selected = &self.mtp.as_ref().unwrap().selected;
+        for index in 0..count {
+            qwen38::argmax_bf16(
+                &self.ctx,
+                &mtp::rows(&logits, index, 1, VOCAB)?,
+                &mut mtp::rows(selected, index, 1, 1)?,
+            )?;
+        }
+        self.ctx.synchronize()?;
+        let mut bytes = [0; (mtp::MAX_DEPTH + 1) * std::mem::size_of::<i32>()];
+        let bytes = &mut bytes[..count * std::mem::size_of::<i32>()];
+        MusaBuffer::from_tensor(&mtp::rows(selected, 0, count, 1)?).map_err(error)?
+            .copy_to_host(bytes).map_err(error)?;
+        bytes.chunks_exact(std::mem::size_of::<i32>()).map(|raw| {
+            let token = i32::from_ne_bytes(raw.try_into().unwrap()) as u32;
+            if token as usize >= VOCAB {
+                return Err(error("non-finite MTP verify logits"));
+            }
+            Ok(token)
+        }).collect()
+    }
+
+    fn verify_mtp_inner(&mut self, token: u32, start: usize, depth: usize) -> Result<Vec<u32>> {
+        let draft = self.mtp.as_mut().unwrap();
+        let target_hidden = draft.pending_hidden.take().ok_or_else(|| error("MTP target hidden state is missing"))?;
+        draft.accepted_tokens.push(token);
+        if draft.accepted_tokens.len() != target_hidden.shape().dims()[0]
+            || draft.cache.len() + draft.accepted_tokens.len() != start
+        {
+            return Err(error("Qwen3.8 MTP draft cache is out of order"));
+        }
+        let mut inputs = std::mem::take(&mut draft.accepted_tokens);
+        let mut draft_hidden = self.mtp_draft_hidden(&inputs, &target_hidden)?;
+        let mut target_tokens = Vec::with_capacity(depth + 1);
+        target_tokens.push(token);
+        for index in 0..depth {
+            let candidate = self.select_greedy(&self.score_hidden(&draft_hidden)?)?;
+            target_tokens.push(candidate);
+            if index + 1 < depth {
+                draft_hidden = self.mtp_draft_hidden(&[candidate], &draft_hidden)?;
+            }
+        }
+        self.mtp.as_mut().unwrap().cache.truncate(start)?;
+
+        let mut rollback = Vec::new();
+        let hidden = self.mtp_target_hidden(&target_tokens, Some(&mut rollback))?;
+        let verified = self.mtp_verified_tokens(&hidden, target_tokens.len())?;
+        let accepted = target_tokens[1..].iter().zip(&verified)
+            .take_while(|(candidate, target)| candidate == target).count();
+        let (hidden, next) = if accepted == depth {
+            (hidden, verified[accepted])
+        } else {
+            let mut states = rollback.into_iter();
+            for layer in &mut self.layers {
+                match &mut layer.mixer {
+                    Mixer::Gdn { state, .. } => *state = states.next().unwrap(),
+                    Mixer::Attention { cache, .. } => cache.truncate(start)?,
+                }
+            }
+            self.request.discard_pending();
+            let hidden = if accepted == 0 {
+                self.decode_hidden(token, start)?
+            } else {
+                self.mtp_target_hidden(&target_tokens[..accepted + 1], None)?
+            };
+            let last_hidden = mtp::rows(&hidden, accepted, 1, HIDDEN)?;
+            let next = self.select_greedy(&self.score_hidden(&last_hidden)?)?;
+            (hidden, next)
+        };
+        inputs.clear();
+        inputs.extend_from_slice(&target_tokens[1..accepted + 1]);
+        let draft = self.mtp.as_mut().unwrap();
+        draft.accepted_tokens = inputs;
+        draft.pending_hidden = Some(hidden);
+        self.request.complete()?;
+        target_tokens.truncate(accepted + 1);
+        target_tokens.remove(0);
+        target_tokens.push(next);
+        Ok(target_tokens)
     }
     /// Clear all GDN state and invalidate KV prefixes. Failed reset stays poisoned.
     pub fn reset(&mut self) -> Result<()> {
@@ -713,6 +946,9 @@ impl EagerRunner {
         }
         self.ctx.synchronize()?;
         self.request.reset();
+        if let Some(draft) = self.mtp.as_mut() {
+            draft.reset();
+        }
         self.rope_delta = 0;
         self.poisoned = false;
         Ok(())

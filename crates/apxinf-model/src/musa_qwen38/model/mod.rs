@@ -431,7 +431,7 @@ impl Qwen38GdnBf16Block {
     }
 }
 
-fn gemm(ctx: &MusaContext, a: &Tensor, b: &Tensor, out_shape: Vec<usize>) -> Result<Tensor> {
+pub(super) fn gemm(ctx: &MusaContext, a: &Tensor, b: &Tensor, out_shape: Vec<usize>) -> Result<Tensor> {
     let mut out = ctx.allocate_output(Shape::new(out_shape), DType::BF16)?;
     ops::gemm(ctx, ops::GemmArgs::new(a, b, &mut out))?;
     Ok(out)

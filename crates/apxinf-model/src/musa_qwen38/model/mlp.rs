@@ -20,12 +20,16 @@ pub struct Qwen38MlpBf16 {
 }
 impl Qwen38MlpBf16 {
     /// Upload the four raw HF MLP tensors; GEMM weights are transposed to KN.
-    pub fn from_hf_layer(ctx: &MusaContext, layer: usize, mut tensors: std::collections::HashMap<String, Tensor>) -> Result<Self> {
+    pub fn from_hf_layer(ctx: &MusaContext, layer: usize, tensors: std::collections::HashMap<String, Tensor>) -> Result<Self> {
         if layer >= 64 { return Err(Error::Other("MLP layer index out of range".into())); }
+        Self::from_hf_prefix(ctx, &format!("model.language_model.layers.{layer}"), tensors)
+    }
+
+    pub(in crate::musa_qwen38) fn from_hf_prefix(ctx: &MusaContext, prefix: &str, mut tensors: std::collections::HashMap<String, Tensor>) -> Result<Self> {
         let packed=if std::env::var("APXINF_QWEN38_PACKED_GATE_UP").as_deref()==Ok("1") {
             let mut prepared=Vec::new();
             for suffix in ["mlp.gate_proj.weight","mlp.up_proj.weight"] {
-                let name=format!("model.language_model.layers.{layer}.{suffix}");
+                let name=format!("{prefix}.{suffix}");
                 let raw=tensors.remove(&name).ok_or_else(||Error::Other(format!("missing {name}")))?;
                 if raw.dtype()!=DType::BF16 || raw.shape().dims()!=[INTERMEDIATE,HIDDEN] {return Err(Error::Other(format!("invalid BF16 shape for {name}")));}
                 prepared.push(super::transpose_hf_bf16(&raw)?);
@@ -39,7 +43,7 @@ impl Qwen38MlpBf16 {
             Some(transfers::to_device(&Tensor::from_bf16(vec![HIDDEN,INTERMEDIATE*2],&values)?,ctx.device_id())?)
         }else{None};
         let mut take = |suffix: &str, shape: &[usize], transpose: bool| -> Result<Tensor> {
-            let key = format!("model.language_model.layers.{layer}.{suffix}");
+            let key = format!("{prefix}.{suffix}");
             let tensor = tensors.remove(&key).ok_or_else(|| Error::Other(format!("missing {key}")))?;
             if tensor.dtype() != DType::BF16 || tensor.shape().dims() != shape {
                 return Err(Error::Other(format!("{key}: expected BF16 {shape:?}")));

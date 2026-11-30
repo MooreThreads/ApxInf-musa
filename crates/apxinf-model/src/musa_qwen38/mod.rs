@@ -3,6 +3,7 @@ pub mod model;
 pub mod request;
 pub mod runner;
 mod config;
+mod mtp;
 mod vision;
 mod weights;
 pub(crate) use config::Qwen38Config;
@@ -109,7 +110,7 @@ struct SampledSequence<'runner> {
 }
 
 impl TokenSequence for SampledSequence<'_> {
-    fn next(&mut self, _lookahead: bool) -> Result<GeneratedToken> {
+    fn next(&mut self, _remaining: usize) -> Result<GeneratedToken> {
         let sample = if let Some(logits) = self.first.take() {
             self.sampler.sample(NextTokenLogits::last(&logits, config::VOCAB)?)?
         } else {
@@ -161,6 +162,23 @@ impl LlmTrait for TextRunner {
         }
     }
 
+    fn prefill_for_generation(
+        &mut self,
+        input: LlmInput<'_>,
+        sampling: &TokenSamplingParams,
+        max_new_tokens: usize,
+    ) -> Result<Tensor> {
+        self.ensure_reset()?;
+        if input.image.is_none()
+            && *sampling == TokenSamplingParams::greedy()
+            && max_new_tokens >= 3
+            && self.runner.mtp_loaded()
+        {
+            return self.runner.prefill_mtp(input.token_ids);
+        }
+        self.prefill(input)
+    }
+
     fn prepare_token_sampler(
         &self,
         spec: TokenSamplingSpec,
@@ -187,6 +205,9 @@ impl LlmTrait for TextRunner {
         _params: &TokenSamplingParams,
         _prompt_end: u32,
     ) -> Result<Box<dyn TokenSequence + 'runner>> {
+        if self.runner.mtp_ready() {
+            return Ok(Box::new(mtp::MtpSequence::new(&mut self.runner, first)));
+        }
         Ok(Box::new(SampledSequence {
             runner: &mut self.runner,
             sampler,

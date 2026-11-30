@@ -22,6 +22,13 @@ impl KvState {
     pub fn is_empty(&self)->bool {self.valid==0}
     /// Old bytes remain allocated but are never exposed until overwritten.
     pub fn reset(&mut self){self.valid=0;self.poisoned=false;}
+    pub(in crate::musa_qwen38) fn truncate(&mut self, len: usize) -> Result<()> {
+        if self.poisoned || len > self.valid {
+            return Err(Error::Other("cannot roll back invalid Qwen3.8 attention cache".into()));
+        }
+        self.valid = len;
+        Ok(())
+    }
     pub fn append(&mut self,ctx:&MusaContext,key:&Tensor,value:&Tensor)->Result<()> {
         let shape=key.shape().dims();
         if shape.len()!=3 || shape[0]==0 || shape[1..]!=[4,256] {
@@ -85,10 +92,14 @@ fn offset_norm(ctx:&MusaContext,input:&Tensor,weight:&Tensor)->Result<Tensor> {
 
 impl AttentionBlock {
     /// Load the seven native HF BF16 attention tensors, transposing linear weights.
-    pub fn from_hf_layer(ctx: &MusaContext, layer: usize, mut tensors: std::collections::HashMap<String,Tensor>) -> Result<Self> {
+    pub fn from_hf_layer(ctx: &MusaContext, layer: usize, tensors: std::collections::HashMap<String,Tensor>) -> Result<Self> {
         if layer >= 64 || (layer + 1) % 4 != 0 { return Err(Error::Other("not a full-attention layer".into())); }
+        Self::from_hf_prefix(ctx, &format!("model.language_model.layers.{layer}"), tensors)
+    }
+
+    pub(in crate::musa_qwen38) fn from_hf_prefix(ctx: &MusaContext, prefix: &str, mut tensors: std::collections::HashMap<String,Tensor>) -> Result<Self> {
         let mut take = |suffix: &str, shape: &[usize], transpose: bool| -> Result<Tensor> {
-            let key=format!("model.language_model.layers.{layer}.{suffix}");
+            let key=format!("{prefix}.{suffix}");
             let tensor=tensors.remove(&key).ok_or_else(||Error::Other(format!("missing {key}")))?;
             if tensor.dtype()!=DType::BF16 || tensor.shape().dims()!=shape {
                 return Err(Error::Other(format!("{key}: expected BF16 {shape:?}")));

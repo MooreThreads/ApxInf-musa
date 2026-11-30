@@ -25,6 +25,7 @@ pub const ROPE_THETA: f32 = 10_000_000.0;
 pub struct Qwen38Config {
     pub text: ModelConfig,
     pub full_attention_interval: usize,
+    pub(super) mtp_supported: bool,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +47,9 @@ struct TextConfig {
     rms_norm_eps: Option<f32>,
     head_dim: Option<usize>,
     rope_parameters: Option<RopeParameters>,
+    mtp_num_hidden_layers: Option<usize>,
+    #[serde(default)]
+    mtp_use_dedicated_embeddings: bool,
 }
 
 #[derive(Deserialize)]
@@ -72,6 +76,7 @@ impl Qwen38Config {
                 rms_norm_eps: RMS_EPS,
             },
             full_attention_interval: 4,
+            mtp_supported: false,
         }
     }
 
@@ -114,7 +119,10 @@ impl Qwen38Config {
         if !matches!(value.model_type.as_deref(), Some("qwen3_5" | "qwen3_5_text")) {
             return Err(Error::Other("expected HF qwen3_5 or qwen3_5_text model_type".into()));
         }
-        Ok(expected)
+        Ok(Self {
+            mtp_supported: text.mtp_num_hidden_layers == Some(1) && !text.mtp_use_dedicated_embeddings,
+            ..expected
+        })
     }
 }
 

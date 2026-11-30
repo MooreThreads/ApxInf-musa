@@ -32,5 +32,8 @@ impl RequestState {
         self.pending = 0;
         Ok(())
     }
+    pub(super) fn discard_pending(&mut self) {
+        self.pending = 0;
+    }
     pub fn reset(&mut self) { self.position = 0; self.pending = 0; }
 }

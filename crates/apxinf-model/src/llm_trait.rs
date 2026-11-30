@@ -182,8 +182,8 @@ impl GenerationCancellation {
 /// Request-owned token production. The shared driver owns publication and stops.
 #[doc(hidden)]
 pub trait TokenSequence {
-    /// May submit one successor before reading the current token.
-    fn next(&mut self, lookahead: bool) -> Result<GeneratedToken>;
+    /// Remaining output budget, including the token returned by this call.
+    fn next(&mut self, remaining: usize) -> Result<GeneratedToken>;
     /// Drain work and restore the state corresponding to the published prefix.
     fn finish(self: Box<Self>, published: usize) -> Result<()>;
     fn overlaps_callbacks(&self) -> bool {
@@ -217,7 +217,7 @@ impl<'a, M: LlmTrait + ?Sized> SyncTokenSequence<'a, M> {
 }
 
 impl<M: LlmTrait + ?Sized> TokenSequence for SyncTokenSequence<'_, M> {
-    fn next(&mut self, _lookahead: bool) -> Result<GeneratedToken> {
+    fn next(&mut self, _remaining: usize) -> Result<GeneratedToken> {
         let logits = if let Some(first) = self.first.take() {
             first
         } else {
@@ -317,6 +317,16 @@ pub trait LlmTrait {
             ));
         }
         self.forward(input.token_ids, 0)
+    }
+
+    #[doc(hidden)]
+    fn prefill_for_generation(
+        &mut self,
+        input: LlmInput<'_>,
+        _sampling: &TokenSamplingParams,
+        _max_new_tokens: usize,
+    ) -> Result<Tensor> {
+        self.prefill(input)
     }
 
     /// Reset state for a new generation.
@@ -486,7 +496,7 @@ where
     model.reset();
     model.prewarm_decode(prompt_tokens.len(), options.max_new_tokens);
 
-    let logits = model.prefill(input)?;
+    let logits = model.prefill_for_generation(input, &options.sampling, options.max_new_tokens)?;
     let mut sequence = model.token_sequence(logits, sampler, &options.sampling, prompt_end)?;
     let overlaps = sequence.overlaps_callbacks();
     let mut generated = Vec::with_capacity(options.max_new_tokens);
@@ -495,7 +505,7 @@ where
             if cancel.is_cancelled() {
                 break;
             }
-            let token = sequence.next(index + 1 < options.max_new_tokens)?;
+            let token = sequence.next(options.max_new_tokens - index)?;
             if index == 0 {
                 profile.record_first_token();
             }
