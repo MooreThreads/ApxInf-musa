@@ -1,4 +1,4 @@
-use super::super::{Qwen3VLConfig, Qwen3VLTextWeights, Qwen3VLVisionWeights};
+use super::{config::Qwen3VLConfig, text_weights::Qwen3VLTextWeights, vision_weights::Qwen3VLVisionWeights};
 use apxinf_core::{Error, Result, Tensor};
 use std::collections::HashMap;
 
@@ -93,7 +93,7 @@ impl NativeQwenWeights {
     }
 }
 
-fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
+pub(super) fn transpose_2d(tensor: &Tensor) -> Result<Tensor> {
     let dims = tensor.shape().dims();
     if dims.len() != 2 {
         return Err(Error::Other(format!(

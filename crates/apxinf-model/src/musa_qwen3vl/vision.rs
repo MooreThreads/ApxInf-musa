@@ -1,7 +1,7 @@
 use super::{runtime::MusaQwenRuntime, weights::NativeQwenWeights};
 use apxinf_core::{DType, Error, Result, Tensor};
 
-use super::super::vision_weights::Qwen3VLMerger;
+use super::vision_weights::Qwen3VLMerger;
 #[derive(Default)]
 pub(super) struct PositionCache(std::sync::Mutex<Option<((usize, usize), Tensor)>>);
 

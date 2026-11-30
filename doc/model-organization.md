@@ -31,7 +31,8 @@ There is no Python `AutoModel` binding or Python PI0.5 network class.
 | `gr00t/` | Existing `vla_runtime.rs`, shared `executor.rs`, precision runtime/executor and weight files, plus a private `backbone/` |
 | `llama/` | `GeneralLlama` in `general.rs`, family weights and decode graph; legacy `LlamaModel` remains in `model.rs` |
 | `qwen_drive/` | Planning VLA: `load.rs`, `model/mod.rs`, one `model/blocks/bf16.rs`, `model_runner/` execution state/local GDN graphs, and `weights/`; [scope and current limits](qwen-drive-benchmark.md) |
-| `qwen3vl/` | Shared checkpoint configuration and text/vision weight layouts; `musa_qwen3vl/` owns native MUSA inference and decode state |
+| `qwen3vl/` | General Qwen3-VL model and checkpoint loader |
+| `musa_qwen3vl/` | Self-contained native MUSA port: local checkpoint config and weights, BF16 text/image inference, and decode state |
 
 New VLA code names forward computation `Model` and execution ownership
 `ModelRunner`. These are roles inside the family, not new shared base classes.

@@ -1,5 +1,8 @@
 //! Native MUSA Qwen3-VL executor boundary.
 
+pub mod config;
+mod text_weights;
+mod vision_weights;
 mod executor;
 mod kv_cache;
 mod language;

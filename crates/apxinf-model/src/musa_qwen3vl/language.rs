@@ -9,6 +9,15 @@ use apxinf_musa::{
     MusaBuffer, MusaContext,
 };
 
+fn merge_primary(
+    ctx: &MusaContext,
+    text: &Tensor,
+    rows: &elementwise::PreparedRowIndices,
+    primary: &Tensor,
+) -> Result<Tensor> {
+    elementwise::scatter_rows_bf16_prepared(ctx, text, rows, primary, false)
+}
+
 pub(super) fn forward(
     ctx: &MusaContext,
     w: &NativeQwenWeights,
@@ -41,7 +50,7 @@ pub(super) fn forward(
         .map(|(rows, _)| elementwise::prepare_row_indices(ctx, rows, n))
         .transpose()?;
     if let (Some(indices), Some((_, vision))) = (&rows, image) {
-        x = elementwise::scatter_rows_bf16_prepared(ctx, &x, indices, &vision.primary, true)?;
+        x = merge_primary(ctx, &x, indices, &vision.primary)?;
     }
     for (i, l) in w.text.layers.iter().enumerate() {
         let z = norm::rms_bf16(ctx, &x, &l.attn_norm_weight, tc.rms_norm_eps)?;
@@ -80,4 +89,32 @@ pub(super) fn forward(
         .map_err(Error::Other)?;
     let last = norm::rms_bf16(ctx, &last, &w.text.output_norm_weight, tc.rms_norm_eps)?;
     gemm::bf16(ctx, &last, &w.lm_head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires M1000"]
+    fn primary_replaces_image_pad_rows_and_preserves_text() -> Result<()> {
+        let ctx = MusaContext::new(0)?;
+        let upload = |values: &[f32]| {
+            let data: Vec<_> = values.iter().copied().map(half::bf16::from_f32).collect();
+            apxinf_musa::transfers::to_device(&Tensor::from_bf16(vec![values.len(), 1], &data)?, 0)
+        };
+        let rows = elementwise::prepare_row_indices(&ctx, &[1, 2], 4)?;
+        let out = merge_primary(
+            &ctx,
+            &upload(&[3., 9., 9., 7.])?,
+            &rows,
+            &upload(&[2., 4.])?,
+        )?;
+        ctx.synchronize()?;
+        assert_eq!(
+            apxinf_musa::transfers::to_cpu(&out)?.to_f32_vec()?,
+            [3., 2., 4., 7.]
+        );
+        Ok(())
+    }
 }
