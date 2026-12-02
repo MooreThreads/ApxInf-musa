@@ -155,6 +155,105 @@ fn launch_rgb_u8_to_patches_bf16(
     Err(native_unavailable("preprocess::rgb_u8_to_patches_bf16"))
 }
 
+/// Fused image preprocessing into an FP32 patch-major layout.
+///
+/// The FP32 sibling of [`rgb_u8_to_patches_bf16`], with the same gather, the
+/// same `(u8 / 255) * 2 - 1` affine map and the same row order; the only
+/// difference is that the normalized pixel is written as f32 rather than
+/// rounded to BF16. PI0-FAST needs it because PaliGemma's SigLIP patch
+/// embedding is FP32 in the reference: rounding an 8-bit pixel to BF16 first,
+/// or projecting BF16 patches, changes the image tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb_u8_to_patches_f32(
+    ctx: &MusaContext,
+    images: &MusaBuffer,
+    patches: &Tensor,
+    views: usize,
+    image_size: usize,
+    patch_size: usize,
+    layout: ImageLayout,
+) -> Result<()> {
+    if views == 0 || image_size == 0 || patch_size == 0 || image_size % patch_size != 0 {
+        return Err(Error::Other(
+            "invalid static inference FP32 image preprocessing shape".into(),
+        ));
+    }
+    let expected_bytes = views
+        .checked_mul(3)
+        .and_then(|bytes| bytes.checked_mul(image_size))
+        .and_then(|bytes| bytes.checked_mul(image_size))
+        .ok_or_else(|| Error::Other("preprocess image byte count overflow".into()))?;
+    let side = image_size / patch_size;
+    let expected_shape = [views * side * side, 3 * patch_size * patch_size];
+    require_buffers(
+        ctx,
+        "preprocess::rgb_u8_to_patches_f32",
+        &[("images", images, expected_bytes)],
+    )?;
+    require_dtype_on(
+        ctx,
+        patches,
+        DType::F32,
+        "preprocess::rgb_u8_to_patches_f32",
+        "patches",
+    )?;
+    if patches.shape().dims() != expected_shape {
+        return Err(Error::Other(format!(
+            "MUSA preprocess::rgb_u8_to_patches_f32 patches expects {expected_shape:?}, got {:?}",
+            patches.shape().dims()
+        )));
+    }
+    launch_rgb_u8_to_patches_f32(ctx, images, patches, views, image_size, patch_size, layout)
+}
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_rgb_u8_to_patches_f32(
+    ctx: &MusaContext,
+    images: &MusaBuffer,
+    patches: &Tensor,
+    views: usize,
+    image_size: usize,
+    patch_size: usize,
+    layout: ImageLayout,
+) -> Result<()> {
+    let views = checked_i32("image preprocessing", "views", views)?;
+    let image_size = checked_i32("image preprocessing", "image_size", image_size)?;
+    let patch_size = checked_i32("image preprocessing", "patch_size", patch_size)?;
+    // SAFETY: the tensor contract above established a `views * 3 * image_size^2`
+    // byte device buffer and an F32 `patches` of exactly the matching element
+    // count on this context's device, and both outlive the asynchronous launch
+    // on `ctx.stream()`.
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_rgb_u8_to_patches_f32(
+                images.ptr(),
+                tensor_ptr(patches)?,
+                views,
+                image_size,
+                patch_size,
+                layout.kernel_value(),
+                ctx.stream().handle(),
+            ),
+            "preprocess::rgb_u8_to_patches_f32",
+        )
+    }
+}
+
+#[cfg(not(apxinf_musa_available))]
+#[allow(clippy::too_many_arguments)]
+fn launch_rgb_u8_to_patches_f32(
+    _ctx: &MusaContext,
+    _images: &MusaBuffer,
+    _patches: &Tensor,
+    _views: usize,
+    _image_size: usize,
+    _patch_size: usize,
+    _layout: ImageLayout,
+) -> Result<()> {
+    Err(native_unavailable("preprocess::rgb_u8_to_patches_f32"))
+}
+
 /// Fused image preprocessing into a static FP8 (E4M3) patch-major layout.
 ///
 /// Normalization, channel-first patch reordering, FP16 rounding and the static

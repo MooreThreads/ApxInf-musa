@@ -14,6 +14,16 @@ use crate::MusaContext;
 
 pub use crate::kernels::gemm::prepare_fp8_weight;
 
+/// Plain row-major FP32 `A @ W`, for PI0-FAST's FP32 SigLIP patch embedding.
+pub use crate::kernels::gemm::matmul_f32_into as matmul_f32;
+
+/// Register an immutable BF16 `[K, N]` weight for the native assembly GEMM.
+pub use crate::kernels::gemm::prepare_bf16_nn_weight;
+
+/// Mark a traversal as the decode half of the schedule so the dispatcher may
+/// select the assembly decode tiles.
+pub use crate::kernels::gemm::decode_scope;
+
 /// What a model wants from GEMM, declared at load.
 ///
 /// Every field is either enforced here or refused by name. `graph_safe` is the

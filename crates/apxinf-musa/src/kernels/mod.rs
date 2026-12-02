@@ -23,6 +23,8 @@ pub mod norm;
 pub mod preprocess;
 pub mod quantization;
 pub mod rope;
+pub mod sampling;
+
 #[cfg(test)]
 pub(crate) mod test_support;
 

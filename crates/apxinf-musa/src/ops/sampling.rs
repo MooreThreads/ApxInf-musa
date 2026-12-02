@@ -45,3 +45,6 @@ pub fn greedy_argmax(ctx: &MusaContext, logits: &Tensor) -> Result<u32> {
         Err(Error::Other("MUSA greedy argmax unavailable".into()))
     }
 }
+
+/// π0-FAST: fused argmax over one LM-head row with FAST vocabulary remap.
+pub use crate::kernels::sampling::argmax_remap_bf16 as argmax;
