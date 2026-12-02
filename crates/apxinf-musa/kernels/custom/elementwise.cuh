@@ -303,3 +303,79 @@ __global__ void mul_channels_bf16_kernel(const __mt_bfloat16* input,
     }
   }
 }
+
+// FP32 position embedding: add a per-position row to a row-per-token FP32
+// projection, plus an optional per-column FP32 bias, and round to BF16 once.
+//
+// PI0-FAST's SigLIP patch embedding runs in FP32 end to end -- the projection's
+// operands are the raw `[-1, 1]` pixels and the checkpoint's FP32 patch
+// weights -- and only its *output* is BF16, because the vision tower downstream
+// is BF16. Fusing the position table and bias into the epilogue is what the
+// CUDA runtime's `add_position_projected` does, and doing the add in BF16 would
+// round twice.
+__global__ void add_position_f32_bf16_kernel(const float* projection,
+                                             const float* bias,
+                                             const float* position,
+                                             __mt_bfloat16* output, int rows,
+                                             int cols, int tokens_per_view) {
+  const int stride = blockDim.x * gridDim.x;
+  for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+    const int64_t base = static_cast<int64_t>(row) * cols;
+    const float* position_row =
+        position + static_cast<int64_t>(row % tokens_per_view) * cols;
+    for (int col = blockIdx.x * blockDim.x + threadIdx.x; col < cols;
+         col += stride) {
+      float value = projection[base + col] + position_row[col];
+      if (bias != nullptr) value += bias[col];
+      output[base + col] = __float2bfloat16(value);
+    }
+  }
+}
+
+// Greedy token selection: the index of the largest BF16 logit in one row,
+// mapped through `remap` (the pruned LM head's column -> global token id
+// table) when present.
+//
+// One block, 256 threads, one row -- PI0-FAST's FAST vocabulary is `[1, 2112]`,
+// so there is no case here where the row does not fit a single block's
+// grid-stride loop, and a second dimension would only add a launch shape
+// nothing reaches.
+//
+// The tie break is the CUDA kernel's, bit for bit: each thread keeps the first
+// max it meets scanning its own strided subsequence (`value > best`, not
+// `>=`), and the cross-thread reduction keeps the higher index. Packing the
+// value's order-preserving bit pattern above the index makes that one
+// comparison: `(ordered(value) << 32) | index`, maxed as u64. That reduction
+// runs in shared memory rather than through a u64 shuffle, because the MUSA
+// shuffle intrinsics this backend uses elsewhere are 32-bit.
+__global__ void argmax_remap_bf16_kernel(const __mt_bfloat16* logits, int n,
+                                         const int* remap, int* out) {
+  const int tid = threadIdx.x;
+  float best_value = -INFINITY;
+  int best_index = 0;
+  for (int i = tid; i < n; i += blockDim.x) {
+    const float value = __bfloat162float(logits[i]);
+    if (value > best_value) {
+      best_value = value;
+      best_index = i;
+    }
+  }
+  unsigned int bits;
+  std::memcpy(&bits, &best_value, sizeof(bits));
+  const unsigned int ordered =
+      (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+  const unsigned long long packed =
+      (static_cast<unsigned long long>(ordered) << 32) |
+      static_cast<unsigned int>(best_index);
+  __shared__ unsigned long long candidates[256];
+  candidates[tid] = packed;
+  __syncthreads();
+  if (tid == 0) {
+    unsigned long long winner = candidates[0];
+    for (int other = 1; other < blockDim.x; ++other) {
+      if (candidates[other] > winner) winner = candidates[other];
+    }
+    const int index = static_cast<int>(winner & 0xffffffffu);
+    *out = remap != nullptr ? remap[index] : index;
+  }
+}

@@ -17,6 +17,7 @@
 
 mod attention;
 mod cache;
+mod embedding;
 mod gather;
 mod gemm;
 mod norm;
@@ -28,12 +29,13 @@ pub mod w8a8;
 
 pub use attention::{attention, prepare_attention, AttentionArgs, AttentionMask, AttentionPolicy};
 pub use cache::{concat_rows, reserve_prefix};
+pub use embedding::{add_position_f32_bf16, add_position_f32_bf16_into};
 pub use gather::{gather, GatherArgs, GatherSemantic, PatchGeometry as GatherPatchGeometry};
 pub use gemm::{
-    gemm, gemm_ada_gate_residual_rms_norm, gemm_bias_gelu, gemm_bias_residual, gemm_fp8_qkv_rope,
-    gemm_geglu,
-    prepare_fp8_weight, GegluWeightLayout, GemmAdaGateResidualRmsNormArgs, GemmArgs,
-    GemmBiasGeluArgs, GemmBiasResidualArgs, GemmGegluArgs, GemmPolicy, GemmQuantization,
+    decode_scope, gemm, gemm_ada_gate_residual_rms_norm, gemm_bias_gelu, gemm_bias_residual,
+    gemm_fp8_qkv_rope, gemm_geglu, matmul_f32, prepare_bf16_nn_weight, prepare_fp8_weight,
+    GegluWeightLayout, GemmAdaGateResidualRmsNormArgs, GemmArgs, GemmBiasGeluArgs,
+    GemmBiasResidualArgs, GemmGegluArgs, GemmPolicy, GemmQuantization,
 };
 pub use norm::{
     ada_gate_residual_rms_norm, adaptive_rms_norm, bias_residual, bias_residual_layer_norm,
@@ -44,6 +46,7 @@ pub use norm::{
 pub use pointwise::{pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use quantization::{quantization, QuantizationArgs, QuantizationSemantic};
 pub use rope::{rope, RopeArgs, RopeSemantic};
+pub use sampling::argmax;
 
 pub use crate::workspace::{ExecutionSession, GraphWorkspace};
 

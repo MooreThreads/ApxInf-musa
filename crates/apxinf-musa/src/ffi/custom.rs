@@ -607,6 +607,34 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
+    /// FP32 position embedding: `projection + position[row % tokens_per_view] +
+    /// bias` all in f32, rounded to BF16 once. `bias` may be null.
+    ///
+    /// Same tiling contract as the BF16 sibling; operands are F32 and the
+    /// output is BF16.
+    pub fn apxinf_musa_add_position_f32_bf16(
+        projection: *const c_void,
+        bias: *const c_void,
+        position: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        cols: i32,
+        tokens_per_view: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    /// Greedy argmax over one BF16 row of `n` logits, written as one int32.
+    ///
+    /// `remap` may be null; otherwise it holds `n` int32 entries and the winning
+    /// column is mapped through it.
+    pub fn apxinf_musa_argmax_remap_bf16(
+        logits: *const c_void,
+        n: i32,
+        remap: *const c_void,
+        out: *mut c_void,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
     /// Row gather from a BF16 `[vocab, width]` table, scaled by `normalizer`.
     ///
     /// `ids` is a device buffer of `tokens` `u32` values, all of which must be
@@ -1034,6 +1062,19 @@ extern "C" {
     /// no `static_` infix: CUDA splits that adapter into a translation unit per
     /// precision route, while every MUSA operator lands in one.
     pub fn apxinf_musa_rgb_u8_to_patches_bf16(
+        images: *const c_void,
+        patches: *mut c_void,
+        views: i32,
+        image_size: i32,
+        patch_size: i32,
+        layout: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    /// FP32 sibling of the raw-RGB patch gather: same layout and arithmetic,
+    /// but the `[-1, 1]` pixel is written as f32. Used by PI0-FAST's FP32
+    /// SigLIP patch embedding.
+    pub fn apxinf_musa_rgb_u8_to_patches_f32(
         images: *const c_void,
         patches: *mut c_void,
         views: i32,
