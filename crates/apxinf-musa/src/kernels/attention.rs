@@ -2217,6 +2217,71 @@ fn launch_causal_gqa_gemm(
     }
 }
 
+/// Append one KV row and decode over rows `0..=meta[0]` on the context stream.
+/// The caller initializes preceding rows and keeps cache/input/metadata storage
+/// alive and non-overlapping across replays. Out-of-range positions leave the
+/// caches unchanged and produce zero output without synchronizing to host.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_graph_gqa_bf16(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k_new: &Tensor,
+    v_new: &Tensor,
+    k_full: &Tensor,
+    v_full: &Tensor,
+    meta: &crate::buffer::MusaBuffer,
+) -> Result<Tensor> {
+    let op = "attention::decode_graph_gqa_bf16";
+    let (tokens, heads, dim) = require_3d_bf16(ctx, q, op, "q")?;
+    let (cap, kv_heads, kd) = require_3d_bf16(ctx, k_full, op, "k_full")?;
+    if tokens != 1
+        || heads == 0
+        || kv_heads == 0
+        || heads % kv_heads != 0
+        || dim == 0
+        || kd != dim
+        || cap == 0
+        || cap > i32::MAX as usize
+        || heads.checked_mul(dim).is_none_or(|n| n > i32::MAX as usize)
+        || require_3d_bf16(ctx, v_full, op, "v_full")? != (cap, kv_heads, dim)
+        || require_3d_bf16(ctx, k_new, op, "k_new")? != (1, kv_heads, dim)
+        || require_3d_bf16(ctx, v_new, op, "v_new")? != (1, kv_heads, dim)
+    {
+        return Err(Error::Other(format!("{op}: incompatible tensor shapes")));
+    }
+    if meta.device() != ctx.device_id() || meta.len() != 4 || (meta.ptr() as usize) % 4 != 0 {
+        return Err(Error::Other(format!(
+            "{op}: expected one aligned device u32"
+        )));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        let out = bf16_tensor(ctx, &[1, heads, dim])?;
+        unsafe {
+            check_native(
+                ffi::custom::apxinf_musa_graph_decode_gqa(
+                    tensor_ptr(q)?,
+                    tensor_ptr(k_new)?,
+                    tensor_ptr(v_new)?,
+                    tensor_ptr(k_full)?,
+                    tensor_ptr(v_full)?,
+                    tensor_ptr(&out)?,
+                    meta.ptr().cast(),
+                    cap as i32,
+                    heads as i32,
+                    kv_heads as i32,
+                    dim as i32,
+                    ctx.stream().handle(),
+                ),
+                op,
+            )?;
+        }
+        Ok(out)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable(op))
+}
+
 /// Single-token GQA over an initialized token-major KV prefix, including this token.
 pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
@@ -3338,5 +3403,73 @@ mod route_tests {
     #[test]
     fn an_e4m3_output_accepts_the_bf16_substitute_when_fallback_is_allowed() {
         assert!(require_fp8_native_route(TacticDispatch::AllowFallback).is_ok());
+    }
+}
+
+#[cfg(all(test, apxinf_musa_available))]
+mod graph_decode_tests {
+    use super::*;
+    use crate::buffer::MusaBuffer;
+    use crate::kernels::test_support::{bf16_bytes, capture_with_output, read_back, upload};
+    use crate::workspace::ExecutionSession;
+    use apxinf_core::{Graph, Shape};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn graph_decode_replay_appends_at_device_position_and_masks_tail() {
+        let ctx = Arc::new(MusaContext::new(0).unwrap());
+        let d = 128;
+        let tensor = |data: &[f32], t, h| upload(&ctx, data, Shape::new(vec![t, h, d]));
+        let mut query = vec![0.; 4 * d];
+        for h in 0..4 {
+            query[h * d..(h + 1) * d].fill(if h % 2 == 0 { 0.0625 } else { -0.0625 });
+        }
+        let q = tensor(&query, 1, 4);
+        let k = tensor(&vec![0.; 2 * d], 1, 2);
+        let rows = |a, b| [vec![a; d], vec![b; d]].concat();
+        let v = tensor(&rows(1., 10.), 1, 2);
+        let kf = tensor(&vec![f32::NAN; 6 * d], 3, 2);
+        let vf = tensor(&vec![f32::NAN; 6 * d], 3, 2);
+        let meta = MusaBuffer::alloc_on(&ctx, 4).unwrap();
+        meta.copy_from_host(&0u32.to_ne_bytes()).unwrap();
+        let session = ExecutionSession::with_capacity(8192, 0).unwrap();
+        let op = || decode_graph_gqa_bf16(&ctx, &q, &k, &v, &kf, &vf, &meta);
+        drop(session.prepare(op).unwrap());
+        let (graph, out) = capture_with_output(ctx.clone(), || session.run(op)).unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert_eq!(read_back(&out), [rows(1., 1.), rows(10., 10.)].concat());
+        let keys = rows(1., -1.);
+        MusaBuffer::from_tensor(&k)
+            .unwrap()
+            .copy_from_host(&bf16_bytes(&keys))
+            .unwrap();
+        MusaBuffer::from_tensor(&v)
+            .unwrap()
+            .copy_from_host(&bf16_bytes(&rows(4., 20.)))
+            .unwrap();
+        meta.copy_from_host(&1u32.to_ne_bytes()).unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        let got = read_back(&out);
+        for h in 0..4 {
+            let w = (query[h * d] * keys[(h / 2) * d] * (d as f32).sqrt()).exp();
+            let expected = if h < 2 {
+                (1. + 4. * w) / (1. + w)
+            } else {
+                (10. + 20. * w) / (1. + w)
+            };
+            assert!(got[h * d..(h + 1) * d]
+                .iter()
+                .all(|v| (v - expected).abs() < 0.065));
+        }
+        assert_eq!(&read_back(&kf)[2 * d..4 * d], &keys);
+        assert!(read_back(&vf)[4 * d..].iter().all(|v| v.is_nan()));
+        meta.copy_from_host(&u32::MAX.to_ne_bytes()).unwrap();
+        graph.replay().unwrap();
+        ctx.synchronize().unwrap();
+        assert!(read_back(&out).iter().all(|v| *v == 0.));
+        assert!(read_back(&vf)[4 * d..].iter().all(|v| v.is_nan()));
     }
 }

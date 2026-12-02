@@ -8,6 +8,9 @@ use std::path::Path;
 const MAX_KV_TOKENS: usize = 4096;
 
 pub struct Qwen3VlMusaExecutor {
+    decode_graph: Option<DecodeGraph>,
+    graph_enabled: bool,
+    replay_count: usize,
     pub(crate) runtime: MusaQwenRuntime,
     pub(crate) weights: NativeQwenWeights,
     cache: Vec<Option<super::kv_cache::LayerCache>>,
@@ -22,6 +25,9 @@ impl Qwen3VlMusaExecutor {
         let runtime = MusaQwenRuntime::new(device)?;
         let weights = load_weights(model_dir)?.to_device(&runtime)?;
         Ok(Self {
+            decode_graph: None,
+            graph_enabled: false,
+            replay_count: 0,
             cache: (0..weights.text.layers.len()).map(|_| None).collect(),
             next_rope: 0,
             vision_positions: Default::default(),
@@ -47,6 +53,7 @@ impl Qwen3VlMusaExecutor {
     pub fn release_kv_cache(&mut self) -> Result<()> {
         self.runtime.synchronize()?;
         self.rewind_sequence();
+        self.decode_graph = None;
         self.cache.iter_mut().for_each(|layer| *layer = None);
         Ok(())
     }
@@ -240,7 +247,83 @@ impl Qwen3VlMusaExecutor {
             return Err(Error::Other("prefill before decode".into()));
         }
         self.validate_ids(&[id])?;
+        if self.graph_enabled {
+            let result = self.decode_graph_step(id);
+            if result.is_err() {
+                self.decode_graph = None;
+                self.rewind_sequence();
+            }
+            return result;
+        }
         self.run(&[id], &[self.next_rope; 3], self.next_rope + 1, None)
+    }
+    /// Opt in to graph decode. Prefill and the default eager path are unchanged.
+    pub fn set_decode_graph_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.runtime.synchronize()?;
+        self.graph_enabled = enabled;
+        Ok(())
+    }
+    pub fn decode_graph_replays(&self) -> usize {
+        self.replay_count
+    }
+    fn decode_graph_step(&mut self, id: u32) -> Result<Tensor> {
+        use apxinf_core::Graph;
+        let ctx = self.runtime.shared_context();
+        let start = self.sequence.position();
+        let cap = self.capacity();
+        // The host overwrites fixed-address inputs. Fence the previous replay first.
+        ctx.synchronize()?;
+        if self.decode_graph.is_none() {
+            let alloc = |n| apxinf_musa::MusaBuffer::alloc_on(&ctx, n).map_err(Error::Other);
+            let token = alloc(4)?;
+            let pos = alloc(12)?;
+            let meta = alloc(4)?;
+            upload_step(&token, &pos, &meta, id, self.next_rope, start)?;
+            let session = ExecutionSession::with_capacity(128 << 20, ctx.device_id())?;
+            let mut forward = || {
+                super::language::forward_prepared(
+                    &ctx,
+                    &self.weights,
+                    &mut self.cache,
+                    start,
+                    cap,
+                    1,
+                    &token,
+                    &pos,
+                    Some(&meta),
+                    None,
+                )
+            };
+            session.prepare(&mut forward)?;
+            let mut output = None;
+            let graph = apxinf_musa::capture(ctx.clone(), || {
+                output = Some(session.run(&mut forward)?);
+                Ok(())
+            })?;
+            self.decode_graph = Some(DecodeGraph {
+                graph,
+                token,
+                pos,
+                meta,
+                logits: output.ok_or_else(|| Error::Other("missing captured logits".into()))?,
+            });
+        } else {
+            let g = self.decode_graph.as_ref().unwrap();
+            upload_step(&g.token, &g.pos, &g.meta, id, self.next_rope, start)?;
+        }
+        let g = self.decode_graph.as_ref().unwrap();
+        g.graph.replay()?;
+        let logits = self.runtime.stable_copy(&g.logits)?;
+        for layer in &mut self.cache {
+            layer
+                .as_mut()
+                .ok_or_else(|| Error::Other("missing KV after prefill".into()))?
+                .advance_replay(start)?;
+        }
+        super::validate_decode_transition(&mut self.sequence, 1, start).map_err(Error::Other)?;
+        self.next_rope += 1;
+        self.replay_count += 1;
+        Ok(logits)
     }
     pub fn greedy_token(&self, logits: &Tensor) -> Result<u32> {
         self.runtime.require_device(logits)?;
@@ -252,6 +335,30 @@ impl Qwen3VlMusaExecutor {
     pub fn synchronize(&self) -> Result<()> {
         self.runtime.synchronize()
     }
+}
+
+struct DecodeGraph {
+    graph: apxinf_musa::CapturedGraph,
+    token: apxinf_musa::MusaBuffer,
+    pos: apxinf_musa::MusaBuffer,
+    meta: apxinf_musa::MusaBuffer,
+    logits: Tensor,
+}
+fn upload_step(
+    token: &apxinf_musa::MusaBuffer,
+    pos: &apxinf_musa::MusaBuffer,
+    meta: &apxinf_musa::MusaBuffer,
+    id: u32,
+    rope: u32,
+    start: usize,
+) -> Result<()> {
+    token
+        .copy_from_host(&id.to_ne_bytes())
+        .map_err(Error::Other)?;
+    pos.copy_from_host(&rope.to_ne_bytes().repeat(3))
+        .map_err(Error::Other)?;
+    meta.copy_from_host(&(start as u32).to_ne_bytes())
+        .map_err(Error::Other)
 }
 
 #[cfg(test)]

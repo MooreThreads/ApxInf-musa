@@ -29,7 +29,7 @@ pub(super) fn forward(
     image: Option<(&[usize], &NativeVisionOutput)>,
 ) -> Result<Tensor> {
     let tc = &w.config.text;
-    let (n, h, kh, d) = (ids.len(), tc.n_heads, tc.n_kv_heads, tc.head_dim);
+    let n = ids.len();
     let upload = |p: &[u32]| -> Result<MusaBuffer> {
         let bytes = p.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<_>>();
         let b = MusaBuffer::alloc_on(ctx, bytes.len()).map_err(Error::Other)?;
@@ -45,7 +45,25 @@ pub(super) fn forward(
     }
     let id_buf = upload(ids)?;
     let pos = upload(positions)?;
-    let mut x = embedding::lookup(ctx, table, &id_buf, n)?;
+    forward_prepared(ctx, w, cache, start, cap, n, &id_buf, &pos, None, image)
+}
+
+pub(super) fn forward_prepared(
+    ctx: &MusaContext,
+    w: &NativeQwenWeights,
+    cache: &mut [Option<LayerCache>],
+    start: usize,
+    cap: usize,
+    n: usize,
+    id_buf: &MusaBuffer,
+    pos: &MusaBuffer,
+    graph_position: Option<&MusaBuffer>,
+    image: Option<(&[usize], &NativeVisionOutput)>,
+) -> Result<Tensor> {
+    let tc = &w.config.text;
+    let (h, kh, d) = (tc.n_heads, tc.n_kv_heads, tc.head_dim);
+    let table = &w.text.token_embedding;
+    let mut x = embedding::lookup(ctx, table, id_buf, n)?;
     let rows = image
         .map(|(rows, _)| elementwise::prepare_row_indices(ctx, rows, n))
         .transpose()?;
@@ -57,18 +75,28 @@ pub(super) fn forward(
         let project = |weight: &Tensor, scale: &Tensor, heads: usize| -> Result<Tensor> {
             let a = gemm::bf16(ctx, &z, weight)?.reshape(vec![n * heads, d])?;
             let a = norm::rms_bf16(ctx, &a, scale, tc.rms_norm_eps)?.reshape(vec![n, heads, d])?;
-            rope::apply_mrope(ctx, &a, heads, d, tc.rope_theta, tc.mrope_section, &pos)
+            rope::apply_mrope(ctx, &a, heads, d, tc.rope_theta, tc.mrope_section, pos)
         };
         let q = project(&l.wq, &l.q_norm_weight, h)?;
         let k = project(&l.wk, &l.k_norm_weight, kh)?;
         let v = gemm::bf16(ctx, &z, &l.wv)?.reshape(vec![n, kh, d])?;
-        let (k, v) = append(&mut cache[i], ctx, start, cap, &k, &v)?;
-        // Full prefill has equal query and KV lengths; decode attends a longer prefix.
-        let a = if start == 0 && n > 1 {
-            apxinf_musa::kernels::attention::causal_gqa_prefill_bf16(ctx, &q, &k, &v)?
-                .ok_or_else(|| Error::Other("MUSA causal GQA prefill unavailable".into()))?
+        let a = if let Some(meta) = graph_position {
+            let layer = cache[i]
+                .as_ref()
+                .ok_or_else(|| Error::Other("graph requires prefilled KV".into()))?;
+            let (keys, values) = layer.full_views(cap, kh, d)?;
+            apxinf_musa::kernels::attention::decode_graph_gqa_bf16(
+                ctx, &q, &k, &v, &keys, &values, meta,
+            )?
         } else {
-            apxinf_musa::kernels::attention::decode_gqa_bf16(ctx, &q, &k, &v)?
+            let (k, v) = append(&mut cache[i], ctx, start, cap, &k, &v)?;
+            // Full prefill has equal query and KV lengths; decode attends a longer prefix.
+            if start == 0 && n > 1 {
+                apxinf_musa::kernels::attention::causal_gqa_prefill_bf16(ctx, &q, &k, &v)?
+                    .ok_or_else(|| Error::Other("MUSA causal GQA prefill unavailable".into()))?
+            } else {
+                apxinf_musa::kernels::attention::decode_gqa_bf16(ctx, &q, &k, &v)?
+            }
         }
         .reshape(vec![n, h * d])?;
         x = elementwise::add(ctx, &x, &gemm::bf16(ctx, &a, &l.wo)?)?;

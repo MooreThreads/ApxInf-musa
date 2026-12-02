@@ -15,6 +15,9 @@ impl MusaQwenRuntime {
     pub fn context(&self) -> &apxinf_musa::MusaContext {
         &self.context
     }
+    pub(super) fn shared_context(&self) -> Arc<apxinf_musa::MusaContext> {
+        self.context.clone()
+    }
     pub fn device(&self) -> Device {
         Device::Musa(self.context.device_id())
     }
