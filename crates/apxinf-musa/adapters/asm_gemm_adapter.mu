@@ -53,6 +53,9 @@ enum class KernelId : int {
   Mp22Bf16Nn256_128x256WideMFast,
   Mp22Bf16Nn128_128x128NormalMFast,
   Mp22Bf16Nn256_256x128WideNFast,
+  Mp22Bf16Nn128_128x128W4a16,
+  Mp22Bf16Nt64_32x64,
+  Mp22Bf16Nn64_32x64,
 };
 
 struct KernelInfo {
@@ -121,6 +124,19 @@ const KernelInfo kKernelTable[] = {
     {Arch::Mp22, KernelId::Mp22Bf16Nn256_256x128WideNFast, DType::Bf16, Layout::Nn,
      Schedule::WideNFast, kMp22Bf16Nn256_256x128WideNFast, kMp22Bf16Nn256_256x128WideNFastSize,
      "asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", 256, 128, 256, 32},
+    // Fused W4A16: packed int4 B tile with an in-loop G16 group-scale multiply.
+    // `k_alignment` is 16: the main loop steps 16-wide k-groups.
+    {Arch::Mp22, KernelId::Mp22Bf16Nn128_128x128W4a16, DType::Bf16, Layout::Nn,
+     Schedule::Standard, kMp22Bf16Nn128_128x128W4A16, kMp22Bf16Nn128_128x128W4A16Size,
+     "asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue", 128, 128, 128, 16},
+    // 32x64: same 32-row tile as the decode kernel but half the n tile, so a
+    // GEMM with small n gets twice the CTAs and two resident blocks per MP.
+    {Arch::Mp22, KernelId::Mp22Bf16Nt64_32x64, DType::Bf16, Layout::Nt,
+     Schedule::Standard, kMp22Bf16Nt64_32x64, kMp22Bf16Nt64_32x64Size,
+     "asm_bf16bf16gemm_nt_tc_64_32x64_epilogue", 32, 64, 64, 32},
+    {Arch::Mp22, KernelId::Mp22Bf16Nn64_32x64, DType::Bf16, Layout::Nn,
+     Schedule::Standard, kMp22Bf16Nn64_32x64, kMp22Bf16Nn64_32x64Size,
+     "asm_bf16bf16gemm_nn_tc_64_32x64_epilogue", 32, 64, 64, 32},
 };
 
 thread_local std::map<std::pair<MUcontext, int>, MUfunction> functions;
@@ -234,6 +250,87 @@ extern "C" int apxinf_musa_asm_gemm_plan(
       reinterpret_cast<MUstream>(stream), args, nullptr);
   if (status != MUSA_SUCCESS) {
     set_error("ASM GEMM plan launch failed");
+    return -1;
+  }
+  return 0;
+}
+
+
+// Load a registered image without launching, so graph capture can reuse it.
+extern "C" int apxinf_musa_asm_gemm_prepare(
+    int arch, int dtype, int layout, int kernel_id, void* stream) {
+  const KernelInfo* info = find_kernel(static_cast<Arch>(arch),
+                                       static_cast<DType>(dtype),
+                                       static_cast<Layout>(layout),
+                                       static_cast<KernelId>(kernel_id));
+  if (!info || !info->image_size) {
+    set_error("ASM GEMM prepare: unknown or unavailable kernel plan");
+    return -1;
+  }
+  if (!load(*info, static_cast<KernelId>(kernel_id), stream)) return -1;
+  return 0;
+}
+
+// Fused W4A16 launch. `b` is the packed int4 weight tile in [k][n/2] bytes and
+// `scales` is the bf16 [k/16][n] group-scale plane (host premultiplied), so
+// both take slots the BF16 plan leaves null.
+extern "C" int apxinf_musa_asm_gemm_plan_w4(
+    const void* a, const void* b, const void* scales, void* out, int m, int n,
+    int k, int kernel_id, void* stream) {
+  if (!a || !b || !scales || !out || m <= 0 || n <= 0 || k <= 0 ||
+      int64_t(m) * k * 2 > INT_MAX || int64_t(n) * k / 2 > INT_MAX ||
+      int64_t(m) * n * 2 > INT_MAX || int64_t(k / 16) * n * 2 > INT_MAX) {
+    set_error("ASM W4 GEMM plan: invalid shape or buffer exceeds int32 ABI");
+    return -1;
+  }
+  const auto plan_kernel = static_cast<KernelId>(kernel_id);
+  const KernelInfo* info =
+      find_kernel(Arch::Mp22, DType::Bf16, Layout::Nn, plan_kernel);
+  if (!info) {
+    set_error("ASM W4 GEMM plan: unknown kernel plan");
+    return -1;
+  }
+  if (k % info->k_alignment) {
+    set_error("ASM W4 GEMM plan: K does not satisfy kernel alignment");
+    return -1;
+  }
+  if (!info->image_size) {
+    set_error("ASM W4 GEMM plan: kernel image is unavailable in this build");
+    return -1;
+  }
+  if (!select_device(stream_device(stream))) {
+    set_error("ASM W4 GEMM plan: cannot select stream device");
+    return -1;
+  }
+  MUfunction function = load(*info, plan_kernel, stream);
+  if (!function) return -1;
+
+  int out_bytes = m * n * 2;
+  int a_bytes = m * k * 2;
+  int b_bytes = n * k / 2;
+  int scales_bytes = (k / 16) * n * 2;
+  int zero = 0;
+  int batch = 1;
+  int stride_a = m * k;
+  int stride_b = n * k;
+  int stride_c = m * n;
+  int ldb = n;
+  float alpha = 1.f, beta = 0.f, gamma = 0.f;
+  void* nil = nullptr;
+  void* group_scale = const_cast<void*>(scales);
+  void* args[] = {
+      &out, &out_bytes, &zero, &a, &a_bytes, &zero, &b, &b_bytes, &zero,
+      &nil, &zero, &zero, &nil, &zero, &zero, &group_scale, &scales_bytes,
+      &zero, &nil, &zero, &zero, &m, &n, &k, &k, &ldb, &n, &alpha, &beta,
+      &gamma, &batch, &stride_a, &stride_b, &stride_c};
+
+  const int grid_m = ceil_div(m, info->tile_m);
+  const int grid_n = ceil_div(n, info->tile_n);
+  auto status = muLaunchKernel(
+      function, grid_n, grid_m, 1, info->threads, 1, 1, 0,
+      reinterpret_cast<MUstream>(stream), args, nullptr);
+  if (status != MUSA_SUCCESS) {
+    set_error("ASM W4 GEMM plan launch failed");
     return -1;
   }
   return 0;

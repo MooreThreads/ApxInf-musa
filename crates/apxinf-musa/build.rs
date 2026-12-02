@@ -220,6 +220,7 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("asm_bf16bf16gemm_nt_tc_256_256x64_epilogue", "kMp22Bf16Nt256_256x64"),
     ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kMp22Bf16Nt512_256x256"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kMp22Bf16Nn128_128x128"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue", "kMp22Bf16Nn128_128x128W4A16"),
     ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kMp22Bf16Nn128_128x64"),
     ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kMp22Bf16Nn128_32x128"),
     ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kMp22Bf16Nn256_256x128"),
@@ -229,6 +230,8 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("asm_bf16bf16gemm_nn_tc_256_128x256_epilogue_wide_mfast", "kMp22Bf16Nn256_128x256WideMFast"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_normal_mfast", "kMp22Bf16Nn128_128x128NormalMFast"),
     ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", "kMp22Bf16Nn256_256x128WideNFast"),
+    ("asm_bf16bf16gemm_nt_tc_64_32x64_epilogue", "kMp22Bf16Nt64_32x64"),
+    ("asm_bf16bf16gemm_nn_tc_64_32x64_epilogue", "kMp22Bf16Nn64_32x64"),
 ];
 
 /// The MP22 INT8 (w8a8) GEMM tiles, and the C symbol each becomes.
@@ -285,7 +288,7 @@ fn hash_bytes(hash: &mut u128, bytes: &[u8]) {
 const NON_CODE_EXTENSIONS: &[&str] = &[
     "md", "rst", "txt", "json", "toml", "ini", "cfg", "yaml", "yml", "csv", "log", "patch",
     "diff", "py", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf", "gitignore",
-
+];
 
 /// Whether a file can reach code generation, and so whether its bytes belong in
 /// the kernel build id.
