@@ -1,6 +1,6 @@
 //! Embedding operator contracts.
 
-use apxinf_core::{Error, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Tensor};
 
 use super::contracts::{
     bf16_output, matrix_tensor, require_matrix_bf16, require_optional_vector_bf16,
@@ -316,6 +316,148 @@ fn launch_position(
     _tokens_per_view: usize,
 ) -> Result<()> {
     Err(native_unavailable("embedding::add_position_bf16"))
+}
+
+/// Add a per-position bias to an FP32 projection, rounding to BF16 once.
+///
+/// PI0-FAST's SigLIP patch embedding is FP32 end to end: the projection is the
+/// raw `[-1, 1]` pixels against the checkpoint's FP32 patch weights, and the
+/// position table and bias stay FP32 too. Only the result is BF16, because the
+/// vision tower that consumes it is BF16. This is that epilogue: `projection +
+/// position[row % tokens_per_view] + bias`, all in f32, rounded once.
+pub fn add_position_f32_bf16(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    tokens_per_view: usize,
+) -> Result<Tensor> {
+    let dims = projection.shape().dims();
+    let [rows, cols] = dims else {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects a 2-D projection, got {dims:?}"
+        )));
+    };
+    let mut output = matrix_tensor(ctx, *rows, *cols, bf16_output(ctx, *rows, *cols)?);
+    add_position_f32_bf16_into(ctx, projection, bias, position, &mut output, tokens_per_view)?;
+    Ok(output)
+}
+
+/// Write the FP32 position-added projection into a caller-provided BF16 output.
+pub fn add_position_f32_bf16_into(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    output: &mut Tensor,
+    tokens_per_view: usize,
+) -> Result<()> {
+    let dims = projection.shape().dims();
+    let expected = apxinf_core::Device::Musa(ctx.device_id());
+    if projection.dtype() != DType::F32 || dims.len() != 2 || projection.device() != expected {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects an FP32 [rows, cols] projection on {expected}, \
+             got {} {:?} on {}",
+            projection.dtype(),
+            dims,
+            projection.device()
+        )));
+    }
+    let (rows, cols) = (dims[0], dims[1]);
+    if tokens_per_view == 0 || rows % tokens_per_view != 0 {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding needs tokens_per_view dividing {rows} rows, got \
+             {tokens_per_view}"
+        )));
+    }
+    let position_dims = position.shape().dims();
+    let position_ok = match position_dims {
+        [tokens, width] => *tokens == tokens_per_view && *width == cols,
+        [one, tokens, width] => *one == 1 && *tokens == tokens_per_view && *width == cols,
+        _ => false,
+    };
+    if position.dtype() != DType::F32 || position.device() != expected || !position_ok {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects an F32 [{tokens_per_view}, {cols}] or \
+             [1, {tokens_per_view}, {cols}] position table on {expected}, got {} {:?} on {}",
+            position.dtype(),
+            position_dims,
+            position.device()
+        )));
+    }
+    if let Some(bias) = bias {
+        let bias_dims = bias.shape().dims();
+        if bias.dtype() != DType::F32 || bias.device() != expected || bias_dims != [cols] {
+            return Err(Error::Other(format!(
+                "MUSA FP32 position embedding expects an F32 [{cols}] bias on {expected}, got {} \
+                 {:?} on {}",
+                bias.dtype(),
+                bias_dims,
+                bias.device()
+            )));
+        }
+    }
+    require_output_matrix(ctx, output, rows, cols, "FP32 position embedding", "out")?;
+    launch_position_f32_bf16(
+        ctx,
+        projection,
+        bias,
+        position,
+        output,
+        rows,
+        cols,
+        tokens_per_view,
+    )
+}
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_position_f32_bf16(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    output: &Tensor,
+    rows: usize,
+    cols: usize,
+    tokens_per_view: usize,
+) -> Result<()> {
+    let rows = checked_i32("FP32 position embedding", "rows", rows)?;
+    let cols = checked_i32("FP32 position embedding", "cols", cols)?;
+    let tokens_per_view =
+        checked_i32("FP32 position embedding", "tokens_per_view", tokens_per_view)?;
+    // SAFETY: shapes, dtypes and one device are established by the caller; the
+    // buffers outlive the asynchronous launch on `ctx.stream()`.
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_add_position_f32_bf16(
+                tensor_ptr(projection)?,
+                optional_tensor_ptr(bias)?,
+                tensor_ptr(position)?,
+                tensor_ptr(output)?,
+                rows,
+                cols,
+                tokens_per_view,
+                ctx.stream().handle(),
+            ),
+            "FP32 position embedding",
+        )
+    }
+}
+
+#[cfg(not(apxinf_musa_available))]
+#[allow(clippy::too_many_arguments)]
+fn launch_position_f32_bf16(
+    _ctx: &MusaContext,
+    _projection: &Tensor,
+    _bias: Option<&Tensor>,
+    _position: &Tensor,
+    _output: &Tensor,
+    _rows: usize,
+    _cols: usize,
+    _tokens_per_view: usize,
+) -> Result<()> {
+    Err(native_unavailable("embedding::add_position_f32_bf16"))
 }
 
 // ── FP16 embedding (not ported) ──────────────────────────────────────────

@@ -841,6 +841,39 @@ extern "C" musaError_t apxinf_musa_add_position_bf16(
   return musaGetLastError();
 }
 
+// FP32 position embedding for PI0-FAST's FP32 SigLIP patch projection: add the
+// tiled position row and the optional bias in f32, round to BF16 once.
+extern "C" musaError_t apxinf_musa_add_position_f32_bf16(
+    const void* projection, const void* bias, const void* position, void* output,
+    int rows, int cols, int tokens_per_view, musaStream_t stream) {
+  if (projection == nullptr || position == nullptr || output == nullptr ||
+      rows <= 0 || cols <= 0 || tokens_per_view <= 0 || tokens_per_view > rows ||
+      rows % tokens_per_view != 0) {
+    return musaErrorInvalidValue;
+  }
+  add_position_f32_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
+      static_cast<const float*>(projection), static_cast<const float*>(bias),
+      static_cast<const float*>(position), static_cast<__mt_bfloat16*>(output),
+      rows, cols, tokens_per_view);
+  return musaGetLastError();
+}
+
+// Greedy argmax over one BF16 row, with an optional int32 column->token remap.
+//
+// `remap` may be null; otherwise it holds `n` entries and the winning column is
+// mapped through it before being written to `out`.
+extern "C" musaError_t apxinf_musa_argmax_remap_bf16(
+    const void* logits, int n, const void* remap, void* out,
+    musaStream_t stream) {
+  if (logits == nullptr || out == nullptr || n <= 0) {
+    return musaErrorInvalidValue;
+  }
+  argmax_remap_bf16_kernel<<<1, 256, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(logits), n,
+      static_cast<const int*>(remap), static_cast<int*>(out));
+  return musaGetLastError();
+}
+
 // Multiply a BF16 `[rows, cols]` matrix by an f32 `[cols]` per-channel scale,
 // rounded once -- the activation half of the W8A8 equalization fold.
 extern "C" musaError_t apxinf_musa_mul_channels_bf16(
@@ -1867,6 +1900,34 @@ extern "C" musaError_t apxinf_musa_rgb_u8_to_patches_bf16(
             static_cast<const uint8_t*>(images),
             static_cast<__mt_bfloat16*>(patches), views, image_size,
             patch_size);
+  }
+  return musaGetLastError();
+}
+
+// FP32 sibling of the raw-RGB patch gather. Same layout contract and the same
+// arithmetic; the difference is that the normalized pixel is written as f32
+// instead of being rounded to bf16, which is what PI0-FAST's FP32 SigLIP patch
+// embedding consumes.
+extern "C" musaError_t apxinf_musa_rgb_u8_to_patches_f32(
+    const void* images, void* patches, int views, int image_size, int patch_size,
+    int layout, musaStream_t stream) {
+  if (images == nullptr || patches == nullptr || views <= 0 || image_size <= 0 ||
+      patch_size <= 0 || image_size % patch_size != 0 ||
+      (layout != 0 && layout != 1)) {
+    return musaErrorInvalidValue;
+  }
+  const int64_t count =
+      static_cast<int64_t>(views) * 3 * image_size * image_size;
+  if (layout == 0) {
+    rgb_u8_to_patches_f32_kernel<true>
+        <<<elementwise_grid(count), kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(images), static_cast<float*>(patches),
+            views, image_size, patch_size);
+  } else {
+    rgb_u8_to_patches_f32_kernel<false>
+        <<<elementwise_grid(count), kThreads, 0, stream>>>(
+            static_cast<const uint8_t*>(images), static_cast<float*>(patches),
+            views, image_size, patch_size);
   }
   return musaGetLastError();
 }
