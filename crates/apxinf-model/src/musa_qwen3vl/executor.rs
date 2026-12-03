@@ -610,6 +610,135 @@ mod down_nt_validation {
     #[test]
     #[ignore = "requires idle M1000 and opted-in 8B checkpoint"]
     fn checkpoint_qkv_ab() -> Result<()> {
+        checkpoint_qkv_variants(false)
+    }
+
+    #[test]
+    #[ignore = "requires idle M1000 and opted-in 8B checkpoint"]
+    fn checkpoint_qkv_fused() -> Result<()> {
+        checkpoint_qkv_variants(true)
+    }
+
+    #[test]
+    #[ignore = "requires M1000 and full NT + warp configuration"]
+    fn all_on_post_ab() -> Result<()> {
+        let mut m=Qwen3VlMusaExecutor::load(0,Path::new(&std::env::var("MODEL").unwrap()))?;
+        assert!(m.weights.text.use_head_nt && m.weights.text.layers.iter().all(|l|l.use_wo_nt && l.w_qkv_nt.is_some() && l.w_down_nt.is_some() && l.gate_up_mode==2));
+        assert_eq!(std::env::var("APXINF_QWEN3VL_GRAPH_WARP_ATTN").unwrap(),"1");
+        let ids: Vec<u32> = std::fs::read_to_string(std::env::var("QWEN_PROMPT_IDS").unwrap())
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 128);
+        m.set_decode_graph_enabled(true)?;
+        let mut graphs=[None,None]; let mut reference=None;
+        for round in 0..7 { for j in 0..2 {let mode=(j+round)%2; m.weights.text.fused_post=mode==1; m.reset()?; m.decode_graph=graphs[mode].take();
+                let logits = m.prefill_text(&ids)?;
+                let mut tokens = vec![m.greedy_token(&logits)?];
+                m.synchronize()?;
+                let start = std::time::Instant::now();
+                let mut forward = std::time::Duration::ZERO;
+                for _ in 1..16 {
+                    let step = std::time::Instant::now();
+                    let logits = m.decode_one(*tokens.last().unwrap())?;
+                    m.synchronize()?;
+                    forward += step.elapsed();
+                    tokens.push(m.greedy_token(&logits)?);
+                }
+                m.synchronize()?;
+                let closed = start.elapsed();
+                println!(
+                    "round={round} nt={mode} forward_ms={} closed_ms={} ids={tokens:?}",
+                    forward.as_secs_f64() * 1000. / 15.,
+                    closed.as_secs_f64() * 1000. / 15.
+                );
+                assert_eq!(&tokens, reference.get_or_insert_with(|| tokens.clone()));
+                graphs[mode] = Some(m.decode_graph.take().expect("captured graph"));
+        }} Ok(())
+    }
+    #[test]
+    #[ignore = "M1000: four-way comparison with other decode optimizations enabled"]
+    fn all_other_opts_four_way_p50() -> Result<()> {
+        let mut m = Qwen3VlMusaExecutor::load(0, Path::new(&std::env::var("MODEL").unwrap()))?;
+        assert_eq!(m.weights.text.layers.len(), 36);
+        assert!(m.weights.text.use_head_nt); assert_eq!(std::env::var("APXINF_QWEN3VL_GRAPH_WARP_ATTN").unwrap(),"1");
+        let k = m.weights.config.text.hidden_size;
+        let data: Vec<_> = (0..k).map(|j| half::bf16::from_f32(((j * 43 % 253) as f32 - 126.) / 127.)).collect();
+        let x = m.runtime.to_device(&Tensor::from_bf16(vec![1, k], &data)?)?;
+        let ctx = m.runtime.context();
+        let mut max_rel = [0f64; 3];
+        let mut bytes = 0;
+        for layer in &m.weights.text.layers {
+            assert!(layer.w_down_nt.is_some() && layer.gate_up_mode == 2 && layer.use_wo_nt);
+            let packed = layer.w_qkv_nt.as_ref().expect("eligible QKV");
+            bytes += packed.shape().dims().iter().product::<usize>() * 2;
+            let got = super::super::language::merged_qkv(ctx, &x, packed, 4096, 1024)?;
+            for (i, (weight, actual)) in [&layer.wq, &layer.wk, &layer.wv].into_iter().zip(got).enumerate() {
+                let reference = gemm::bf16(ctx, &x, weight)?;
+                ctx.synchronize()?;
+                let a = m.runtime.to_cpu(&reference)?.to_f32_vec()?;
+                let b = m.runtime.to_cpu(&actual)?.to_f32_vec()?;
+                assert_eq!(a.len(), b.len());
+                let norm = a.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                let diff = a.iter().zip(b).map(|(v,w)| ((*v-w) as f64).powi(2)).sum::<f64>();
+                let rel = (diff/norm).sqrt();
+                assert!(rel < 0.002, "projection {i}: {rel}");
+                max_rel[i] = max_rel[i].max(rel);
+            }
+        }
+        println!("max_rel_l2_qkv={max_rel:?} incremental_weight_bytes={bytes}");
+        let mut packed: Vec<_> = m.weights.text.layers.iter_mut().map(|l| l.w_qkv_nt.take()).collect();
+        let ids: Vec<u32> = std::fs::read_to_string(std::env::var("QWEN_PROMPT_IDS").unwrap())
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 128);
+        m.set_decode_graph_enabled(true)?;
+        let variants = 4;
+        let mut graphs = [None,None,None,None];
+        let mut reference = None;
+        for round in 0..5 {
+            for j in 0..variants {
+                let mode=(j+round)%variants;
+                m.weights.text.fused_post = mode >= 2;
+                m.reset()?;
+                m.decode_graph = graphs[mode].take();
+                for (layer, saved) in m.weights.text.layers.iter_mut().zip(&mut packed) {
+                    if mode % 2 == 1 { std::mem::swap(&mut layer.w_qkv_nt, saved); }
+                }
+                let logits = m.prefill_text(&ids)?;
+                let mut tokens = vec![m.greedy_token(&logits)?];
+                m.synchronize()?;
+                let start = std::time::Instant::now();
+                let mut forward = std::time::Duration::ZERO;
+                for _ in 1..16 {
+                    let step = std::time::Instant::now();
+                    let logits = m.decode_one(*tokens.last().unwrap())?;
+                    m.synchronize()?;
+                    forward += step.elapsed();
+                    tokens.push(m.greedy_token(&logits)?);
+                }
+                m.synchronize()?;
+                let closed = start.elapsed();
+                println!(
+                    "round={round} nt={mode} forward_ms={} closed_ms={} ids={tokens:?}",
+                    forward.as_secs_f64() * 1000. / 15.,
+                    closed.as_secs_f64() * 1000. / 15.
+                );
+                assert_eq!(&tokens, reference.get_or_insert_with(|| tokens.clone()));
+                graphs[mode] = Some(m.decode_graph.take().expect("captured graph"));
+                if mode % 2 == 1 {
+                    for (layer, saved) in m.weights.text.layers.iter_mut().zip(&mut packed) {
+                        std::mem::swap(&mut layer.w_qkv_nt, saved);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn checkpoint_qkv_variants(test_post: bool) -> Result<()> {
         let mut m = Qwen3VlMusaExecutor::load(0, Path::new(&std::env::var("MODEL").unwrap()))?;
         assert_eq!(m.weights.text.layers.len(), 36);
         assert!(!m.weights.text.use_head_nt);
@@ -646,15 +775,17 @@ mod down_nt_validation {
             .collect();
         assert_eq!(ids.len(), 128);
         m.set_decode_graph_enabled(true)?;
-        let mut graphs = [None,None];
+        let variants = if test_post { 4 } else { 2 };
+        let mut graphs = [None,None,None,None];
         let mut reference = None;
         for round in 0..7 {
-            for j in 0..2 {
-                let mode=(j+round)%2;
+            for j in 0..variants {
+                let mode=(j+round)%variants;
+                m.weights.text.fused_post = mode >= 2;
                 m.reset()?;
                 m.decode_graph = graphs[mode].take();
                 for (layer, saved) in m.weights.text.layers.iter_mut().zip(&mut packed) {
-                    if mode == 1 { std::mem::swap(&mut layer.w_qkv_nt, saved); }
+                    if mode % 2 == 1 { std::mem::swap(&mut layer.w_qkv_nt, saved); }
                 }
                 let logits = m.prefill_text(&ids)?;
                 let mut tokens = vec![m.greedy_token(&logits)?];
@@ -677,7 +808,7 @@ mod down_nt_validation {
                 );
                 assert_eq!(&tokens, reference.get_or_insert_with(|| tokens.clone()));
                 graphs[mode] = Some(m.decode_graph.take().expect("captured graph"));
-                if mode == 1 {
+                if mode % 2 == 1 {
                     for (layer, saved) in m.weights.text.layers.iter_mut().zip(&mut packed) {
                         std::mem::swap(&mut layer.w_qkv_nt, saved);
                     }

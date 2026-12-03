@@ -2282,6 +2282,35 @@ pub fn decode_graph_gqa_bf16(
     Err(native_unavailable(op))
 }
 
+/// Single-token 32:8:128 graph post-projection. Slot and positions are read at replay time.
+#[allow(clippy::too_many_arguments)]
+pub fn graph_post_gqa(ctx:&MusaContext, q:&Tensor,k:&Tensor,v:&Tensor,qw:&Tensor,kw:&Tensor,
+    ck:&Tensor,cv:&Tensor,slot:&crate::MusaBuffer,pos:&crate::MusaBuffer,eps:f32,theta:f32,
+    sections:[usize;3]) -> Result<Tensor> {
+    let op="graph_post_gqa";
+    let (cap,heads,dim)=require_3d_bf16(ctx, ck, op, "K cache")?;
+    if cap==0 || cap>i32::MAX as usize || (heads,dim)!=(8,128) || require_3d_bf16(ctx,cv,op,"V cache")? != (cap,heads,dim)
+        || !eps.is_finite() || eps<=0. || !theta.is_finite() || theta<=0. || sections.iter().any(|&s|s>128) {
+        return Err(Error::Other(format!("{op}: invalid geometry or scalar")));
+    }
+    for (name,t,dims) in [("q",q,&[1,4096][..]),("k",k,&[1,1024]),("v",v,&[1,1024]),("qw",qw,&[128]),("kw",kw,&[128])] {
+        require_dtype_on(ctx,t,DType::BF16,op,name)?;
+        if t.shape().dims()!=dims {return Err(Error::Other(format!("{op}: invalid {name} shape")));}
+    }
+    for (buf,len) in [(slot,4),(pos,12)] {
+        if buf.device()!=ctx.device_id() || buf.len()!=len || (buf.ptr() as usize)%4!=0 {return Err(Error::Other(format!("{op}: invalid metadata")));}
+    }
+    #[cfg(apxinf_musa_available)] {
+        let qo=bf16_tensor(ctx,&[1,32,128])?;
+        let out=bf16_tensor(ctx,&[1,32,128])?;
+        unsafe {check_native(ffi::custom::apxinf_musa_graph_post_gqa(tensor_ptr(q)?,tensor_ptr(k)?,tensor_ptr(v)?,
+            tensor_ptr(qw)?,tensor_ptr(kw)?,tensor_ptr(&qo)?,tensor_ptr(ck)?,tensor_ptr(cv)?,tensor_ptr(&out)?,slot.ptr().cast(),
+            pos.ptr().cast(),cap as i32,eps,theta,sections[1] as i32,sections[2] as i32,ctx.stream().handle()),op)?;}
+        Ok(out)
+    }
+    #[cfg(not(apxinf_musa_available))] Err(native_unavailable(op))
+}
+
 /// Single-token GQA over an initialized token-major KV prefix, including this token.
 pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
@@ -3471,5 +3500,39 @@ mod graph_decode_tests {
         ctx.synchronize().unwrap();
         assert!(read_back(&out).iter().all(|v| *v == 0.));
         assert!(read_back(&vf)[4 * d..].iter().all(|v| v.is_nan()));
+    }
+}
+
+#[cfg(all(test, apxinf_musa_available))]
+mod fused_post_replay_test {
+    use super::*;
+    use crate::kernels::{norm,rope,test_support::{capture_with_output,read_back,upload}};
+    use apxinf_core::Graph;
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "requires M1000"]
+    fn fused_post_replay_checks_q_and_cache_rows() -> Result<()> {
+        let c=Arc::new(MusaContext::new(0)?);
+        let tensor=|dims:Vec<usize>, seed:usize| {let values=(0..dims.iter().product()).map(|i|(((i*47+seed)%307) as f32-153.)/83.).collect::<Vec<_>>();upload(&c,&values,dims.into())};
+        let q=tensor(vec![32,128],1);let k=tensor(vec![8,128],13);let v=tensor(vec![8,128],89);
+        let qw=tensor(vec![128],21);let kw=tensor(vec![128],147);let ck=tensor(vec![4,8,128],51);let cv=tensor(vec![4,8,128],91);
+        let qo=tensor(vec![1,32,128],39);let out=tensor(vec![1,32,128],41);
+        let slot=crate::MusaBuffer::alloc_on(&c,4).map_err(Error::Other)?;let pos=crate::MusaBuffer::alloc_on(&c,12).map_err(Error::Other)?;
+        let set=|s:u32,p:[u32;3]| {slot.copy_from_host(&s.to_ne_bytes()).unwrap();pos.copy_from_host(&p.into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>()).unwrap();};
+        set(0,[0,0,0]);let launch=||unsafe {check_native(ffi::custom::apxinf_musa_graph_post_gqa(tensor_ptr(&q)?,tensor_ptr(&k)?,tensor_ptr(&v)?,tensor_ptr(&qw)?,tensor_ptr(&kw)?,tensor_ptr(&qo)?,tensor_ptr(&ck)?,tensor_ptr(&cv)?,tensor_ptr(&out)?,slot.ptr().cast(),pos.ptr().cast(),4,1e-6,5000000.,24,24,c.stream().handle()),"fused post test")};
+        launch()?;c.synchronize()?;let (g,())=capture_with_output(c.clone(),launch)?;
+        for (s,p) in [(1,[7,13,19]),(3,[31,11,5]),(4,[0,0,0])] {
+            set(s,p);let old_k=read_back(&ck);let old_v=read_back(&cv);g.replay()?;c.synchronize()?;
+            let ks=read_back(&ck);let vs=read_back(&cv);
+            for i in 0..4 {if i!=s as usize {assert_eq!(ks[i*1024..(i+1)*1024],old_k[i*1024..(i+1)*1024]);assert_eq!(vs[i*1024..(i+1)*1024],old_v[i*1024..(i+1)*1024]);}}
+            if s>=4 {assert!(read_back(&out).iter().all(|x|*x==0.));continue;}
+            let row=s as usize*1024; assert_eq!(vs[row..row+1024],read_back(&v));
+            for (x,w,h,got) in [(&q,&qw,32,read_back(&qo)),(&k,&kw,8,ks[row..row+1024].to_vec())]{
+                let a=norm::rms_bf16(&c,x,w,1e-6)?.reshape(vec![1,h,128])?;
+                let expected=read_back(&rope::apply_mrope(&c,&a,h,128,5000000.,[16,24,24],&pos)?);
+                let err=got.iter().zip(&expected).map(|(a,b)|((*a-*b) as f64).powi(2)).sum::<f64>();let energy=expected.iter().map(|a|(*a as f64).powi(2)).sum::<f64>();let rel=(err/energy).sqrt();println!("slot={s} heads={h} rel_l2={rel}");assert!(rel < 0.002);
+            }
+        } Ok(())
     }
 }

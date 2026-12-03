@@ -27,6 +27,10 @@ pub(super) fn gate_up(ctx:&MusaContext,x:&Tensor,l:&super::text_weights::Qwen3VL
     let joined=gemm::bf16_gemv_nt(ctx,x,weight)?;Ok((half(&joined,vec![1,n],false)?,half(&joined,vec![1,n],true)?))
 }
 
+fn select_fused_qkv(_packed: bool, fused: bool, graph: bool, rows: usize, heads: usize, kv_heads: usize, dim: usize) -> bool {
+    fused && graph && rows == 1 && heads == 32 && kv_heads == 8 && dim == 128
+}
+
 fn select_qkv_nt(packed: bool, graph: bool, rows: usize) -> bool {
     packed && graph && rows == 1
 }
@@ -101,6 +105,17 @@ pub(super) fn forward_prepared(
             let a = norm::rms_bf16(ctx, &a, scale, tc.rms_norm_eps)?.reshape(vec![n, heads, d])?;
             rope::apply_mrope(ctx, &a, heads, d, tc.rope_theta, tc.mrope_section, pos)
         };
+        let a = if let Some(meta) = graph_position.filter(|_| select_fused_qkv(
+            l.w_qkv_nt.is_some(), w.text.fused_post, true, n, h, kh, d)) {
+            let [q,k,v] = match &l.w_qkv_nt {
+                Some(packed) => merged_qkv(ctx, &z, packed, h*d, kh*d)?,
+                None => [gemm::bf16(ctx,&z,&l.wq)?,gemm::bf16(ctx,&z,&l.wk)?,gemm::bf16(ctx,&z,&l.wv)?],
+            };
+            let layer = cache[i].as_ref().ok_or_else(||Error::Other("graph requires prefilled KV".into()))?;
+            let (keys, values) = layer.full_views(cap, kh, d)?;
+            apxinf_musa::kernels::attention::graph_post_gqa(ctx,&q,&k,&v,&l.q_norm_weight,&l.k_norm_weight,
+                &keys,&values,meta,pos,tc.rms_norm_eps,tc.rope_theta,tc.mrope_section)?
+        } else {
         let (q, k, v) = if let Some(packed) = l.w_qkv_nt.as_ref()
             .filter(|_| select_qkv_nt(true, graph_position.is_some(), n)) {
             let [q, k, v] = merged_qkv(ctx, &z, packed, h * d, kh * d)?;
@@ -111,7 +126,7 @@ pub(super) fn forward_prepared(
             (q, k, gemm::bf16(ctx, &z, &l.wv)?)
         };
         let v = v.reshape(vec![n, kh, d])?;
-        let a = if let Some(meta) = graph_position {
+        if let Some(meta) = graph_position {
             let layer = cache[i]
                 .as_ref()
                 .ok_or_else(|| Error::Other("graph requires prefilled KV".into()))?;
@@ -129,7 +144,7 @@ pub(super) fn forward_prepared(
                 apxinf_musa::kernels::attention::decode_gqa_bf16(ctx, &q, &k, &v)?
             }
         }
-        .reshape(vec![n, h * d])?;
+        }.reshape(vec![n, h * d])?;
         let ao=match (&l.wo_nt,graph_position,l.use_wo_nt){(Some(weight),Some(_),true)=>gemm::bf16_gemv_nt(ctx,&a,weight)?,_=>gemm::bf16(ctx,&a,&l.wo)?};
         x=elementwise::add(ctx,&x,&ao)?;
         let z = norm::rms_bf16(ctx, &x, &l.ffn_norm_weight, tc.rms_norm_eps)?;
@@ -167,6 +182,15 @@ mod tests {
                     assert_eq!(select_qkv_nt(packed, graph, rows), packed && graph && rows == 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fused_qkv_selection_requires_8b_single_token_graph() {
+        assert!(select_fused_qkv(false, true, true, 1, 32, 8, 128));
+        assert!(select_fused_qkv(true, true, true, 1, 32, 8, 128));
+        for (enabled, graph, rows, heads) in [(false,true,1,32),(true,false,1,32),(true,true,128,32),(true,true,1,16)] {
+            assert!(!select_fused_qkv(true, enabled, graph, rows, heads, 8, 128));
         }
     }
 

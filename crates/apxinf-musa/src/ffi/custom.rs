@@ -131,6 +131,10 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
+    pub fn apxinf_musa_graph_post_gqa(q:*const c_void,k:*const c_void,v:*const c_void,
+        qw:*const c_void,kw:*const c_void,qo:*mut c_void,ck:*mut c_void,cv:*mut c_void,
+        out:*mut c_void,slot:*const u32,positions:*const u32,capacity:i32,eps:f32,theta:f32,
+        sh:i32,sw:i32,stream:*mut c_void) -> musaError_t;
     pub fn apxinf_musa_graph_decode_gqa(
         q: *const c_void, k: *const c_void, v: *const c_void,
         cache_k: *mut c_void, cache_v: *mut c_void, output: *mut c_void,

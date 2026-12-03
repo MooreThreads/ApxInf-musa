@@ -9,6 +9,7 @@ use super::config::Qwen3VLConfig;
 
 /// Text projections are transposed to the native GEMM layout `[in, out]`.
 pub struct Qwen3VLTextWeights {
+    pub fused_post: bool,
     /// `[vocab_size, hidden_size]`. Doubles as the lm_head weight when the
     /// checkpoint has no separate output projection (tied embeddings).
     pub token_embedding: Tensor,
@@ -124,7 +125,8 @@ impl Qwen3VLTextWeights {
 
         let use_head_nt=std::env::var("APXINF_QWEN3VL_GRAPH_HEAD_NT").as_deref()==Ok("1") && original.as_ref().is_some_and(|t|t.dtype()==apxinf_core::DType::BF16);
         let head_nt=original.filter(|_|use_head_nt);
-        Ok(Self { token_embedding, lm_head, layers, output_norm_weight, head_nt,use_head_nt })
+        let fused_post = std::env::var("APXINF_QWEN3VL_GRAPH_QKV_FUSED").as_deref() == Ok("1");
+        Ok(Self { fused_post, token_embedding, lm_head, layers, output_norm_weight, head_nt,use_head_nt })
     }
 }
 fn keep_decode_down(enabled: bool, dtype: apxinf_core::DType, dims: &[usize]) -> bool {
