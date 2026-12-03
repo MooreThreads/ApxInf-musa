@@ -40,6 +40,19 @@ SigLIP patch GEMM included. MUSA 5.1 rejected stream capture of muBLAS's FP32
 path; 5.2 accepts it, so the plan keeps no eager prologue (the probe in
 `kernels/gemm/f32.rs` pins the capability).
 
+The decoded stream is checked against a PyTorch reference rather than only
+against a second run of the port. `scripts/pi0fast_torch_reference.py` loads the
+same checkpoint into `transformers`' PaliGemma and runs the FAST recipe: the
+SigLIP patch projection at FP32 with the tower, projector and Gemma stack at the
+checkpoint's BF16, image embeddings unscaled and prompt/generated ids scaled by
+`bf16(sqrt(2048))`, the two-view prefix, and the pruned action window with the
+port's higher-index argmax tie rule. `matches_the_torch_eager_reference_token_for_token`
+in `crates/apxinf-model/tests/pi0fast_musa.rs` compares the two streams on a
+deterministic frame; `scripts/pi0fast_musa_compare.py` runs the same
+comparison through the Python binding. The comparison is token-exact over the
+whole recorded window, including a decode step where the reference's top two
+BF16 logits are equal — the tie rule and not the arithmetic decides it.
+
 ## Enabling it
 
 `musa` is an additive feature. It coexists with `cuda` and `hip` in one binary:
