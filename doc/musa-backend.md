@@ -38,11 +38,10 @@ host transfer in the captured path is the public token output. A request that
 asks for a `stop_token` uses the eager runtime path instead, which reads one id
 per step so it can end the stream early.
 
-The capture starts *after* the FP32 SigLIP patch GEMM: muBLAS's FP32 path is not
-stream-capturable on this stack (`kernels/gemm/f32.rs` pins that with a probe
-test), so every prepared call first runs that one GEMM eagerly into a fixed
-arena slot and then replays the position epilogue, the vision tower, the
-language prefix and the whole decode loop.
+The prepared plan captures the whole traversal, patchification and the FP32
+SigLIP patch GEMM included. MUSA 5.1 rejected stream capture of muBLAS's FP32
+path; 5.2 accepts it, so the plan keeps no eager prologue (the probe in
+`kernels/gemm/f32.rs` pins the capability).
 
 ## Enabling it
 

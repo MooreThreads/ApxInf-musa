@@ -250,10 +250,9 @@ pub fn vision_patch_projection_f32(
 
 /// The FP32 position/bias epilogue, separate from the muBLAS GEMM above.
 ///
-/// The split exists because muBLAS's FP32 GEMM is not stream-capturable on this
-/// stack: a prepared plan runs the projection eagerly and captures everything
-/// from this kernel onward, which is also why the pair stays two functions
-/// rather than one.
+/// The pair stays two functions because they are two kernels with two dtypes;
+/// a prepared plan records both in one graph (MUSA 5.2 captures the FP32 GEMM
+/// too — see the probe in `apxinf-musa`'s `kernels/gemm/f32.rs`).
 pub fn vision_patch_position_f32_bf16(
     ctx: &Context,
     weights: &VisionPatchEmbeddingF32,

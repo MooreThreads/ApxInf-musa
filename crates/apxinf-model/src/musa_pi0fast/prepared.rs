@@ -8,13 +8,10 @@
 //! that reuses that warm session; `RequireGraph` reports the capture failure
 //! instead.
 //!
-//! The graph starts *after* the FP32 patch GEMM: muBLAS's FP32 path is not
-//! stream-capturable on this stack (the probe in `kernels/gemm/f32.rs` shows
-//! the rejected capture), so every call first runs the eager projection into a
-//! deterministic arena slice and then replays the rest — position epilogue,
-//! vision tower, language prefix and the whole decode loop. That matches the
-//! justified-partition fallback in `doc/model-execution-wiring.md`; the
-//! partition boundary is device-resident.
+//! The recorded segment is the whole traversal, patchification and the FP32
+//! patch GEMM included. MUSA 5.1 refused to capture muBLAS's FP32 path, so an
+//! earlier revision split the projection out; 5.2.0 accepts it (the probe in
+//! `kernels/gemm/f32.rs` pins that), and the partition is gone.
 //!
 //! Unlike PI0.5 there is no request-carried noise: the decode loop feeds its
 //! own argmax output back into the embedding lookup on device, so the captured
@@ -45,9 +42,7 @@ struct PreparedInputs {
 }
 
 impl PreparedInputs {
-    /// Eager prologue: optional device patchification, then the FP32 patch
-    /// GEMM. muBLAS's FP32 GEMM refuses stream capture on this stack, so this
-    /// half of the patch embedding stays outside the graph.
+    /// Optional device patchification, then the FP32 patch GEMM.
     fn project(&self, runtime: &Pi0FastBf16Runtime, patches: &mut Tensor) -> Result<Tensor> {
         if let (Some(images), Some(geometry)) = (&self.raw_images, self.geometry) {
             ops::gather(
@@ -58,8 +53,7 @@ impl PreparedInputs {
         runtime.image_projection(patches)
     }
 
-    /// The captured segment: position epilogue, vision tower, prefix and the
-    /// whole decode loop.
+    /// Position epilogue, vision tower, prefix and the whole decode loop.
     fn traverse(&self, runtime: &Pi0FastBf16Runtime, projection: &Tensor) -> Result<()> {
         runtime.infer_after_projection(
             projection,
@@ -67,6 +61,12 @@ impl PreparedInputs {
             self.token_count,
             &self.tokens,
         )
+    }
+
+    /// One whole traversal, which is what a plan records and replays.
+    fn run(&self, runtime: &Pi0FastBf16Runtime, patches: &mut Tensor) -> Result<()> {
+        let projection = self.project(runtime, patches)?;
+        self.traverse(runtime, &projection)
     }
 }
 
@@ -98,24 +98,9 @@ impl Pi0FastPreparedInference {
         match &self.strategy {
             Strategy::Eager(session) => {
                 let mut patches = self.patches.borrow_mut();
-                ops::with_session(session, || {
-                    let projection = self.inputs.project(&self.runtime, &mut patches)?;
-                    self.inputs.traverse(&self.runtime, &projection)
-                })?;
+                ops::with_session(session, || self.inputs.run(&self.runtime, &mut patches))?;
             }
-            Strategy::Graph { graph, session } => {
-                // The eager prologue has to run first: it allocates the FP32
-                // projection the graph reads, and a session reset is what makes
-                // that allocation land on the address the graph was recorded
-                // with.
-                let mut patches = self.patches.borrow_mut();
-                ops::with_session(session, || {
-                    self.inputs
-                        .project(&self.runtime, &mut patches)
-                        .map(|_projection| ())
-                })?;
-                graph.replay()?;
-            }
+            Strategy::Graph { graph, .. } => graph.replay()?,
         }
         // Public output boundary: the ids are the one value that leaves the
         // device. `copy_to_host` is a blocking transfer, so it orders behind
@@ -304,10 +289,7 @@ fn warm_session(
     for attempt in 0..2 {
         let session = ops::ExecutionSession::with_capacity(capacity, runtime.ctx().device_id())?;
         let warmed = apxinf_musa::tuning::without_autotune(|| {
-            ops::prepare_with_session(&session, || {
-                let projection = inputs.project(runtime, patches)?;
-                inputs.traverse(runtime, &projection)
-            })
+            ops::prepare_with_session(&session, || inputs.run(runtime, patches))
         });
         match warmed {
             Ok(()) => return Ok(session),
@@ -329,16 +311,12 @@ fn capture(
     patches: &mut Tensor,
 ) -> Result<Box<dyn Graph>> {
     // The graph has to start from the arena state a normal call leaves behind
-    // it: one reset, the eager projection, then the recorded segment. Running
-    // the projection inside `with_session` before opening the capture is what
-    // fixes that state.
+    // it: one reset, then the recorded traversal. Running `with_session` (rather
+    // than capturing on the bare stream) is what fixes that state.
     let mut recorded: Option<Box<dyn Graph>> = None;
     ops::with_session(session, || {
-        let projection = inputs.project(runtime, patches)?;
         let graph = apxinf_musa::tuning::without_autotune(|| {
-            apxinf_musa::capture(Arc::clone(runtime.backend()), || {
-                inputs.traverse(runtime, &projection)
-            })
+            apxinf_musa::capture(Arc::clone(runtime.backend()), || inputs.run(runtime, patches))
         })?;
         recorded = Some(Box::new(graph));
         Ok(())
