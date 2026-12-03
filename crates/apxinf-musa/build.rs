@@ -221,6 +221,8 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kMp22Bf16Nt512_256x256"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kMp22Bf16Nn128_128x128"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue", "kMp22Bf16Nn128_128x128W4A16"),
+    ("asm_bf16bf16gemm_nn_tc_256_256x128_w4a16_down_epilogue", "kMp22Bf16Nn256_256x128W4A16Down"),
+    ("asm_bf16bf16gemm_nn_tc_128_32x128_w4a16_down_epilogue", "kMp22Bf16Nn128_32x128W4A16Down"),
     ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kMp22Bf16Nn128_128x64"),
     ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kMp22Bf16Nn128_32x128"),
     ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kMp22Bf16Nn256_256x128"),

@@ -51,7 +51,10 @@ pub fn linear(
         let cc = MusaBuffer::from_tensor(out).map_err(Error::Other)?;
         // Fused path: the packed weight is already `[k][n/2]` with a
         // `[k/16][n]` scale plane, so the decode pass disappears entirely.
-        if std::env::var_os("APXINF_W4_FUSED").is_some() && w.n == 32768 && w.k == 2048 {
+        let down_fused = group == 16 && (w.n, w.k) == (2048, 16384);
+        if std::env::var_os("APXINF_W4_FUSED").is_some()
+            && (down_fused || (w.n, w.k) == (32768, 2048))
+        {
             let groups = kp / group;
             if w.scales.dtype() != DType::BF16 || w.scales.shape().dims() != [groups, w.n] {
                 return Err(Error::Other("fused W4 scale plane mismatch".into()));
@@ -59,23 +62,13 @@ pub fn linear(
             if w.packed.len() < w.n * (kp / 2) || w.packed.device() != ctx.device_id() {
                 return Err(Error::Other("fused W4 packed storage mismatch".into()));
             }
-            unsafe {
-                crate::ffi::mubin::check_asm_gemm(
-                    crate::ffi::mubin::apxinf_musa_asm_gemm_plan_w4(
-                        aa.ptr(),
-                        w.packed.ptr(),
-                        ss.ptr(),
-                        cc.ptr(),
-                        dims[0] as i32,
-                        w.n as i32,
-                        w.k as i32,
-                        16,
-                        ctx.stream().handle(),
-                    ),
-                    "w4a16 fused w4 gemm",
-                )
-                .map_err(Error::Other)?;
-            }
+            let launch = |offset: usize, rows: usize, id| -> Result<()> {
+                if rows == 0 {return Ok(());}
+                unsafe { crate::ffi::mubin::check_asm_gemm(crate::ffi::mubin::apxinf_musa_asm_gemm_plan_w4(
+                    (aa.ptr() as *const u8).add(offset*w.k*2).cast(), w.packed.ptr(), ss.ptr(),
+                    (cc.ptr() as *mut u8).add(offset*w.n*2).cast(),rows as i32,w.n as i32,w.k as i32,id,ctx.stream().handle()),"w4a16 fused gemm").map_err(Error::Other) }
+            };
+            if down_fused { let tail=dims[0]%256; let body=dims[0]-tail; launch(body,tail,20)?; launch(0,body,19)?; } else {launch(0,dims[0],16)?;}
             return Ok(());
         }
         let groups = kp / group;

@@ -234,7 +234,8 @@ impl W4LinearWeights {
         // The fused ASM GEMM consumes `[k][n/2]` nibbles with a `[groups][n]`
         // plane, so repack on the host and drop the `[n][k/2]` copy instead of
         // holding both: device residency stays identical to the two-stage path.
-        let fused=std::env::var_os("APXINF_W4_FUSED").is_some() && n==32768 && k==2048;
+        let fused = std::env::var_os("APXINF_W4_FUSED").is_some()
+            && ((n, k) == (32768, 2048) || (group_size == 16 && (n, k) == (2048, 16384)));
         // The two-stage decoder expands k-major nibbles straight into its
         // `[k][n]` scratch (no shared-memory transpose, one scale fetch per 16
         // k). Its scales stay in the same domain as the weight's, unlike the

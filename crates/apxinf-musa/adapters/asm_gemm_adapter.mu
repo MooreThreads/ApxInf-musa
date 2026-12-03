@@ -56,6 +56,8 @@ enum class KernelId : int {
   Mp22Bf16Nn128_128x128W4a16,
   Mp22Bf16Nt64_32x64,
   Mp22Bf16Nn64_32x64,
+  Mp22Bf16Nn256_256x128W4a16Down,
+  Mp22Bf16Nn128_32x128W4a16Down,
 };
 
 struct KernelInfo {
@@ -129,6 +131,8 @@ const KernelInfo kKernelTable[] = {
     {Arch::Mp22, KernelId::Mp22Bf16Nn128_128x128W4a16, DType::Bf16, Layout::Nn,
      Schedule::Standard, kMp22Bf16Nn128_128x128W4A16, kMp22Bf16Nn128_128x128W4A16Size,
      "asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue", 128, 128, 128, 16},
+    {Arch::Mp22, KernelId::Mp22Bf16Nn256_256x128W4a16Down, DType::Bf16, Layout::Nn, Schedule::WideNFast, kMp22Bf16Nn256_256x128W4A16Down, kMp22Bf16Nn256_256x128W4A16DownSize, "down_w4_256_nfast", 256, 128, 256, 32},
+    {Arch::Mp22, KernelId::Mp22Bf16Nn128_32x128W4a16Down, DType::Bf16, Layout::Nn, Schedule::Standard, kMp22Bf16Nn128_32x128W4A16Down, kMp22Bf16Nn128_32x128W4A16DownSize, "down_tail32", 32, 128, 128, 32},
     // 32x64: same 32-row tile as the decode kernel but half the n tile, so a
     // GEMM with small n gets twice the CTAs and two resident blocks per MP.
     {Arch::Mp22, KernelId::Mp22Bf16Nt64_32x64, DType::Bf16, Layout::Nt,
