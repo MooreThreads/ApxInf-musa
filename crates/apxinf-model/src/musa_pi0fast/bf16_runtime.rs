@@ -378,10 +378,10 @@ impl Pi0FastBf16Runtime {
         stop_token: Option<u32>,
     ) -> Result<usize> {
         let config = &self.config;
-        if token_count == 0 || token_count > config.max_token_len + 1 {
+        if token_count == 0 || token_count > config.max_token_len {
             return Err(Error::Other(format!(
                 "pi0fast prompt token count must be in 1..={}, got {token_count}",
-                config.max_token_len + 1
+                config.max_token_len
             )));
         }
         let step_bytes = std::mem::size_of::<u32>();

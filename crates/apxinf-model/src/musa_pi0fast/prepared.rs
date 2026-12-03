@@ -189,11 +189,10 @@ pub(super) fn build(
 ) -> Result<Pi0FastPreparedInference> {
     spec.validate()?;
     let config = runtime.config();
-    if spec.token_count > config.max_token_len + 1 {
+    if spec.token_count > config.max_token_len {
         return Err(Error::Other(format!(
             "π0-FAST prepared inference token count {} exceeds {}",
-            spec.token_count,
-            config.max_token_len + 1
+            spec.token_count, config.max_token_len
         )));
     }
     let device = runtime.ctx().device_id();
