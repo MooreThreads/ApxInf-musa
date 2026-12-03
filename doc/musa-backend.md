@@ -26,6 +26,16 @@ bit-identical to the first. Read the numbers with
 [the benchmark caveats](#measuring-a-change) below; they move with host load,
 which is why every figure here names the run it came from.
 
+## Qwen3-VL graph decode: optional BF16 down projection
+
+Set `APXINF_QWEN3VL_GRAPH_DOWN_NT=1` **before loading the executor** to
+retain the contiguous checkpoint rows for BF16 `[4096, 12288]` down projections.
+Only single-token graph decode uses them (`set_decode_graph_enabled(true)`);
+muDNN computes `[1, K] @ [N, K]^T`. Prefill and eager decode continue to use
+the original GEMM. The extra copy costs 96 MiB per eligible layer (3.375 GiB
+for all 36 Qwen3-VL-8B layers), even if graph decode is never enabled. Leave
+the variable unset for the original memory footprint and dispatch.
+
 ## Enabling it
 
 `musa` is an additive feature. It coexists with `cuda` and `hip` in one binary:

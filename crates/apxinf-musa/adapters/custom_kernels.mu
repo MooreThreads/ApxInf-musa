@@ -2168,6 +2168,11 @@ extern "C" musaError_t apxinf_musa_graph_decode_gqa(
       k, v, cache_k, cache_v, pos, capacity, width);
   musaError_t status = musaGetLastError();
   if (status != musaSuccess) return status;
+  const char* warp = std::getenv("APXINF_QWEN3VL_GRAPH_WARP_ATTN");
+  if(dim==128 && warp && std::strcmp(warp,"1")==0){
+    graph_decode_warp128<<<heads,32,0,stream>>>(q,cache_k,cache_v,out,pos,capacity,heads,kv_heads);
+    return musaGetLastError();
+  }
   const int tiles = 1 + (dim - 1) / kGraphDecodeThreads;
   graph_decode_gqa<<<heads * tiles, kGraphDecodeThreads, 0, stream>>>(
       q, cache_k, cache_v, out, pos, capacity, heads, kv_heads, dim);

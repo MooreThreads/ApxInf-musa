@@ -328,3 +328,23 @@ __global__ void graph_decode_gqa(const __mt_bfloat16* q, const __mt_bfloat16* k,
   }
   if (col < dim) out[base + col] = __float2bfloat16(weighted / sum);
 }
+
+// One warp per query head. For d=128 every lane owns four dimensions;
+// the dot product and online softmax need no inter-warp barriers.
+__global__ void graph_decode_warp128(const __mt_bfloat16* q,const __mt_bfloat16* k,
+    const __mt_bfloat16* v,__mt_bfloat16* out,const uint32_t* pos,int cap,int heads,int kh){
+  const int head=blockIdx.x, lane=threadIdx.x; const uint32_t last=*pos;
+  float query[4], acc[4]={}, mx=-INFINITY, sum=0.f;
+  for(int i=0;i<4;++i) query[i]=__bfloat162float(q[head*128+lane+i*32]);
+  if(last < (uint32_t)cap) for(uint32_t t=0;t<=last;++t){
+    const int64_t row=((int64_t)t*kh+head/(heads/kh))*128+lane;
+    float dot=0.f;
+    for(int i=0;i<4;++i)dot+=query[i]*__bfloat162float(k[row+i*32]);
+    for(int d=16;d;d>>=1)dot+=__shfl_xor_sync(0xffffffffu,dot,d);
+    const float score=dot*rsqrtf(128.f), next=fmaxf(mx,score);
+    const float a=apxinf_exp_f(mx-next),b=apxinf_exp_f(score-next);
+    sum=sum*a+b;mx=next;
+    for(int i=0;i<4;++i)acc[i]=acc[i]*a+b*__bfloat162float(v[row+i*32]);
+  }
+  for(int i=0;i<4;++i)out[head*128+lane+i*32]=__float2bfloat16(sum?acc[i]/sum:0.f);
+}

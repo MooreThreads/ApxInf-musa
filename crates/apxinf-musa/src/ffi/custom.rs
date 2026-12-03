@@ -165,6 +165,7 @@ extern "C" {
         m: i32,
         n: i32,
         k: i32,
+        nt: bool,
         stream: *mut c_void,
     ) -> i32;
     /// muDNN FP8 GEMM: E4M3 x E4M3 with a BF16 result and one f32 `alpha`.
