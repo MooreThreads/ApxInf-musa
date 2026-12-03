@@ -231,10 +231,11 @@ pub fn language_layer_bf16(
 /// that split matters numerically: doing the projection in BF16 changes the
 /// autoregressive action tokens. On this backend the projection is one muBLAS
 /// FP32 GEMM and the epilogue one custom kernel.
-pub fn vision_patch_projection_f32(
+pub fn vision_patch_embed_f32_bf16(
     ctx: &Context,
     weights: &VisionPatchEmbeddingF32,
     patches: &Tensor,
+    patches_per_view: usize,
 ) -> Result<Tensor> {
     let dims = patches.shape().dims();
     let weight_dims = weights.weight.shape().dims();
@@ -245,37 +246,13 @@ pub fn vision_patch_projection_f32(
     }
     let projection = ctx.allocate_output(Shape::new(vec![dims[0], weight_dims[1]]), DType::F32)?;
     ops::matmul_f32(ctx, patches, &weights.weight, &projection)?;
-    Ok(projection)
-}
-
-/// The FP32 position/bias epilogue, separate from the muBLAS GEMM above.
-///
-/// The pair stays two functions because they are two kernels with two dtypes;
-/// a prepared plan records both in one graph (MUSA 5.2 captures the FP32 GEMM
-/// too — see the probe in `apxinf-musa`'s `kernels/gemm/f32.rs`).
-pub fn vision_patch_position_f32_bf16(
-    ctx: &Context,
-    weights: &VisionPatchEmbeddingF32,
-    projection: &Tensor,
-    patches_per_view: usize,
-) -> Result<Tensor> {
     ops::add_position_f32_bf16(
         ctx,
-        projection,
+        &projection,
         weights.bias.as_ref(),
         &weights.position,
         patches_per_view,
     )
-}
-
-pub fn vision_patch_embed_f32_bf16(
-    ctx: &Context,
-    weights: &VisionPatchEmbeddingF32,
-    patches: &Tensor,
-    patches_per_view: usize,
-) -> Result<Tensor> {
-    let projection = vision_patch_projection_f32(ctx, weights, patches)?;
-    vision_patch_position_f32_bf16(ctx, weights, &projection, patches_per_view)
 }
 
 #[allow(clippy::too_many_arguments)]

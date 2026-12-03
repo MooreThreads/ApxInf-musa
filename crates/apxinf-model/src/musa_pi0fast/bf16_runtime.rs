@@ -281,31 +281,13 @@ impl Pi0FastBf16Runtime {
     /// `patches` is the FP32 patch-major tensor PaliGemma's SigLIP tower
     /// consumes; the BF16 encoder input is produced inside the patch embedding.
     fn embed_images(&self, patches: &Tensor) -> Result<Tensor> {
-        let projection = self.image_projection(patches)?;
-        self.finish_images(&projection)
-    }
-
-    /// The FP32 patch GEMM on its own.
-    ///
-    /// A prepared plan runs this eagerly because muBLAS's FP32 GEMM refuses
-    /// stream capture, then captures [`Self::finish_images`] onward.
-    pub(super) fn image_projection(&self, patches: &Tensor) -> Result<Tensor> {
-        super::bf16_executor::vision_patch_projection_f32(
-            self.ctx(),
-            &self.weights.patch_embedding,
-            patches,
-        )
-    }
-
-    /// Position epilogue plus the whole vision tower and projector.
-    fn finish_images(&self, projection: &Tensor) -> Result<Tensor> {
         let config = &self.config;
         let weights = &self.weights;
         let patches_per_view = config.patches_per_view();
-        let mut hidden = super::bf16_executor::vision_patch_position_f32_bf16(
+        let mut hidden = super::bf16_executor::vision_patch_embed_f32_bf16(
             self.ctx(),
             &weights.patch_embedding,
-            projection,
+            patches,
             patches_per_view,
         )?;
         for layer in &weights.vision_layers {
@@ -382,38 +364,14 @@ impl Pi0FastBf16Runtime {
             .collect())
     }
 
-    /// The traversal both paths share: prefix, then `max_action_tokens` decode
-    /// steps written into `tokens`. Returns the number of ids the caller should
-    /// read back (a stop token truncates the stream).
-    fn infer_core(
+    /// The traversal both paths share: the vision tower, the prefix, then
+    /// `max_action_tokens` decode steps written into `tokens`. Returns the
+    /// number of ids the caller should read back (a stop token truncates the
+    /// stream). A prepared plan calls this with its persistent arena and output
+    /// buffer, so it does no host readback of its own.
+    pub(super) fn infer_core(
         &self,
         patches: &Tensor,
-        token_ids: &MusaBuffer,
-        token_count: usize,
-        tokens: &MusaBuffer,
-        stop_token: Option<u32>,
-    ) -> Result<usize> {
-        let image = self.embed_images(patches)?;
-        self.infer_core_from_images(image, token_ids, token_count, tokens, stop_token)
-    }
-
-    /// The part a prepared plan captures: everything after the eager FP32 patch
-    /// GEMM.
-    pub(super) fn infer_after_projection(
-        &self,
-        projection: &Tensor,
-        token_ids: &MusaBuffer,
-        token_count: usize,
-        tokens: &MusaBuffer,
-    ) -> Result<()> {
-        let image = self.finish_images(projection)?;
-        self.infer_core_from_images(image, token_ids, token_count, tokens, None)?;
-        Ok(())
-    }
-
-    fn infer_core_from_images(
-        &self,
-        image: Tensor,
         token_ids: &MusaBuffer,
         token_count: usize,
         tokens: &MusaBuffer,
@@ -436,6 +394,7 @@ impl Pi0FastBf16Runtime {
         }
         let max_sequence = self.max_sequence(token_count);
 
+        let image = self.embed_images(patches)?;
         let language = self.embed_tokens(token_ids, token_count)?;
         let prefix = ops::concat_rows(self.ctx(), &image, &language)?;
 

@@ -9,9 +9,9 @@
 //! instead.
 //!
 //! The recorded segment is the whole traversal, patchification and the FP32
-//! patch GEMM included. MUSA 5.1 refused to capture muBLAS's FP32 path, so an
-//! earlier revision split the projection out; 5.2.0 accepts it (the probe in
-//! `kernels/gemm/f32.rs` pins that), and the partition is gone.
+//! patch GEMM included: MUSA 5.2 captures muBLAS's FP32 path (the probe in
+//! `kernels/gemm/f32.rs` pins that). A stack whose capture rejects it simply
+//! takes the `PreferGraph`/`RequireGraph` fallback below.
 //!
 //! Unlike PI0.5 there is no request-carried noise: the decode loop feeds its
 //! own argmax output back into the embedding lookup on device, so the captured
@@ -42,31 +42,18 @@ struct PreparedInputs {
 }
 
 impl PreparedInputs {
-    /// Optional device patchification, then the FP32 patch GEMM.
-    fn project(&self, runtime: &Pi0FastBf16Runtime, patches: &mut Tensor) -> Result<Tensor> {
+    /// Patchify raw images (when the caller passes bytes) and run the fixed
+    /// traversal; this whole call is what a plan records and replays.
+    fn run(&self, runtime: &Pi0FastBf16Runtime, patches: &mut Tensor) -> Result<()> {
         if let (Some(images), Some(geometry)) = (&self.raw_images, self.geometry) {
             ops::gather(
                 runtime.ctx(),
                 ops::GatherArgs::rgb_to_patches(images, patches, geometry),
             )?;
         }
-        runtime.image_projection(patches)
-    }
-
-    /// Position epilogue, vision tower, prefix and the whole decode loop.
-    fn traverse(&self, runtime: &Pi0FastBf16Runtime, projection: &Tensor) -> Result<()> {
-        runtime.infer_after_projection(
-            projection,
-            &self.token_ids,
-            self.token_count,
-            &self.tokens,
-        )
-    }
-
-    /// One whole traversal, which is what a plan records and replays.
-    fn run(&self, runtime: &Pi0FastBf16Runtime, patches: &mut Tensor) -> Result<()> {
-        let projection = self.project(runtime, patches)?;
-        self.traverse(runtime, &projection)
+        runtime
+            .infer_core(patches, &self.token_ids, self.token_count, &self.tokens, None)
+            .map(|_produced| ())
     }
 }
 
@@ -77,6 +64,7 @@ enum Strategy {
     /// because the graph points into that arena.
     Graph {
         graph: Box<dyn Graph>,
+        #[allow(dead_code)]
         session: ops::ExecutionSession,
     },
 }
