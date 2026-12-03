@@ -51,7 +51,50 @@ namespace {
 #include "../kernels/custom/preprocess.cuh"
 #include "../kernels/custom/quantization.cuh"
 #include "../kernels/custom/norm_quantization.cuh"
+#include "../kernels/custom/block_epilogues.cuh"
 }  // namespace
+
+extern "C" musaError_t apxinf_musa_block_epilogue(int mode, const __mt_bfloat16* input,
+    const __mt_bfloat16* aux, const void* third, const void* fourth, __mt_bfloat16* output,
+    int rows, int cols, int aux_extent, float eps, musaStream_t stream) {
+  using namespace block_epilogues;
+  if (!input || !aux || !output || rows <= 0 || cols <= 0) return musaErrorInvalidValue;
+  if (mode == 0 && third && fourth && aux_extent > 0 && cols % (2LL * aux_extent) == 0 && rows <= INT_MAX / cols)
+    rms_rope<<<rows, lanes, 0, stream>>>(input, aux, static_cast<const float*>(third), static_cast<const float*>(fourth), output, rows, cols, aux_extent, eps, cols);
+  else if (mode == 1 && third && aux_extent == 1 && rows <= INT_MAX / cols)
+    layer_mod<<<rows, lanes, 0, stream>>>(input, aux, static_cast<const Bf*>(third), output, cols, eps);
+  else if (mode == 2 && third && (aux_extent == rows || aux_extent == 1) && rows <= (INT_MAX-lanes)/cols)
+    gate_add<<<(rows*cols+lanes-1)/lanes, lanes, 0, stream>>>(input, aux, static_cast<const Bf*>(third), output, rows*cols, cols, aux_extent);
+  else if (mode == 3 && int64_t(rows)+cols <= INT_MAX/3072 &&
+           ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(aux) | reinterpret_cast<uintptr_t>(output)) & 15) == 0)
+    join<<<24*(rows+cols), 16, 0, stream>>>(reinterpret_cast<const uint4*>(input), reinterpret_cast<const uint4*>(aux), reinterpret_cast<uint4*>(output), rows, cols);
+  else return musaErrorInvalidValue;
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qkv_post_bf16(const __mt_bfloat16* query, const __mt_bfloat16* key,
+    const __mt_bfloat16* value, const __mt_bfloat16* query_weight, const __mt_bfloat16* key_weight,
+    const float* cosine, const float* sine, __mt_bfloat16* query_out, __mt_bfloat16* key_out,
+    __mt_bfloat16* value_out, int tokens, int width, int stride, int pairs, float eps, int prefix, musaStream_t stream) {
+  using namespace block_epilogues;
+  if (!query || !key || !value || !query_weight || !key_weight || !cosine || !sine ||
+      !query_out || !key_out || !value_out || tokens <= 0 || width <= 0 || stride < width ||
+      pairs <= 0 || width % (2LL * pairs) || tokens > INT_MAX / stride || prefix < 0 ||
+      int64_t(tokens) + prefix > INT_MAX / width) return musaErrorInvalidValue;
+  qkv_post<<<dim3(tokens, 3), lanes, 0, stream>>>(query, key, value, query_weight, key_weight, cosine, sine,
+      query_out, key_out, value_out, tokens, width, stride, pairs, eps, prefix);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_kv_prefix_bf16(const __mt_bfloat16* key, const __mt_bfloat16* value,
+    __mt_bfloat16* key_out, __mt_bfloat16* value_out, int heads, int prefix, int total, int depth, musaStream_t stream) {
+  using namespace block_epilogues;
+  if (!key || !value || !key_out || !value_out || heads <= 0 || prefix <= 0 || total <= prefix ||
+      depth <= 0 || total > INT_MAX / depth / heads) return musaErrorInvalidValue;
+  unsigned elements = heads * prefix * depth;
+  kv_prefix<<<(elements + lanes - 1) / lanes, lanes, 0, stream>>>(key, value, key_out, value_out, elements, prefix * depth, total * depth);
+  return musaGetLastError();
+}
 
 extern "C" musaError_t apxinf_musa_capture_anchor(musaStream_t stream) {
   capture_anchor_kernel<<<1, 128, 0, stream>>>();
