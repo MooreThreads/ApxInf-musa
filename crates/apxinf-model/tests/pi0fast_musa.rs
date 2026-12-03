@@ -14,7 +14,10 @@
 //! before anyone times it, and that is exactly `prepared_graph_matches_...`
 //! below. `prepared_plan_reads_new_inputs` then checks the other half of the
 //! contract -- a plan owns its buffers, so a second request must overwrite
-//! them rather than replay the first answer.
+//! them rather than replay the first answer. `matches_the_torch_eager_reference`
+//! closes the review's other accuracy question by comparing the port's stream
+//! with a PyTorch PaliGemma eager reference recorded by
+//! `scripts/pi0fast_torch_reference.py`.
 
 use std::path::PathBuf;
 
@@ -88,6 +91,59 @@ fn ids(tensor: &Tensor) -> Vec<u32> {
         .into_iter()
         .map(|value| value as u32)
         .collect()
+}
+
+/// The observation the PyTorch reference was recorded on: the deterministic
+/// pattern above plus the reference's "smoke" prompt, a run of newline tokens
+/// that decodes a varied stream instead of the constant `1`s a four-token
+/// prompt produces.
+fn reference_observation(contract: &VlaContract) -> Observation {
+    let mut observation = rgb_observation(contract, true);
+    observation.token_ids = std::iter::once(2)
+        .chain(std::iter::repeat(235248).take(38))
+        .chain(std::iter::once(2))
+        .collect();
+    observation
+}
+
+/// Tokens the PyTorch-eager PaliGemma reference decodes for
+/// [`reference_observation`]:
+///
+/// ```text
+/// python scripts/pi0fast_torch_reference.py --checkpoint <ckpt> \
+///   --steps 32 --image pattern --prompt smoke --attn eager
+/// ```
+///
+/// The reference is `transformers`' PaliGemma with the SigLIP patch projection
+/// at FP32 and the tower, projector and Gemma stack at the checkpoint's BF16.
+/// It runs the same two-view prefix, pruned action-token window and greedy
+/// loop, and resolves BF16 ties on the higher column index, the port's argmax
+/// rule. With the `smoke` prompt the stream opens with eight action tokens and
+/// then settles on pad, which is where the port lands too.
+const REFERENCE_TOKENS: [u32; 32] = [
+    255020, 255551, 255689, 255560, 255682, 255374, 255077, 255467, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
+
+#[test]
+#[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
+fn matches_the_torch_eager_reference_token_for_token() {
+    let runtime = load();
+    let contract = runtime.contract();
+    let observation = reference_observation(&contract);
+    let decoded = ids(
+        &runtime
+            .infer_action_tokens(&request(&observation), Some(u32::MAX))
+            .expect("eager π0-FAST inference"),
+    );
+    assert_eq!(decoded.len(), contract.action_shape[1]);
+    let window = REFERENCE_TOKENS.len();
+    assert_eq!(
+        &decoded[..window],
+        REFERENCE_TOKENS.as_slice(),
+        "the port must decode the PyTorch-eager reference's stream"
+    );
+    println!("reference tokens: {:?}", &decoded[..window]);
 }
 
 #[test]
