@@ -237,14 +237,13 @@ struct Greedy {
     check(op.SetMode(md::Reduce::Mode::MAX)); check(op.SetDim({1}));
   }
 };
-struct OpenWamBf16Bias {
+struct Bf16BiasMatmul {
   md::Tensor a, w, y, c, bias;
   md::MatMul operation;
   Scratch scratch;
-  OpenWamBf16Bias(int m,int n,int k,musaStream_t stream,
-             md::Tensor::Type input_type = md::Tensor::Type::BFLOAT16) : scratch(stream) {
-    check(a.SetType(input_type));
-    check(w.SetType(input_type));
+  Bf16BiasMatmul(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+    check(a.SetType(md::Tensor::Type::BFLOAT16));
+    check(w.SetType(md::Tensor::Type::BFLOAT16));
     check(y.SetType(md::Tensor::Type::BFLOAT16));
     check(c.SetType(md::Tensor::Type::BFLOAT16));
     check(bias.SetType(md::Tensor::Type::BFLOAT16));
@@ -257,10 +256,10 @@ struct OpenWamBf16Bias {
   }
 };
 struct Stream {
-  std::map<std::tuple<int,int,int>,std::unique_ptr<OpenWamBf16Bias>> bf16_bias_matmuls;
   md::Handle handle;
   std::unique_ptr<Greedy> greedy;
   std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
+  std::map<std::tuple<int,int,int>,std::unique_ptr<Bf16BiasMatmul>> bf16_bias_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
@@ -643,8 +642,8 @@ extern "C" void apxinf_musa_mudnn_release_stream(musaStream_t stream) {
 }
 
 static int run_bf16_bias(const void* a,const void* w,void* y,
- const void* bias,int m,int n,int k,float alpha,musaStream_t stream,bool bf16) {
- const char* operation = bf16 ? "muDNN BF16 GEMM bias" : "muDNN FP8 GEMM bias";
+ const void* bias,int m,int n,int k,float alpha,musaStream_t stream) {
+ const char* operation = "muDNN BF16 GEMM bias";
  if(!a||!w||!y||!bias||m<=0||n<=0||k<=0||!std::isfinite(alpha)) {
    record_failure(kStatusInvalidArgument, operation);
    return kStatusInvalidArgument;
@@ -658,8 +657,7 @@ static int run_bf16_bias(const void* a,const void* w,void* y,
       record_failure(kStatusCaptureInProgress, operation);
       return kStatusCaptureInProgress;
     }
-    const auto dtype = bf16 ? md::Tensor::Type::BFLOAT16 : md::Tensor::Type::FP8_E4M3;
-    it=cache.emplace(key,std::make_unique<OpenWamBf16Bias>(m,n,k,stream,dtype)).first;
+    it=cache.emplace(key,std::make_unique<Bf16BiasMatmul>(m,n,k,stream)).first;
   }
   auto& p=*it->second;
   check(p.a.SetAddr(const_cast<void*>(a)));
@@ -685,5 +683,5 @@ static int run_bf16_bias(const void* a,const void* w,void* y,
 }
 extern "C" int apxinf_musa_mudnn_bf16_gemm_bias(const void* a,const void* w,void* y,
  const void* bias,int m,int n,int k,musaStream_t stream) {
- return run_bf16_bias(a,w,y,bias,m,n,k,1.0f,stream,true);
+ return run_bf16_bias(a,w,y,bias,m,n,k,1.0f,stream);
 }
