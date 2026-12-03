@@ -335,5 +335,16 @@ class WeightLayoutTest(unittest.TestCase):
             x=torch.arange(math.prod(shape),dtype=torch.float32).reshape(shape)
             self.assertTrue(torch.equal(x,checkpoint_weight_to_native(x)))
 
+class ByteRepeatTest(unittest.TestCase):
+    def test_signed_zero_is_not_bitwise_equal(self):
+        a=torch.tensor([0.0]);b=torch.tensor([-0.0])
+        self.assertTrue(torch.equal(a,b))
+        self.assertFalse(bench.bitwise_equal(a,b))
+        self.assertTrue(bench.bitwise_equal(a,a.clone()))
+    def test_shape_and_dtype_must_match(self):
+        a=torch.ones(2)
+        self.assertFalse(bench.bitwise_equal(a,a.double()))
+        self.assertFalse(bench.bitwise_equal(a,a.reshape(1,2)))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

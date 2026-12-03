@@ -33,6 +33,13 @@ ENTER_NAME = "__openwam_bench_loop_enter__"
 EXIT_NAME = "__openwam_bench_loop_exit__"
 
 
+def bitwise_equal(a, b):
+    """Byte equality, including signed zero; finiteness is checked separately."""
+    if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+        return False
+    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+
+
 def sync():
     torch.musa.synchronize()
 
@@ -816,7 +823,7 @@ def main():
     repeats = {}
     for key, raws in measured_actions.items():
         if len(raws) >= 2:
-            repeats[key] = all(torch.equal(raws[0], r) for r in raws[1:])
+            repeats[key] = all(bitwise_equal(raws[0], r) for r in raws[1:])
         else:
             repeats[key] = None
 
@@ -857,7 +864,7 @@ def main():
                                          if formal else None),
                     "prompt_cache": out["prompt_cache"],
                     "matches_formal": bool((path, mode) in finals
-                                           and torch.equal(raw, finals[(path, mode)])),
+                                           and bitwise_equal(raw, finals[(path, mode)])),
                 }
         (run_dir / "profile_extra.json").write_text(json.dumps(profile_extra, indent=2))
 
@@ -906,7 +913,7 @@ def main():
                 "trace": trace,
                 "forward_count": out["forward_count"],
                 "cache_stats": out["cache_stats"],
-                "matches_measured_cached": bool(torch.equal(raw, finals[(path, "deploy_cache")])),
+                "matches_measured_cached": bool(bitwise_equal(raw, finals[(path, "deploy_cache")])),
             }
             print(f"TRACE {path} forwards={out['forward_count']} "
                   f"skips={out['cache_stats']['total_skips']}", flush=True)

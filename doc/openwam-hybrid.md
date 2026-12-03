@@ -84,6 +84,8 @@ Keep the checkpoint directory's original `config.yaml`. Pass the desired inferen
 configuration separately with `--config`; both are hashed. A configured normalizer
 requires the matching `normalization_stats.npy`. For intentionally raw numerical
 validation only, explicitly pass `--allow-raw-actions` when no normalizer is active.
+Only the no-normalizer raw fixture was exercised in this acceptance; enabled
+normalizer metadata checks are not evidence of downstream robot task success.
 Raw output must not be presented as executable robot commands. The benchmark also
 does not execute the policy server's action postprocessing.
 
@@ -176,6 +178,7 @@ same fixture checks numerical repeatability, not performance over many tasks.
 - The reference is MUSA PyTorch eager execution; compilation is explicitly disabled.
   This is not the official compiled/CUDA-Graph RTX 5090 deployment configuration.
 - Graph is experimental and defaults off; no stable Graph speedup is claimed.
+  The acceptance described here exercises Graph off, not the Graph-on path.
 - A valid action comparison requires shape/finite checks, cosine >= 0.999 and
   fixed-input repeatability. Report max absolute error and relative L2 as well.
   A ULP distance at only the largest absolute error is not full-tensor max ULP.
