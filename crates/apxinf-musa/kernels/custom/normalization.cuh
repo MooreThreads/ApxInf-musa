@@ -55,6 +55,36 @@ __global__ void rms_norm_bf16_kernel(const __mt_bfloat16* input,
   }
 }
 
+// OpenWAM reference RMSNorm: `normed.to(bf16) * weight`.
+//
+// The default kernel above keeps `input * inverse_rms * weight` in f32 and
+// casts once; OpenWAM's reference rounds the normalized value to bf16 *before*
+// multiplying by the bf16 weight. This explicit variant reproduces that
+// rounding chain without changing the default `rms_bf16` semantics.
+__global__ void rms_norm_bf16_openwam_kernel(const __mt_bfloat16* input,
+                                              const __mt_bfloat16* weight,
+                                              __mt_bfloat16* output, int rows,
+                                              int cols, float eps) {
+  __shared__ float scratch[8];
+  const int row = blockIdx.x;
+  const __mt_bfloat16* row_input =
+      input + static_cast<int64_t>(row) * cols;
+  float square_sum = 0.0f;
+  for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+    const float value = __bfloat162float(row_input[col]);
+    square_sum += value * value;
+  }
+  const float mean = block_sum_parallel_unsafe(square_sum, scratch) / cols;
+  const float inverse_rms = rsqrtf(__fadd_rn(mean, eps));
+  for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+    const int64_t index = static_cast<int64_t>(row) * cols + col;
+    const float normalized = __bfloat162float(__float2bfloat16(
+        __fmul_rn(__bfloat162float(input[index]), inverse_rms)));
+    output[index] = __float2bfloat16(
+        __fmul_rn(normalized, __bfloat162float(weight[col])));
+  }
+}
+
 // The load width a register-cached RMSNorm uses for a given lanes-per-thread.
 // A `std::conditional_t` would pull in `<type_traits>`; this file stays free of
 // host headers.

@@ -32,6 +32,40 @@ pub fn gemm_bf16(ctx: &MusaContext, activation: &Tensor, weight: &Tensor) -> Res
     Ok(output)
 }
 
+/// Compute BF16 [M,K] @ [K,N] + bias[N] through muDNN's bias epilogue.
+pub fn gemm_bf16_bias(
+    ctx: &MusaContext, x: &Tensor, w: &Tensor, bias: &Tensor,
+) -> Result<Tensor> {
+    let (m, k, n) = require_contraction(ctx, x, w, "gemm_bf16_bias")?;
+    super::super::contracts::require_dtype_on(
+        ctx, bias, apxinf_core::DType::BF16, "gemm_bf16_bias", "bias",
+    )?;
+    if bias.shape().dims() != [n] {
+        return Err(Error::Other(format!("gemm_bf16_bias expects a bias of length {n}")));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        let y = matrix_tensor(ctx, m, n, bf16_output(ctx, m, n)?);
+        // Operand shapes, dtypes and devices were checked above.
+        let status = unsafe {
+            ffi::custom::apxinf_musa_mudnn_bf16_gemm_bias(
+                tensor_ptr(x)?, tensor_ptr(w)?, tensor_ptr(&y)?, tensor_ptr(bias)?,
+                checked_i32("gemm_bf16_bias", "rows", m)?,
+                checked_i32("gemm_bf16_bias", "cols", n)?,
+                checked_i32("gemm_bf16_bias", "inner", k)?, ctx.stream().handle(),
+            )
+        };
+        ffi::custom::check_mudnn(status, || format!("BF16 GEMM bias {m}x{k}x{n}"))
+            .map_err(musa_error)?;
+        Ok(y)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        let _ = (m, k);
+        Err(native_unavailable("gemm_bf16_bias"))
+    }
+}
+
 /// Write `[M, K] @ [K, N] -> [M, N]` into a caller-provided output.
 pub fn gemm_bf16_into(
     ctx: &MusaContext,

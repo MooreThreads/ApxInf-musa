@@ -560,6 +560,27 @@ fn launch_mqa(
     }
 }
 
+/// Single-token GQA over an initialized token-major KV prefix, including this token.
+pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+    let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
+    let (nk, kv_heads, kd) = require_3d_bf16(ctx, k, "decode GQA", "k")?;
+    let vs = require_3d_bf16(ctx, v, "decode GQA", "v")?;
+    if nq != 1 || nk == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0
+        || kd != dim || dim == 0 || vs != (nk, kv_heads, dim)
+        || [q, k, v].iter().any(|t| t.shape().numel() > i32::MAX as usize)
+    {
+        return Err(Error::Other("MUSA decode GQA shape mismatch".into()));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        let output = bf16_tensor(ctx, &[1, heads, dim])?;
+        // No future slots are in K/V: the final query attends the entire prefix.
+        launch_general_flash_bf16(ctx, q, k, v, 1, heads, kv_heads, 1, nk, dim, false, &output)?;
+        Ok(output)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable("attention::decode_gqa_bf16"))
+}
 /// Which D256 attention kernel this build runs.
 ///
 /// A property of the build, not of the call: the three assembly images are
@@ -1028,6 +1049,7 @@ fn launch_mha(
         scale,
         "scores",
     )?;
+
 
     // Softmax over the key axis, which is the contiguous one in this layout.
     let score_rows = as_i32("score rows", batch_heads * rows)?;
@@ -1718,6 +1740,7 @@ pub fn noncausal(
             key_tokens,
             n_heads,
             head_dim,
+            None,
         )
         .map_err(|gemm| match flash_error {
             Some(flash) => Error::Other(format!(
@@ -1756,6 +1779,7 @@ fn launch_noncausal_gemm(
     key_tokens: usize,
     heads: usize,
     head_dim: usize,
+    mask: Option<&Tensor>,
 ) -> Result<()> {
     let batch_heads = heads;
     let stream = ctx.stream().handle();
@@ -1892,6 +1916,33 @@ fn launch_noncausal_gemm(
         "scores",
     )?;
 
+    if let Some(mask) = mask {
+        let dims = mask.shape().dims();
+        if mask.dtype() != DType::I8
+            || dims.len() != 2
+            || dims[0] != query_tokens
+            || dims[1] != key_tokens
+        {
+            return Err(Error::Other(
+                "MUSA noncausal mask must be I8 [query_tokens, key_tokens]".into(),
+            ));
+        }
+        unsafe {
+            check_native(
+                ffi::custom::apxinf_musa_add_mask_f32(
+                    tensor_ptr(&scores)?,
+                    tensor_ptr(mask)?,
+                    checked_i64("noncausal", "mask query tokens", query_tokens)?,
+                    checked_i64("noncausal", "mask key tokens", key_tokens)?,
+                    checked_i64("noncausal", "mask heads", batch_heads)?,
+                    -1.0e9f32,
+                    stream,
+                ),
+                "attention::noncausal mask",
+            )?;
+        }
+    }
+
     unsafe {
         check_native(
             ffi::custom::apxinf_musa_row_softmax_f32(
@@ -1956,6 +2007,142 @@ fn launch_noncausal_gemm(
     )?;
 
     permute(false, &out_heads, output, query_tokens)
+}
+
+/// Non-causal attention with an additive attention mask.
+///
+/// ``mask`` is I8 ``[query_tokens, key_tokens]`` with 1 = keep, 0 = masked;
+/// it is applied to the scaled scores before softmax and broadcast across heads.
+/// Host-validated prefix visibility plan. Construct once while loading a mask.
+/// First `prefix` queries see the prefix; all remaining queries see all keys.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefixVisibility {
+    tokens: usize,
+    prefix: usize
+}
+impl PrefixVisibility {
+    pub fn from_mask(mask: &[u8], tokens: usize) -> Option<Self> {
+        if tokens == 0 || mask.len() != tokens.checked_mul(tokens)? {
+            return None;
+        }
+        let prefix = mask[..tokens].iter().take_while(|&&x| x == 1).count();
+        if prefix == 0 {
+            return None;
+        }
+        for i in 0..tokens {
+            for j in 0..tokens {
+                if mask[i * tokens + j] != u8::from(i >= prefix || j < prefix) {
+                    return None;
+                }
+            }
+        }
+        Some(Self { tokens, prefix })
+    }
+}
+
+/// Equivalent two-window attention for an immutable, prepared visibility mask.
+/// On unsupported geometry/vendor failure, retain the original masked path.
+pub fn noncausal_masked_prepared(
+    ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor, mask: &Tensor,
+    n_heads: usize, head_dim: usize, plan: Option<&PrefixVisibility>,
+) -> Result<Tensor> {
+    #[cfg(apxinf_musa_available)]
+    if std::env::var("APXINF_OPENWAM_JOINT_FA").as_deref() == Ok("1") {
+        if let Some(plan) = plan {
+            let expected = (plan.tokens, n_heads, head_dim);
+            if require_3d_bf16(ctx, q,"prefix attention","q")? != expected
+                || require_3d_bf16(ctx, k,"prefix attention","k")? != expected
+                || require_3d_bf16(ctx, v,"prefix attention","v")? != expected {
+                return Err(Error::Other("prefix attention shape mismatch".into()));
+            }
+            let output = bf16_tensor(ctx, &[plan.tokens, n_heads * head_dim])?;
+            let launch = |start: usize, nq: usize, nk: usize| -> Result<()> {
+                let offset = start * n_heads * head_dim * 2;
+                let status = unsafe {
+                    ffi::custom::apxinf_musa_mudnn_general_flash_bf16(
+                        (tensor_ptr(q)? as *const u8).add(offset).cast(),
+                        tensor_ptr(k)?,
+                        tensor_ptr(v)?,
+                        (tensor_ptr(&output)? as *mut u8).add(offset).cast(),
+                        1,
+                        n_heads as i32,
+                        n_heads as i32,
+                        nq as i32,
+                        nk as i32,
+                        head_dim as i32,
+                        false,
+                        ctx.stream().handle()
+                    )
+                };
+                ffi::custom::check_mudnn(status, || format!("prefix flash {nq}x{nk}"))
+                    .map_err(crate::error::musa_error)
+            };
+            let result = launch(0, plan.prefix, plan.prefix).and_then(|_| {
+                if plan.prefix < plan.tokens {
+                    launch(plan.prefix, plan.tokens - plan.prefix, plan.tokens)
+                } else {
+                    Ok(())
+                }
+            });
+            if result.is_ok() {
+                static HIT: std::sync::Once = std::sync::Once::new();
+                HIT.call_once(|| eprintln!("OPENWAM_JOINT_FA hit tokens={} prefix={} heads={} dim={}", plan.tokens, plan.prefix, n_heads, head_dim));
+                return Ok(output);
+            }
+            note_flash_fallback("prepared prefix visibility", &result.unwrap_err());
+        } else {
+            static MISS: std::sync::Once = std::sync::Once::new();
+            MISS.call_once(|| eprintln!("OPENWAM_JOINT_FA fallback: mask not prefix visibility"));
+        }
+    }
+    noncausal_masked(ctx, q, k, v, mask, n_heads, head_dim)
+}
+
+pub fn noncausal_masked(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: &Tensor,
+    n_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let (query_tokens, q_heads, q_dim) = require_3d_bf16(ctx, q, "noncausal_masked", "q")?;
+    let (key_tokens, k_heads, k_dim) = require_3d_bf16(ctx, k, "noncausal_masked", "k")?;
+    let v_shape = require_3d_bf16(ctx, v, "noncausal_masked", "v")?;
+    if (q_heads, q_dim) != (n_heads, head_dim)
+        || (k_heads, k_dim) != (n_heads, head_dim)
+        || v_shape != (key_tokens, n_heads, head_dim)
+    {
+        return Err(Error::Other(
+            "MUSA noncausal_masked attention shape mismatch".into(),
+        ));
+    }
+    let hidden = n_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| Error::Other("MUSA noncausal_masked width overflow".into()))?;
+    let output = bf16_tensor(ctx, &[query_tokens, hidden])?;
+    #[cfg(apxinf_musa_available)]
+    {
+        launch_noncausal_gemm(
+            ctx,
+            q,
+            k,
+            v,
+            &output,
+            query_tokens,
+            key_tokens,
+            n_heads,
+            head_dim,
+            Some(mask),
+        )?;
+        return Ok(output);
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        let _ = (ctx, q, k, v, mask, output);
+        Err(native_unavailable("attention::noncausal_masked"))
+    }
 }
 
 pub fn noncausal_strided_qkv(
@@ -2029,6 +2216,7 @@ pub fn noncausal_strided_qkv(
             dims[0],
             n_heads,
             head_dim,
+            None,
         )
         .map_err(|gemm| match flash_error {
             Some(flash) => Error::Other(format!(
@@ -2217,28 +2405,6 @@ fn launch_causal_gqa_gemm(
     }
 }
 
-/// Single-token GQA over an initialized token-major KV prefix, including this token.
-pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
-    let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
-    let (nk, kv_heads, kd) = require_3d_bf16(ctx, k, "decode GQA", "k")?;
-    let vs = require_3d_bf16(ctx, v, "decode GQA", "v")?;
-    if nq != 1 || nk == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0
-        || kd != dim || dim == 0 || vs != (nk, kv_heads, dim)
-        || [q, k, v].iter().any(|t| t.shape().numel() > i32::MAX as usize)
-    {
-        return Err(Error::Other("MUSA decode GQA shape mismatch".into()));
-    }
-    #[cfg(apxinf_musa_available)]
-    {
-        let output = bf16_tensor(ctx, &[1, heads, dim])?;
-        // No future slots are in K/V: the final query attends the entire prefix.
-        launch_general_flash_bf16(ctx, q, k, v, 1, heads, kv_heads, 1, nk, dim, false, &output)?;
-        Ok(output)
-    }
-    #[cfg(not(apxinf_musa_available))]
-    Err(native_unavailable("attention::decode_gqa_bf16"))
-}
-
 /// Native prefill path. Returns `Some` for every validated BF16 GQA
 /// shape so the caller does not enter its CUDA-provider error path.
 pub fn causal_gqa_prefill_bf16(
@@ -2324,6 +2490,25 @@ pub fn noncausal_strided_qkv_hdim96_bm64(
 
 #[cfg(test)]
 mod routing_tests {
+    #[test]
+    fn prefix_visibility_contract() {
+        use super::PrefixVisibility;
+        let n=1112;
+        let mut mask=vec![1u8;n*n];
+        for i in 0..120 { for j in 120..n { mask[i*n+j]=0; } }
+        let p=PrefixVisibility::from_mask(&mask,n).unwrap();
+        assert_eq!(p.prefix,120);
+        assert_eq!(p.tokens,n);
+        mask[121*n+55]=0;
+        assert!(PrefixVisibility::from_mask(&mask,n).is_none());
+        assert_eq!(PrefixVisibility::from_mask(&[1;16],4).unwrap().prefix,4);
+        assert!(PrefixVisibility::from_mask(&[0;16],4).is_none());
+        assert!(PrefixVisibility::from_mask(&[2;16],4).is_none());
+        assert!(PrefixVisibility::from_mask(&[1;15],4).is_none());
+        assert!(PrefixVisibility::from_mask(&[],0).is_none());
+        assert!(PrefixVisibility::from_mask(&[],usize::MAX).is_none());
+    }
+
     use super::{
         batched_equal_flash_shape, general_causal_gqa_flash_shape, general_noncausal_flash_shape,
     };

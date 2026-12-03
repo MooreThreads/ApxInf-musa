@@ -525,6 +525,58 @@ impl MusaBuffer {
         }
     }
 
+    /// Copy from an external device pointer into this buffer (synchronous D2D).
+    ///
+    /// Used by the in-process OpenWAM binding: the caller keeps the source
+    /// tensor alive until this returns. The copy is a synchronous
+    /// device-to-device memcpy.
+    ///
+    /// # Safety
+    ///
+    /// `source` must be non-null, point to at least `self.len()` bytes of
+    /// valid device memory on `self.device()`, remain alive until this
+    /// synchronous copy returns, and not alias `self`. The caller must have
+    /// synchronised the stream that produced the source data.
+    #[allow(unused_unsafe)]
+    pub unsafe fn copy_from_device_ptr(&self, source: *const c_void) -> Result<(), String> {
+        if source.is_null() {
+            return Err("device copy source pointer is null".into());
+        }
+        unsafe {
+            ffi::check_runtime(ffi::musa::musaSetDevice(self.device as i32))?;
+            ffi::check_runtime(ffi::musa::musaMemcpy(
+                self.ptr,
+                source,
+                self.len,
+                ffi::musa::MUSA_MEMCPY_DEVICE_TO_DEVICE,
+            ))
+        }
+    }
+
+    /// Copy this buffer into an external device pointer (synchronous D2D).
+    ///
+    /// # Safety
+    ///
+    /// `destination` must be non-null, point to at least `self.len()` bytes of
+    /// valid device memory on `self.device()`, remain alive until this
+    /// synchronous copy returns, and not alias `self`. The caller must
+    /// synchronise its own stream after the call before reading the result.
+    #[allow(unused_unsafe)]
+    pub unsafe fn copy_to_device_ptr(&self, destination: *mut c_void) -> Result<(), String> {
+        if destination.is_null() {
+            return Err("device copy destination pointer is null".into());
+        }
+        unsafe {
+            ffi::check_runtime(ffi::musa::musaSetDevice(self.device as i32))?;
+            ffi::check_runtime(ffi::musa::musaMemcpy(
+                destination,
+                self.ptr,
+                self.len,
+                ffi::musa::MUSA_MEMCPY_DEVICE_TO_DEVICE,
+            ))
+        }
+    }
+
     /// Raw device pointer for crate-internal launch code.
     pub(crate) fn ptr(&self) -> *mut c_void {
         self.ptr

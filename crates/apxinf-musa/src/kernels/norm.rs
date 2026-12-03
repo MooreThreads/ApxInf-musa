@@ -27,11 +27,28 @@ pub(crate) enum RmsKernel {
     Auto,
     /// The scalar two-pass kernel, selected by the accuracy harness.
     Scalar,
+    /// OpenWAM's reference rounding chain: BF16 the normalized value before
+    /// multiplying by the BF16 weight.
+    OpenWam,
 }
 
 /// `input` is 2-D BF16 `[rows, cols]`, `weight` a BF16 `[cols]` vector.
 pub fn rms_bf16(ctx: &MusaContext, input: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
     rms_bf16_with_kernel(ctx, input, weight, eps, RmsKernel::Auto)
+}
+
+/// OpenWAM-reference RMSNorm: `normed.to(bf16) * weight`.
+///
+/// The default `rms_bf16` keeps `input * inverse_rms * weight` in f32 and
+/// casts once, which is more accurate but differs from OpenWAM's reference.
+/// This explicit entry point matches the reference's intermediate BF16 round.
+pub fn rms_bf16_openwam(
+    ctx: &MusaContext,
+    input: &Tensor,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<Tensor> {
+    rms_bf16_with_kernel(ctx, input, weight, eps, RmsKernel::OpenWam)
 }
 
 /// The scalar two-pass RMSNorm, bypassing the width-directed lane kernel.
@@ -104,6 +121,15 @@ fn launch_rms(
     unsafe {
         let status = match kernel {
             RmsKernel::Auto => ffi::custom::apxinf_musa_rms_norm_bf16(
+                tensor_ptr(input)?,
+                tensor_ptr(weight)?,
+                tensor_ptr(output)?,
+                rows,
+                cols,
+                eps,
+                ctx.stream().handle(),
+            ),
+            RmsKernel::OpenWam => ffi::custom::apxinf_musa_rms_norm_bf16_openwam(
                 tensor_ptr(input)?,
                 tensor_ptr(weight)?,
                 tensor_ptr(output)?,

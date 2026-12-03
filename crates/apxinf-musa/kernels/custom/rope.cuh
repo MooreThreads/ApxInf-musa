@@ -651,3 +651,31 @@ __global__ void qkv_rope_bf16_kernel(const __mt_bfloat16* qkv,
     target[destination + half_dim + pair] = __float2bfloat16(second);
   }
 }
+
+__global__ void rope_precomputed_interleaved_bf16_kernel(
+    const __mt_bfloat16* input, const float* cos_table, const float* sin_table,
+    __mt_bfloat16* output, int tokens, int heads, int head_dim) {
+  const int token = blockIdx.x;
+  const int half_dim = head_dim / 2;
+  if (token >= tokens) return;
+  const int64_t token_base = static_cast<int64_t>(token) * heads * head_dim;
+  const int64_t table_base = static_cast<int64_t>(token) * half_dim;
+  const int pairs = heads * half_dim;
+  for (int linear = blockIdx.y * blockDim.x + threadIdx.x; linear < pairs;
+       linear += gridDim.y * blockDim.x) {
+    const int head = linear / half_dim;
+    const int pair = linear - head * half_dim;
+    const int64_t row =
+        token_base + static_cast<int64_t>(head) * head_dim + 2 * pair;
+    const float first = __bfloat162float(input[row]);
+    const float second = __bfloat162float(input[row + 1]);
+    const float cosine = cos_table[table_base + pair];
+    const float sine = sin_table[table_base + pair];
+    // Keep the four products and the sum separate: the reference computes
+    // `a*c - b*s` (and `b*c + a*s`) as one complex expression and rounds once.
+    output[row] = __float2bfloat16(
+        __fsub_rn(__fmul_rn(first, cosine), __fmul_rn(second, sine)));
+    output[row + 1] = __float2bfloat16(
+        __fadd_rn(__fmul_rn(second, cosine), __fmul_rn(first, sine)));
+  }
+}

@@ -303,3 +303,36 @@ __global__ void mul_channels_bf16_kernel(const __mt_bfloat16* input,
     }
   }
 }
+
+
+// BF16 GELU with the tanh approximation used by OpenWAM's FFN:
+// 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x^3))), f32 math, one round.
+__global__ void gelu_bf16_kernel(const __mt_bfloat16* input,
+                                 __mt_bfloat16* output, int64_t count) {
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (; index < count; index += stride) {
+    const float x = __bfloat162float(input[index]);
+    const float c = 0.7978845608028654f;
+    const float t = tanhf(c * (x + 0.044715f * x * x * x));
+    output[index] = __float2bfloat16(0.5f * x * (1.0f + t));
+  }
+}
+
+
+// Add a negative bias to F32 attention scores where the mask byte is zero.
+// Mask is [query_tokens, key_tokens] and is broadcast across heads.
+__global__ void add_mask_f32_kernel(float* scores, const int8_t* mask,
+                                    int64_t query_tokens, int64_t key_tokens,
+                                    int64_t heads, float negative) {
+  const int64_t per_head = query_tokens * key_tokens;
+  const int64_t total = heads * per_head;
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (; index < total; index += stride) {
+    const int64_t within = index % per_head;
+    if (mask[within] == 0) {
+      scores[index] += negative;
+    }
+  }
+}
