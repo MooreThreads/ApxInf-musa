@@ -18,6 +18,30 @@ fn merge_primary(
     elementwise::scatter_rows_bf16_prepared(ctx, text, rows, primary, false)
 }
 
+pub(super) fn gate_up(ctx:&MusaContext,x:&Tensor,l:&super::text_weights::Qwen3VLLayer,mode:u8)->Result<(Tensor,Tensor)>{
+    if mode==0 {return Ok((gemm::bf16(ctx,x,&l.w_gate)?,gemm::bf16(ctx,x,&l.w_up)?));}
+    let weight=l.w_gate_up_nt.as_ref().ok_or_else(||Error::Other("missing packed gate/up".into()))?;
+    let half=|t:&Tensor,shape:Vec<usize>,second:bool| {let bytes=shape.iter().product::<usize>()*2; MusaBuffer::from_tensor(t).and_then(|b|b.view(if second{bytes}else{0},bytes)).and_then(|b|b.as_tensor(shape.into(),apxinf_core::DType::BF16)).map_err(Error::Other)};
+    let n=weight.shape().dims()[0]/2;let k=weight.shape().dims()[1];
+    if mode==1 {return Ok((gemm::bf16_gemv_nt(ctx,x,&half(weight,vec![n,k],false)?)?,gemm::bf16_gemv_nt(ctx,x,&half(weight,vec![n,k],true)?)?));}
+    let joined=gemm::bf16_gemv_nt(ctx,x,weight)?;Ok((half(&joined,vec![1,n],false)?,half(&joined,vec![1,n],true)?))
+}
+
+fn select_qkv_nt(packed: bool, graph: bool, rows: usize) -> bool {
+    packed && graph && rows == 1
+}
+
+pub(super) fn merged_qkv(
+    ctx: &MusaContext, x: &Tensor, packed: &Tensor, q: usize, kv: usize,
+) -> Result<[Tensor; 3]> {
+    let joined = gemm::bf16_gemv_nt(ctx, x, packed)?;
+    let buffer = MusaBuffer::from_tensor(&joined).map_err(Error::Other)?;
+    let view = |start: usize, width: usize| buffer.view(start * 2, width * 2)
+        .and_then(|b| b.as_tensor(vec![1, width].into(), apxinf_core::DType::BF16))
+        .map_err(Error::Other);
+    Ok([view(0, q)?, view(q, kv)?, view(q + kv, kv)?])
+}
+
 pub(super) fn forward(
     ctx: &MusaContext,
     w: &NativeQwenWeights,
@@ -29,7 +53,7 @@ pub(super) fn forward(
     image: Option<(&[usize], &NativeVisionOutput)>,
 ) -> Result<Tensor> {
     let tc = &w.config.text;
-    let (n, h, kh, d) = (ids.len(), tc.n_heads, tc.n_kv_heads, tc.head_dim);
+    let n = ids.len();
     let upload = |p: &[u32]| -> Result<MusaBuffer> {
         let bytes = p.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<_>>();
         let b = MusaBuffer::alloc_on(ctx, bytes.len()).map_err(Error::Other)?;
@@ -45,7 +69,25 @@ pub(super) fn forward(
     }
     let id_buf = upload(ids)?;
     let pos = upload(positions)?;
-    let mut x = embedding::lookup(ctx, table, &id_buf, n)?;
+    forward_prepared(ctx, w, cache, start, cap, n, &id_buf, &pos, None, image)
+}
+
+pub(super) fn forward_prepared(
+    ctx: &MusaContext,
+    w: &NativeQwenWeights,
+    cache: &mut [Option<LayerCache>],
+    start: usize,
+    cap: usize,
+    n: usize,
+    id_buf: &MusaBuffer,
+    pos: &MusaBuffer,
+    graph_position: Option<&MusaBuffer>,
+    image: Option<(&[usize], &NativeVisionOutput)>,
+) -> Result<Tensor> {
+    let tc = &w.config.text;
+    let (h, kh, d) = (tc.n_heads, tc.n_kv_heads, tc.head_dim);
+    let table = &w.text.token_embedding;
+    let mut x = embedding::lookup(ctx, table, id_buf, n)?;
     let rows = image
         .map(|(rows, _)| elementwise::prepare_row_indices(ctx, rows, n))
         .transpose()?;
@@ -54,28 +96,50 @@ pub(super) fn forward(
     }
     for (i, l) in w.text.layers.iter().enumerate() {
         let z = norm::rms_bf16(ctx, &x, &l.attn_norm_weight, tc.rms_norm_eps)?;
-        let project = |weight: &Tensor, scale: &Tensor, heads: usize| -> Result<Tensor> {
-            let a = gemm::bf16(ctx, &z, weight)?.reshape(vec![n * heads, d])?;
+        let normalize_rotate = |projection: Tensor, scale: &Tensor, heads: usize| -> Result<Tensor> {
+            let a = projection.reshape(vec![n * heads, d])?;
             let a = norm::rms_bf16(ctx, &a, scale, tc.rms_norm_eps)?.reshape(vec![n, heads, d])?;
-            rope::apply_mrope(ctx, &a, heads, d, tc.rope_theta, tc.mrope_section, &pos)
+            rope::apply_mrope(ctx, &a, heads, d, tc.rope_theta, tc.mrope_section, pos)
         };
-        let q = project(&l.wq, &l.q_norm_weight, h)?;
-        let k = project(&l.wk, &l.k_norm_weight, kh)?;
-        let v = gemm::bf16(ctx, &z, &l.wv)?.reshape(vec![n, kh, d])?;
-        let (k, v) = append(&mut cache[i], ctx, start, cap, &k, &v)?;
-        // Full prefill has equal query and KV lengths; decode attends a longer prefix.
-        let a = if start == 0 && n > 1 {
-            apxinf_musa::kernels::attention::causal_gqa_prefill_bf16(ctx, &q, &k, &v)?
-                .ok_or_else(|| Error::Other("MUSA causal GQA prefill unavailable".into()))?
+        let (q, k, v) = if let Some(packed) = l.w_qkv_nt.as_ref()
+            .filter(|_| select_qkv_nt(true, graph_position.is_some(), n)) {
+            let [q, k, v] = merged_qkv(ctx, &z, packed, h * d, kh * d)?;
+            (normalize_rotate(q, &l.q_norm_weight, h)?, normalize_rotate(k, &l.k_norm_weight, kh)?, v)
         } else {
-            apxinf_musa::kernels::attention::decode_gqa_bf16(ctx, &q, &k, &v)?
+            let q = normalize_rotate(gemm::bf16(ctx, &z, &l.wq)?, &l.q_norm_weight, h)?;
+            let k = normalize_rotate(gemm::bf16(ctx, &z, &l.wk)?, &l.k_norm_weight, kh)?;
+            (q, k, gemm::bf16(ctx, &z, &l.wv)?)
+        };
+        let v = v.reshape(vec![n, kh, d])?;
+        let a = if let Some(meta) = graph_position {
+            let layer = cache[i]
+                .as_ref()
+                .ok_or_else(|| Error::Other("graph requires prefilled KV".into()))?;
+            let (keys, values) = layer.full_views(cap, kh, d)?;
+            apxinf_musa::kernels::attention::decode_graph_gqa_bf16(
+                ctx, &q, &k, &v, &keys, &values, meta,
+            )?
+        } else {
+            let (k, v) = append(&mut cache[i], ctx, start, cap, &k, &v)?;
+            // Full prefill has equal query and KV lengths; decode attends a longer prefix.
+            if start == 0 && n > 1 {
+                apxinf_musa::kernels::attention::causal_gqa_prefill_bf16(ctx, &q, &k, &v)?
+                    .ok_or_else(|| Error::Other("MUSA causal GQA prefill unavailable".into()))?
+            } else {
+                apxinf_musa::kernels::attention::decode_gqa_bf16(ctx, &q, &k, &v)?
+            }
         }
         .reshape(vec![n, h * d])?;
-        x = elementwise::add(ctx, &x, &gemm::bf16(ctx, &a, &l.wo)?)?;
+        let ao=match (&l.wo_nt,graph_position,l.use_wo_nt){(Some(weight),Some(_),true)=>gemm::bf16_gemv_nt(ctx,&a,weight)?,_=>gemm::bf16(ctx,&a,&l.wo)?};
+        x=elementwise::add(ctx,&x,&ao)?;
         let z = norm::rms_bf16(ctx, &x, &l.ffn_norm_weight, tc.rms_norm_eps)?;
-        let gate = activation::bias_silu_bf16(ctx, &gemm::bf16(ctx, &z, &l.w_gate)?, None)?;
-        let up = gemm::bf16(ctx, &z, &l.w_up)?;
-        let mlp = gemm::bf16(ctx, &elementwise::mul(ctx, &gate, &up)?, &l.w_down)?;
+        let (gate,up)=gate_up(ctx,&z,l,if graph_position.is_some() && n==1 {l.gate_up_mode}else{0})?;
+        let gate=activation::bias_silu_bf16(ctx,&gate,None)?;
+        let product = elementwise::mul(ctx, &gate, &up)?;
+        let mlp = match (&l.w_down_nt, graph_position, n) {
+            (Some(nt), Some(_), 1) => gemm::bf16_gemv_nt(ctx, &product, nt)?,
+            _ => gemm::bf16(ctx, &product, &l.w_down)?,
+        };
         x = elementwise::add(ctx, &x, &mlp)?;
         if let (Some(indices), Some((_, vision))) = (&rows, image) {
             if let Some(ds) = vision.deepstack.get(i) {
@@ -88,12 +152,23 @@ pub(super) fn forward(
         .and_then(|b| b.as_tensor(vec![1, tc.hidden_size].into(), apxinf_core::DType::BF16))
         .map_err(Error::Other)?;
     let last = norm::rms_bf16(ctx, &last, &w.text.output_norm_weight, tc.rms_norm_eps)?;
-    gemm::bf16(ctx, &last, &w.lm_head)
+    match (&w.text.head_nt,graph_position,w.text.use_head_nt){(Some(weight),Some(_),true)=>gemm::bf16_gemv_nt(ctx,&last,weight),_=>gemm::bf16(ctx,&last,&w.lm_head)}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qkv_selection_is_exclusive_to_opted_in_single_token_graph() {
+        for packed in [false, true] {
+            for graph in [false, true] {
+                for rows in [1, 128] {
+                    assert_eq!(select_qkv_nt(packed, graph, rows), packed && graph && rows == 1);
+                }
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires M1000"]

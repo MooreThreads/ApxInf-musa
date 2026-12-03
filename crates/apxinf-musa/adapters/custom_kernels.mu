@@ -2157,3 +2157,24 @@ extern "C" musaError_t apxinf_musa_quantize_f16_e4m3(
       inverse_scale);
   return musaGetLastError();
 }
+
+extern "C" musaError_t apxinf_musa_graph_decode_gqa(
+    const __mt_bfloat16* q, const __mt_bfloat16* k, const __mt_bfloat16* v,
+    __mt_bfloat16* cache_k, __mt_bfloat16* cache_v, __mt_bfloat16* out,
+    const uint32_t* pos, int capacity, int heads, int kv_heads, int dim,
+    musaStream_t stream) {
+  const int width = kv_heads * dim;
+  graph_append_kv<<<1 + (width - 1) / kThreads, kThreads, 0, stream>>>(
+      k, v, cache_k, cache_v, pos, capacity, width);
+  musaError_t status = musaGetLastError();
+  if (status != musaSuccess) return status;
+  const char* warp = std::getenv("APXINF_QWEN3VL_GRAPH_WARP_ATTN");
+  if(dim==128 && warp && std::strcmp(warp,"1")==0){
+    graph_decode_warp128<<<heads,32,0,stream>>>(q,cache_k,cache_v,out,pos,capacity,heads,kv_heads);
+    return musaGetLastError();
+  }
+  const int tiles = 1 + (dim - 1) / kGraphDecodeThreads;
+  graph_decode_gqa<<<heads * tiles, kGraphDecodeThreads, 0, stream>>>(
+      q, cache_k, cache_v, out, pos, capacity, heads, kv_heads, dim);
+  return musaGetLastError();
+}

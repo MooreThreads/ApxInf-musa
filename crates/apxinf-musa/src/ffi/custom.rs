@@ -131,6 +131,12 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
+    pub fn apxinf_musa_graph_decode_gqa(
+        q: *const c_void, k: *const c_void, v: *const c_void,
+        cache_k: *mut c_void, cache_v: *mut c_void, output: *mut c_void,
+        position: *const u32, capacity: i32, heads: i32, kv_heads: i32, dim: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
     pub fn apxinf_musa_capture_anchor(stream: *mut c_void) -> musaError_t;
     pub fn apxinf_musa_mublas_release_stream(stream: *mut c_void);
     pub fn apxinf_musa_mudnn_release_stream(stream: *mut c_void);
@@ -159,6 +165,7 @@ extern "C" {
         m: i32,
         n: i32,
         k: i32,
+        nt: bool,
         stream: *mut c_void,
     ) -> i32;
     /// muDNN FP8 GEMM: E4M3 x E4M3 with a BF16 result and one f32 `alpha`.
