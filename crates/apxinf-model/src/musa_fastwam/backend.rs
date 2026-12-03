@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use apxinf_core::{DType, Result, Shape, Tensor};
-use apxinf_musa::ops::{self, BinaryOp, GemmArgs};
+use apxinf_core::{Result, Tensor};
+use apxinf_musa::ops;
 
 #[derive(Clone)]
 pub(crate) struct FastWamBackend {
@@ -14,6 +14,46 @@ pub(crate) struct FastWamBackend {
 }
 
 impl FastWamBackend {
+    pub(crate) fn install_tactics(&self, options: &crate::auto::LoadOptions) -> Result<()> {
+        use apxinf_musa::tuning::{TuningMode, TuningPaths};
+
+        let ctx = self.context();
+        let paths = match &options.tuning_path {
+            Some(path) => TuningPaths::from_tactics(path),
+            None if options.autotune => {
+                return Err(apxinf_core::Error::Other(
+                    "Fast-WAM autotune requires an explicit tactics output file".into(),
+                ))
+            }
+            None => TuningPaths::resolve_for_device(
+                "configs/tuning",
+                ctx.caps(),
+                ctx.library_versions(),
+            ),
+        };
+        let database =
+            if paths.tactics.exists() || (options.tuning_path.is_some() && !options.autotune) {
+                Some(paths.load_database()?)
+            } else {
+                None
+            };
+        let mode = if options.autotune {
+            TuningMode::AutoTune
+        } else {
+            TuningMode::Inference
+        };
+        apxinf_musa::kernels::gemm::configure_tuning(ctx, mode, database.as_slice(), Some(paths))?;
+        if options.tuning_path.is_some()
+            && !options.autotune
+            && ctx.tuning().store().record_count() == 0
+        {
+            return Err(apxinf_core::Error::Other(
+                "Fast-WAM tactics empty or incompatible; rerun autotune".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(device_id: usize) -> Result<Self> {
         Ok(Self {
             context: Arc::new(apxinf_musa::MusaContext::new(device_id)?),
@@ -43,39 +83,7 @@ impl FastWamBackend {
     /// Apply a checkpoint linear whose stored matrix is canonical `[K, N]`.
     /// Activations are matrices `[M, K]`; the returned bias add is BF16 and
     /// follows NumPy last-axis broadcasting.
-    pub(crate) fn linear(
-        &self,
-        input: &Tensor,
-        weight: &Tensor,
-        bias: &Tensor,
-    ) -> Result<Tensor> {
-        let [rows, inner] = input.shape().dims() else {
-            return Err(apxinf_core::Error::Other(format!(
-                "Fast-WAM linear input must be [M,K], got {:?}",
-                input.shape().dims()
-            )));
-        };
-        let [weight_inner, output] = weight.shape().dims() else {
-            return Err(apxinf_core::Error::Other(format!(
-                "Fast-WAM linear weight must be [K,N], got {:?}",
-                weight.shape().dims()
-            )));
-        };
-        if inner != weight_inner || bias.shape().dims() != [*output] {
-            return Err(apxinf_core::Error::Other(format!(
-                "Fast-WAM linear geometry mismatch: input {:?}, weight {:?}, bias {:?}",
-                input.shape().dims(),
-                weight.shape().dims(),
-                bias.shape().dims()
-            )));
-        }
-        let mut projection = self
-            .context
-            .allocate_output(Shape::new(vec![*rows, *output]), DType::BF16)?;
-        ops::gemm(
-            &self.context,
-            GemmArgs::new(input, weight, &mut projection),
-        )?;
-        ops::binary_bf16(&self.context, &projection, bias, BinaryOp::Add)
+    pub(crate) fn linear(&self, input: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
+        ops::gemm_bf16_bias(&self.context, input, weight, bias)
     }
 }

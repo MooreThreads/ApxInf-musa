@@ -30,10 +30,18 @@ pub(crate) struct EmbeddingWeights {
 }
 
 #[derive(Debug)]
+pub(crate) enum QkvWeights {
+    Split([LinearWeights; 3]),
+    Packed(LinearWeights),
+    QueryPackedKv {
+        query: LinearWeights,
+        key_value: LinearWeights,
+    },
+}
+
+#[derive(Debug)]
 pub(crate) struct AttentionWeights {
-    pub(crate) query: LinearWeights,
-    pub(crate) key: LinearWeights,
-    pub(crate) value: LinearWeights,
+    pub(crate) qkv: QkvWeights,
     pub(crate) output: LinearWeights,
     pub(crate) query_norm: Tensor,
     pub(crate) key_norm: Tensor,
@@ -266,11 +274,67 @@ impl EmbeddingWeights {
 }
 
 impl AttentionWeights {
+    pub(super) fn query_weight(&self) -> Result<&LinearWeights> {
+        match &self.qkv {
+            QkvWeights::Split([query, _, _]) | QkvWeights::QueryPackedKv { query, .. } => Ok(query),
+            QkvWeights::Packed(_) => Err(Error::Other("packed self QKV has no standalone cross query weight".into())),
+        }
+    }
+
+    pub(super) fn split(&self) -> Result<&[LinearWeights; 3]> {
+        match &self.qkv {
+            QkvWeights::Split(parts) => Ok(parts),
+            QkvWeights::Packed(_) | QkvWeights::QueryPackedKv { .. } => {
+                Err(Error::Other("expected split Fast-WAM QKV weights".into()))
+            }
+        }
+    }
+
+    pub(super) fn pack_qkv(&mut self) -> Result<()> {
+        self.qkv = QkvWeights::Packed(Self::pack_projections(self.split()?)?);
+        Ok(())
+    }
+
+    fn pack_projections(parts: &[LinearWeights]) -> Result<LinearWeights> {
+        let dims = parts[0].weight.shape().dims();
+        let (rows, cols) = (dims[0], dims[1]);
+        let weights = parts.iter().map(|part| part.weight.as_bf16()).collect::<Result<Vec<_>>>()?;
+        let mut data = Vec::with_capacity(rows * cols * parts.len());
+        for row in 0..rows {
+            for weight in &weights {
+                data.extend_from_slice(&weight[row * cols..(row + 1) * cols]);
+            }
+        }
+        let mut bias = Vec::with_capacity(parts.len() * cols);
+        for part in parts { bias.extend_from_slice(part.bias.as_bf16()?); }
+        Ok(LinearWeights {
+            weight: Tensor::from_bf16(vec![rows, parts.len() * cols], &data)?,
+            bias: Tensor::from_bf16(vec![parts.len() * cols], &bias)?,
+        })
+    }
+
+    pub(super) fn pack_cross_kv(&mut self) -> Result<()> {
+        let parts = self.split()?;
+        let query = LinearWeights {
+            weight: parts[0].weight.clone(),
+            bias: parts[0].bias.clone(),
+        };
+        self.qkv = QkvWeights::QueryPackedKv { query, key_value: Self::pack_projections(&parts[1..])? };
+        Ok(())
+    }
+
     fn into_device(self, backend: &FastWamBackend) -> Result<Self> {
         Ok(Self {
-            query: self.query.into_device(backend)?,
-            key: self.key.into_device(backend)?,
-            value: self.value.into_device(backend)?,
+            qkv: match self.qkv {
+                QkvWeights::Split([query, key, value]) => QkvWeights::Split([
+                    query.into_device(backend)?, key.into_device(backend)?, value.into_device(backend)?,
+                ]),
+                QkvWeights::Packed(packed) => QkvWeights::Packed(packed.into_device(backend)?),
+                QkvWeights::QueryPackedKv { query, key_value } => QkvWeights::QueryPackedKv {
+                    query: query.into_device(backend)?,
+                    key_value: key_value.into_device(backend)?,
+                },
+            },
             output: self.output.into_device(backend)?,
             query_norm: backend.to_device(&self.query_norm)?,
             key_norm: backend.to_device(&self.key_norm)?,
@@ -422,9 +486,11 @@ fn take_attention(
 ) -> Result<AttentionWeights> {
     let attention_width = config.num_heads * config.head_dim;
     Ok(AttentionWeights {
-        query: take_linear(tensors, &format!("{prefix}.q"), hidden, attention_width)?,
-        key: take_linear(tensors, &format!("{prefix}.k"), hidden, attention_width)?,
-        value: take_linear(tensors, &format!("{prefix}.v"), hidden, attention_width)?,
+        qkv: QkvWeights::Split([
+            take_linear(tensors, &format!("{prefix}.q"), hidden, attention_width)?,
+            take_linear(tensors, &format!("{prefix}.k"), hidden, attention_width)?,
+            take_linear(tensors, &format!("{prefix}.v"), hidden, attention_width)?,
+        ]),
         output: take_linear(tensors, &format!("{prefix}.o"), attention_width, hidden)?,
         query_norm: take_bf16(
             tensors,

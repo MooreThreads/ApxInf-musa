@@ -46,29 +46,31 @@ a top-level `model` section. Model assets must already be available locally;
 the generator sets Hugging Face and Transformers offline mode.
 
 ```bash
-python generate_fastwam_torch_gold.py \
-  --source /path/to/FastWAM \
-  --config /path/to/FastWAM/configs/model/fastwam.yaml \
-  --checkpoint /path/to/libero_uncond_2cam224.pt \
-  --input /path/to/two_camera_context_fixture.npz \
+cd path/to/ApxInf
+fastwam=path/to/FastWAM
+python python/apxinf_ref/fastwam/generate_fastwam_torch_gold.py \
+  --source "$fastwam" \
+  --config "$fastwam/configs/model/fastwam.yaml" \
+  --checkpoint path/to/libero_uncond_2cam224.pt \
+  --input path/to/two_camera_context_fixture.npz \
   --mode fast --device cuda:0 \
-  --output /path/to/devlocal/fastwam-gold/fast-cuda
+  --output devlocal/fastwam-gold/fast-cuda
 
-python generate_fastwam_torch_gold.py \
-  --source /path/to/FastWAM \
-  --config /path/to/FastWAM/configs/model/fastwam_idm.yaml \
-  --checkpoint /path/to/idm_checkpoint.pt \
-  --input /path/to/two_camera_context_fixture.npz \
+python python/apxinf_ref/fastwam/generate_fastwam_torch_gold.py \
+  --source "$fastwam" \
+  --config "$fastwam/configs/model/fastwam_idm.yaml" \
+  --checkpoint path/to/idm_checkpoint.pt \
+  --input path/to/two_camera_context_fixture.npz \
   --mode idm --device cuda:0 \
-  --output /path/to/devlocal/fastwam-gold/idm-cuda
+  --output devlocal/fastwam-gold/idm-cuda
 
-python generate_fastwam_torch_gold.py \
-  --source /path/to/FastWAM \
-  --config /path/to/FastWAM/configs/model/fastwam_joint.yaml \
-  --checkpoint /path/to/joint_checkpoint.pt \
-  --input /path/to/two_camera_context_fixture.npz \
+python python/apxinf_ref/fastwam/generate_fastwam_torch_gold.py \
+  --source "$fastwam" \
+  --config "$fastwam/configs/model/fastwam_joint.yaml" \
+  --checkpoint path/to/joint_checkpoint.pt \
+  --input path/to/two_camera_context_fixture.npz \
   --mode joint --device cuda:0 \
-  --output /path/to/devlocal/fastwam-gold/joint-cuda
+  --output devlocal/fastwam-gold/joint-cuda
 ```
 
 All three release-profile references default to `--sigma-shift 5.0`, matching
@@ -99,7 +101,7 @@ back, hashed, and atomically published. Its artifact-side tests require only
 NumPy and can run without torch:
 
 ```bash
-python -m unittest discover -s tests -v
+python -m unittest discover -s python/apxinf_ref/fastwam/tests -v
 ```
 
 Here, "torch-free" applies only to artifact inspection and the tests above.

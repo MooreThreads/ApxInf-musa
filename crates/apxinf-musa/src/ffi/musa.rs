@@ -50,6 +50,7 @@ pub mod capture_mode {
 extern "C" {
     // ── Runtime ──────────────────────────────────────────────────────────
     pub fn musaSetDevice(device: i32) -> musaError_t;
+    pub fn musaGetDevice(device: *mut i32) -> musaError_t;
     pub fn musaGetLastError() -> musaError_t;
     pub fn musaGetErrorString(error: musaError_t) -> *const std::ffi::c_char;
     pub fn musaDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> musaError_t;

@@ -190,9 +190,10 @@ pub fn copy_cpu_to_device_pinned(
 pub fn copy_device_to_device(
     source: &Tensor,
     destination: &Tensor,
-    stream: &crate::MusaStream,
+    context: &crate::MusaContext,
 ) -> Result<()> {
-    if source.device() != destination.device()
+    if source.device() != Device::Musa(context.device_id())
+        || source.device() != destination.device()
         || source.shape() != destination.shape()
         || source.dtype() != destination.dtype()
     {
@@ -204,10 +205,11 @@ pub fn copy_device_to_device(
             destination.dtype()
         )));
     }
+    let bytes = source.size_in_bytes();
     let source = MusaBuffer::from_tensor(source).map_err(musa_error)?;
     let destination = MusaBuffer::from_tensor(destination).map_err(musa_error)?;
     destination
-        .copy_from_device_async(&source, source.len(), stream)
+        .copy_from_device_async(&source, bytes, context.stream())
         .map_err(musa_error)
 }
 

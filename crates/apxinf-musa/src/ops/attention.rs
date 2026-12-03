@@ -231,6 +231,27 @@ pub fn masked_math_attention_bf16(
     value: &Tensor,
     mask: &Tensor,
 ) -> Result<Tensor> {
+    masked_attention_bf16(ctx, query, key, value, mask, false)
+}
+
+pub fn masked_flash_attention_bf16(
+    ctx: &MusaContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    mask: &Tensor,
+) -> Result<Tensor> {
+    masked_attention_bf16(ctx, query, key, value, mask, true)
+}
+
+fn masked_attention_bf16(
+    ctx: &MusaContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    mask: &Tensor,
+    flash: bool,
+) -> Result<Tensor> {
     let (batch, query_tokens, key_tokens, heads, head_dim) = masked_attention_geometry(
         query.shape().dims(),
         key.shape().dims(),
@@ -246,7 +267,7 @@ pub fn masked_math_attention_bf16(
     ] {
         if tensor.dtype() != dtype || tensor.device() != expected_device {
             return Err(Error::Other(format!(
-                "MUSA masked math attention {name} must be {dtype} on {expected_device}, got {} on {}",
+                "MUSA masked attention {name} must be {dtype} on {expected_device}, got {} on {}",
                 tensor.dtype(),
                 tensor.device()
             )));
@@ -260,10 +281,10 @@ pub fn masked_math_attention_bf16(
         }
         let checked = |name: &str, value: usize| {
             i32::try_from(value)
-                .map_err(|_| Error::Other(format!("MUSA masked math attention {name} exceeds i32")))
+                .map_err(|_| Error::Other(format!("MUSA masked attention {name} exceeds i32")))
         };
         let status = unsafe {
-            ffi::custom::apxinf_musa_mudnn_masked_math_attention_bf16(
+            ffi::custom::apxinf_musa_mudnn_masked_attention_bf16(
                 ptr(query)? as *const _,
                 ptr(key)? as *const _,
                 ptr(value)? as *const _,
@@ -274,21 +295,22 @@ pub fn masked_math_attention_bf16(
                 checked("query tokens", query_tokens)?,
                 checked("key tokens", key_tokens)?,
                 checked("head dim", head_dim)?,
+                flash,
                 ctx.stream().handle(),
             )
         };
         ffi::custom::check_mudnn(status, || {
             format!(
-                "muDNN masked math attention B={batch} H={heads} Tq={query_tokens} Tk={key_tokens} D={head_dim}"
+                "muDNN masked attention flash={flash} B={batch} H={heads} Tq={query_tokens} Tk={key_tokens} D={head_dim}"
             )
         })
         .map_err(musa_error)?;
     }
     #[cfg(not(apxinf_musa_available))]
     {
-        let _ = (ctx, batch, query_tokens, key_tokens, heads, head_dim);
+        let _ = (ctx, batch, query_tokens, key_tokens, heads, head_dim, flash);
         return Err(crate::kernels::native_unavailable(
-            "muDNN masked math attention",
+            "muDNN masked attention",
         ));
     }
     Ok(output)
@@ -302,12 +324,12 @@ fn masked_attention_geometry(
 ) -> Result<(usize, usize, usize, usize, usize)> {
     let [batch, heads, query_tokens, head_dim] = query else {
         return Err(Error::Other(format!(
-            "MUSA masked math attention query must be [B,Tq,H,D], got {query:?}"
+            "MUSA masked attention query must be [B,H,Tq,D], got {query:?}"
         )));
     };
     let [key_batch, key_heads, key_tokens, key_dim] = key else {
         return Err(Error::Other(format!(
-            "MUSA masked math attention key must be [B,Tk,H,D], got {key:?}"
+            "MUSA masked attention key must be [B,H,Tk,D], got {key:?}"
         )));
     };
     if value != key
@@ -316,7 +338,7 @@ fn masked_attention_geometry(
         || [*batch, *query_tokens, *key_tokens, *heads, *head_dim].contains(&0)
     {
         return Err(Error::Other(format!(
-            "MUSA masked math attention incompatible q={query:?}, k={key:?}, v={value:?}, mask={mask:?}"
+            "MUSA masked attention incompatible q={query:?}, k={key:?}, v={value:?}, mask={mask:?}"
         )));
     }
     Ok((*batch, *query_tokens, *key_tokens, *heads, *head_dim))

@@ -1,34 +1,34 @@
-//! Public VLA seam for the eager Fast-WAM MUSA implementation.
-
-use std::cell::{Cell, RefCell};
+use super::model::FastWamEagerOutput;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use apxinf_core::{Device, DType, Error, Graph, Result, Tensor};
+use apxinf_core::{DType, Device, Error, Graph, Result, Tensor};
 use apxinf_musa::ops;
 use apxinf_musa::transfers::to_cpu;
+use apxinf_musa::tuning::without_autotune;
 
-use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
-use crate::vla::{
-    Action, ExecutionPolicy, InferenceOutputs, InferenceSpec, InitialLatent, PreparedInference,
-    ExecutionMode, VlaContract, VlaRequest, VlaRuntime, VisionObservation,
-};
+use crate::auto::{LoadOptions, ModelPrecision};
+use crate::vla::ExecutionPolicy;
 
 use super::{FastWamConfig, FastWamMode, FastWamModel, FastWamWeights, WanVae, WanVaeWeights};
 
-pub(crate) struct FastWamRuntime {
+const GRAPH_ARENA_BYTES: usize = 7 << 30;
+
+pub struct FastWamRuntime {
     config: FastWamConfig,
     model: Rc<FastWamModel>,
     vae: Rc<WanVae>,
-    execution_policy: Cell<ExecutionPolicy>,
-    prepared: RefCell<Option<Rc<FastWamPreparedPlan>>>,
-    graph_setup_failed: Cell<bool>,
+    execution_policy: ExecutionPolicy,
+    bound: Option<FastWamPreparedInputs>,
+    prepared: Option<FastWamPreparedPlan>,
+    graph_setup_failed: bool,
 }
 
 /// Device-resident, fixed-profile inputs. The tensors are intentionally kept
 /// alive for the lifetime of a captured graph because the graph records their
 /// addresses, not their Rust handles.
+#[derive(Clone)]
 struct FastWamPreparedInputs {
     image: Tensor,
     context: Tensor,
@@ -38,30 +38,46 @@ struct FastWamPreparedInputs {
 }
 
 struct FastWamPreparedPlan {
-    spec: InferenceSpec,
     model: Rc<FastWamModel>,
     vae: Rc<WanVae>,
     inputs: FastWamPreparedInputs,
     vae_session: apxinf_musa::ExecutionSession,
     model_session: apxinf_musa::ExecutionSession,
-    _first_frame: Tensor,
+    first_frame_bridge: Tensor,
     vae_graph: Option<apxinf_musa::CapturedGraph>,
     vae_graph_output: Option<Tensor>,
     graph: Option<apxinf_musa::CapturedGraph>,
-    graph_output: Option<Tensor>,
-    fallback_reason: Option<String>,
+    graph_output: Option<FastWamEagerOutput>,
 }
 
-struct FastWamPreparedInference {
-    plan: Rc<FastWamPreparedPlan>,
+pub struct FastWamRequest<'a> {
+    pub image: &'a Tensor,
+    pub context: &'a Tensor,
+    pub context_mask: &'a [u8],
+    pub proprio: &'a Tensor,
+    pub action_noise: &'a Tensor,
+    pub video_noise: Option<&'a Tensor>,
 }
 
-pub(crate) fn load(path: &Path, device: Device, options: &LoadOptions) -> Result<LoadedModel> {
+pub struct FastWamOutputs {
+    pub action: Tensor,
+    pub video_latents: Option<Tensor>,
+    pub decoded_video: Option<Tensor>,
+}
+
+pub fn load(path: &Path, device: Device, options: &LoadOptions) -> Result<FastWamRuntime> {
     let Device::Musa(device_id) = device else {
-        return Err(Error::Other(format!("Fast-WAM requires MUSA, not {device}")));
+        return Err(Error::Other(format!(
+            "Fast-WAM requires MUSA, not {device}"
+        )));
     };
-    if !matches!(options.precision, ModelPrecision::Auto | ModelPrecision::Bf16) {
-        return Err(Error::Other("MUSA Fast-WAM currently supports BF16 only".into()));
+    if !matches!(
+        options.precision,
+        ModelPrecision::Auto | ModelPrecision::Bf16
+    ) {
+        return Err(Error::Other(
+            "MUSA Fast-WAM currently supports BF16 only".into(),
+        ));
     }
     if options.synthetic.is_some() || options.calibration_path.is_some() {
         return Err(Error::Other(
@@ -93,92 +109,92 @@ pub(crate) fn load(path: &Path, device: Device, options: &LoadOptions) -> Result
     let model_weights = FastWamWeights::from_safetensors(&config, &model_path)?;
     let vae_weights = WanVaeWeights::from_safetensors(&vae_path)?;
     let model = FastWamModel::from_host(device_id, config.clone(), model_weights)?;
+    model.backend().install_tactics(options)?;
     let vae = WanVae::from_host(model.backend().clone(), &config, vae_weights)?;
     let execution_policy = options.execution_policy.unwrap_or(ExecutionPolicy::Eager);
     let runtime = FastWamRuntime {
         config,
         model: Rc::new(model),
         vae: Rc::new(vae),
-        execution_policy: Cell::new(execution_policy),
-        prepared: RefCell::new(None),
-        graph_setup_failed: Cell::new(false),
+        execution_policy,
+        bound: None,
+        prepared: None,
+        graph_setup_failed: false,
     };
-    Ok(LoadedModel::Vla(Box::new(runtime)))
+    Ok(runtime)
 }
 
 impl FastWamRuntime {
-    fn build_inputs(&self, request: &VlaRequest<'_>) -> Result<FastWamPreparedInputs> {
-        let image = match &request.observation.vision {
-            VisionObservation::Patches(image) => image,
-            VisionObservation::RgbU8 { .. } => {
-                return Err(Error::Other(
-                    "Fast-WAM runtime expects preprocessed NCHW image tensor".into(),
-                ))
-            }
-        };
-        let state = request
-            .observation
-            .state
-            .as_ref()
-            .ok_or_else(|| Error::Other("Fast-WAM requires context in observation.state".into()))?;
-        let proprio = request
-            .observation
-            .action_mask
-            .as_ref()
-            .ok_or_else(|| Error::Other("Fast-WAM requires proprio in observation.action_mask".into()))?;
-        let InitialLatent::Provided(action_noise) = request.initial_latent else {
+    pub fn bind(&mut self, request: FastWamRequest<'_>) -> Result<()> {
+        if request.context_mask.len() != self.config.context_len
+            || request.context_mask.contains(&0)
+        {
             return Err(Error::Other(
-                "Fast-WAM requires caller-provided deterministic action noise".into(),
+                "Fast-WAM requires an all-valid 128-token context mask".into(),
             ));
-        };
-        if let Some(mask) = request.metadata.attention_mask {
-            if mask.len() != self.config.context_len || mask.iter().any(|&v| v == 0) {
-                return Err(Error::Other(
-                    "MUSA Fast-WAM first release requires an all-valid 128-token context mask".into(),
-                ));
-            }
         }
-        let image = self.to_device_bf16(image, "input_image")?;
-        let context = self.to_device_bf16(state, "context")?;
-        let proprio = self.to_device_bf16(proprio, "proprio")?;
-        let action_noise = self.to_device_bf16(action_noise, "action_noise")?;
+        if request.video_noise.is_some() != (self.config.mode != FastWamMode::Fast) {
+            return Err(Error::Other(
+                "video_noise is required for IDM/Joint and absent for Fast".into(),
+            ));
+        }
+        let host = |tensor: &Tensor, shape: &[usize], name: &str| {
+            if tensor.device() != Device::Cpu || tensor.shape().dims() != shape {
+                return Err(Error::Other(format!(
+                    "Fast-WAM {name} requires CPU input of shape {shape:?}"
+                )));
+            }
+            to_bf16(tensor, name)
+        };
+        let image = host(request.image, &[1, 3, 224, 448], "image")?;
+        let context = host(request.context, &[1, 128, 4096], "context")?;
+        let proprio = host(request.proprio, &[1, 8], "proprio")?;
+        let action_noise = host(request.action_noise, &[1, 32, 7], "action_noise")?;
         let video_noise = request
-            .metadata
-            .auxiliary_latent
-            .map(|noise| self.to_device_bf16(noise, "video_noise"))
+            .video_noise
+            .map(|t| host(t, &[1, 48, 3, 14, 28], "video_noise"))
             .transpose()?;
-        if self.config.mode != FastWamMode::Fast && video_noise.is_none() {
-            return Err(Error::Other(
-                "Fast-WAM IDM/Joint requires deterministic video_noise".into(),
-            ));
+        let backend = self.model.backend();
+        backend.synchronize()?;
+        let old = self.bound.take();
+        let upload = |src: &Tensor, dst: Option<&Tensor>| -> Result<Tensor> {
+            if let Some(dst) = dst {
+                apxinf_musa::transfers::copy_cpu_to_device(src, dst)?;
+                Ok(dst.clone())
+            } else {
+                backend.to_device(src)
+            }
+        };
+        let updated = (|| {
+            Ok(FastWamPreparedInputs {
+                image: upload(&image, old.as_ref().map(|b| &b.image))?,
+                context: upload(&context, old.as_ref().map(|b| &b.context))?,
+                proprio: upload(&proprio, old.as_ref().map(|b| &b.proprio))?,
+                action_noise: upload(&action_noise, old.as_ref().map(|b| &b.action_noise))?,
+                video_noise: video_noise
+                    .as_ref()
+                    .map(|t| upload(t, old.as_ref().and_then(|b| b.video_noise.as_ref())))
+                    .transpose()?,
+            })
+        })();
+        match updated {
+            Ok(inputs) => {
+                self.bound = Some(inputs);
+                Ok(())
+            }
+            Err(err) => {
+                self.prepared = None;
+                self.graph_setup_failed = false;
+                Err(err)
+            }
         }
-        Ok(FastWamPreparedInputs {
-            image,
-            context,
-            proprio,
-            action_noise,
-            video_noise,
-        })
-    }
-
-    fn to_device_bf16(&self, tensor: &Tensor, name: &str) -> Result<Tensor> {
-        let tensor = to_bf16(tensor, name)?;
-        if tensor.device() == Device::Cpu {
-            self.model.backend().to_device(&tensor)
-        } else {
-            Ok(tensor)
-        }
-    }
-
-    fn run_device(&self, inputs: &FastWamPreparedInputs) -> Result<Tensor> {
-        Self::run_device_with(&self.model, &self.vae, inputs)
     }
 
     fn run_device_with(
         model: &FastWamModel,
         vae: &WanVae,
         inputs: &FastWamPreparedInputs,
-    ) -> Result<Tensor> {
+    ) -> Result<FastWamEagerOutput> {
         let first_frame = vae.encode_first_frame(&inputs.image)?;
         let output = model.infer_eager_from_latents(
             &inputs.context,
@@ -187,87 +203,36 @@ impl FastWamRuntime {
             &inputs.action_noise,
             inputs.video_noise.as_ref(),
         )?;
-        Ok(output.action)
-    }
-
-    // VAE and DiT are separate prepared sessions.  Keep the historical
-    // variable as the fallback, but allow the much larger IDM/Joint DiT arena
-    // without allocating the same capacity a second time for the VAE.
-    fn vae_workspace_bytes() -> usize {
-        std::env::var("APXINF_FASTWAM_VAE_WORKSPACE_BYTES")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .or_else(|| {
-                std::env::var("APXINF_FASTWAM_GRAPH_WORKSPACE_BYTES")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(4usize << 30)
-    }
-
-    fn dit_workspace_bytes() -> usize {
-        std::env::var("APXINF_FASTWAM_DIT_WORKSPACE_BYTES")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .or_else(|| {
-                std::env::var("APXINF_FASTWAM_GRAPH_WORKSPACE_BYTES")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(8usize << 30)
+        Ok(output)
     }
 
     fn build_prepared_plan(
         &self,
-        request: &VlaRequest<'_>,
+        inputs: FastWamPreparedInputs,
         policy: ExecutionPolicy,
-    ) -> Result<Rc<FastWamPreparedPlan>> {
-        let inputs = self.build_inputs(request)?;
-        let vae_session = apxinf_musa::ExecutionSession::with_bump_capacity(
-            Self::vae_workspace_bytes(),
-            self.model.backend().device_id(),
-        )?;
-        let model_session = apxinf_musa::ExecutionSession::with_bump_capacity(
-            Self::dit_workspace_bytes(),
-            self.model.backend().device_id(),
-        )?;
+    ) -> Result<FastWamPreparedPlan> {
+        let (vae_session, model_session) =
+            apxinf_musa::ExecutionSession::with_shared_bump_capacity(
+                GRAPH_ARENA_BYTES,
+                self.model.backend().device_id(),
+            )?;
 
-        // Prime the VAE in its own prepared arena.  The VAE and DiT sessions
-        // are separate because the VAE latent must remain at a stable address
-        // while the DiT graph replays; this is a phase split, not a separate
-        // "prepared arena" versus "graph arena" abstraction.
-        let first_frame = ops::prepare_with_session(&vae_session, || {
-            self.vae.encode_first_frame(&inputs.image)
-        })
-        .map_err(|error| Error::Other(format!("Fast-WAM VAE preflight failed: {error}")))?;
+        let first_frame =
+            ops::prepare_with_session(&vae_session, || self.vae.encode_first_frame(&inputs.image))
+                .map_err(|error| Error::Other(format!("Fast-WAM VAE preflight failed: {error}")))?;
         self.model.backend().synchronize()?;
-
-        if policy == ExecutionPolicy::Eager {
-            return Ok(Rc::new(FastWamPreparedPlan {
-                spec: request.observation.inference_spec(),
-                model: Rc::clone(&self.model),
-                vae: Rc::clone(&self.vae),
-                inputs,
-                vae_session,
-                model_session,
-                _first_frame: first_frame,
-                vae_graph: None,
-                vae_graph_output: None,
-                graph: None,
-                graph_output: None,
-                fallback_reason: None,
-            }));
-        }
 
         let context = self.model.backend().context_arc();
         // Capture VAE immediately after its own preflight.  Keeping this
         // adjacent is important for muDNN: a later, unrelated DiT traversal
         // can touch stream-scoped vendor state before the VAE capture starts.
         let vae_captured = apxinf_musa::capture_isolated(Arc::clone(&context), || {
-            ops::with_session(&vae_session, || self.vae.encode_first_frame(&inputs.image))
+            without_autotune(|| {
+                ops::with_session(&vae_session, || self.vae.encode_first_frame(&inputs.image))
+            })
         });
-        let (vae_graph, captured_first_frame, vae_graph_reason) = match vae_captured {
-            Ok((graph, output)) => (Some(graph), Some(output), None),
+        let (vae_graph, captured_first_frame) = match vae_captured {
+            Ok((graph, output)) => (Some(graph), Some(output)),
             Err(error) if policy == ExecutionPolicy::RequireGraph => {
                 return Err(Error::Other(format!(
                     "Fast-WAM VAE MUSA graph capture is required but failed: {error}"
@@ -277,11 +242,27 @@ impl FastWamRuntime {
                 eprintln!(
                     "[apxinf] Fast-WAM VAE graph capture unavailable, using prepared eager: {error}"
                 );
-                (None, None, Some(error.to_string()))
+                (None, None)
             }
         };
 
-        let dit_first_frame = captured_first_frame.as_ref().unwrap_or(&first_frame);
+        // A shared arena is reset when the DiT session is prepared. Keep the
+        // VAE->DiT boundary tensor outside that reusable storage; otherwise
+        // the first DiT allocation could overwrite the VAE latent before the
+        // graph has consumed it.
+        let source = captured_first_frame.as_ref().unwrap_or(&first_frame);
+        let first_frame_bridge = self.model.backend().to_device(&Tensor::zeros(
+            source.shape().dims().to_vec(), DType::BF16,
+        ))?;
+        apxinf_musa::transfers::copy_device_to_device(
+            source, &first_frame_bridge, self.model.backend().context(),
+        )?;
+        self.model.backend().synchronize()?;
+        if context.tuning().autotune_enabled() {
+            if let Some(graph) = &vae_graph {
+                graph.replay()?;
+            }
+        }
 
         // Prime DiT provider descriptors/tactics and lay out every temporary
         // before capture. Only this model traversal is recorded; request
@@ -290,7 +271,7 @@ impl FastWamRuntime {
             self.model.infer_eager_from_latents(
                 &inputs.context,
                 &inputs.proprio,
-                dit_first_frame,
+                &first_frame_bridge,
                 &inputs.action_noise,
                 inputs.video_noise.as_ref(),
             )
@@ -302,56 +283,52 @@ impl FastWamRuntime {
 
         let mut captured_output = None;
         let captured = apxinf_musa::capture(context, || {
-            captured_output = Some(ops::with_session(&model_session, || {
-                self.model
-                    .infer_eager_from_latents(
+            captured_output = Some(without_autotune(|| {
+                ops::with_session(&model_session, || {
+                    self.model.infer_eager_from_latents(
                         &inputs.context,
                         &inputs.proprio,
-                        dit_first_frame,
+                        &first_frame_bridge,
                         &inputs.action_noise,
                         inputs.video_noise.as_ref(),
                     )
-                    .map(|output| output.action)
+                })
             })?);
             Ok(())
         });
         match captured {
             Ok(graph) => {
                 eprintln!("[apxinf] Fast-WAM MUSA graph captured");
-                Ok(Rc::new(FastWamPreparedPlan {
-                    spec: request.observation.inference_spec(),
+                Ok(FastWamPreparedPlan {
                     model: Rc::clone(&self.model),
                     vae: Rc::clone(&self.vae),
                     inputs,
                     vae_session,
                     model_session,
-                    _first_frame: first_frame,
+                    first_frame_bridge,
                     vae_graph,
                     vae_graph_output: captured_first_frame,
                     graph: Some(graph),
                     graph_output: Some(captured_output.expect("capture produced Fast-WAM output")),
-                    fallback_reason: vae_graph_reason,
-                }))
+                })
             }
             Err(error) if policy == ExecutionPolicy::PreferGraph => {
                 let reason = error.to_string();
                 eprintln!(
                     "[apxinf] Fast-WAM MUSA graph capture unavailable, using prepared eager: {reason}"
                 );
-                Ok(Rc::new(FastWamPreparedPlan {
-                    spec: request.observation.inference_spec(),
+                Ok(FastWamPreparedPlan {
                     model: Rc::clone(&self.model),
                     vae: Rc::clone(&self.vae),
                     inputs,
                     vae_session,
                     model_session,
-                    _first_frame: first_frame,
+                    first_frame_bridge,
                     vae_graph: None,
                     vae_graph_output: None,
                     graph: None,
                     graph_output: None,
-                    fallback_reason: Some(reason),
-                }))
+                })
             }
             Err(error) => Err(Error::Other(format!(
                 "Fast-WAM MUSA graph capture is required but failed: {error}"
@@ -359,27 +336,76 @@ impl FastWamRuntime {
         }
     }
 
-    fn run_prepared_plan(&self, plan: &FastWamPreparedPlan) -> Result<Action> {
-        plan.run()
-    }
-
-    fn prepared_for_request(&self, request: &VlaRequest<'_>) -> Result<Rc<FastWamPreparedPlan>> {
-        let spec = request.observation.inference_spec();
-        if let Some(plan) = self.prepared.borrow().as_ref() {
-            if plan.spec == spec {
-                return Ok(Rc::clone(plan));
+    fn run(&mut self) -> Result<FastWamEagerOutput> {
+        let inputs = self
+            .bound
+            .as_ref()
+            .ok_or_else(|| Error::Other("bind Fast-WAM inputs first".into()))?;
+        if self.execution_policy == ExecutionPolicy::Eager || self.graph_setup_failed {
+            return Self::run_device_with(&self.model, &self.vae, inputs);
+        }
+        if self.prepared.is_none() {
+            match self.build_prepared_plan(inputs.clone(), self.execution_policy) {
+                Ok(plan) => self.prepared = Some(plan),
+                Err(error) if self.execution_policy == ExecutionPolicy::PreferGraph => {
+                    eprintln!("[apxinf] Fast-WAM graph setup failed, using eager: {error}");
+                    self.graph_setup_failed = true;
+                    return Self::run_device_with(&self.model, &self.vae, inputs);
+                }
+                Err(error) => return Err(error),
             }
         }
-        let plan = self.build_prepared_plan(request, self.execution_policy.get())?;
-        *self.prepared.borrow_mut() = Some(Rc::clone(&plan));
-        Ok(plan)
+        self.prepared.as_ref().unwrap().run()
+    }
+
+    pub fn action_to_host(&mut self) -> Result<Tensor> {
+        let output = self.run()?;
+        self.synchronize()?;
+        to_cpu(&output.action)
+    }
+
+    pub fn outputs_to_host(&mut self) -> Result<FastWamOutputs> {
+        let output = self.run()?;
+        let decoded = output
+            .video_latents
+            .as_ref()
+            .map(|t| self.vae.decode(t))
+            .transpose()?;
+        self.synchronize()?;
+        Ok(FastWamOutputs {
+            action: to_cpu(&output.action)?,
+            video_latents: output.video_latents.as_ref().map(to_cpu).transpose()?,
+            decoded_video: decoded.as_ref().map(to_cpu).transpose()?,
+        })
+    }
+
+    pub fn synchronize(&self) -> Result<()> {
+        self.model.backend().synchronize()
+    }
+
+    pub fn mode(&self) -> &'static str {
+        match self.config.mode {
+            FastWamMode::Fast => "fast",
+            FastWamMode::Idm => "idm",
+            FastWamMode::Joint => "joint",
+        }
+    }
+
+    pub fn execution_mode(&self) -> &'static str {
+        if self.prepared.as_ref().is_some_and(|p| p.graph.is_some()) {
+            "musa-graph"
+        } else {
+            "no_graph"
+        }
+    }
+
+    pub fn optimizations(&self) -> std::collections::BTreeMap<&'static str, bool> {
+        self.model.optimizations.values()
     }
 }
 
 impl FastWamPreparedPlan {
-    fn run(&self) -> Result<Action> {
-        // Re-run VAE into the same deterministic arena slices whose final
-        // latent address was captured by the DiT graph.
+    fn run(&self) -> Result<FastWamEagerOutput> {
         let first_frame = if let Some(graph) = &self.vae_graph {
             graph.replay()?;
             self.vae_graph_output
@@ -391,6 +417,9 @@ impl FastWamPreparedPlan {
                 self.vae.encode_first_frame(&self.inputs.image)
             })?
         };
+        apxinf_musa::transfers::copy_device_to_device(
+            &first_frame, &self.first_frame_bridge, self.model.backend().context(),
+        )?;
         let output = if let Some(graph) = &self.graph {
             graph.replay()?;
             self.graph_output
@@ -399,189 +428,17 @@ impl FastWamPreparedPlan {
                 .clone()
         } else {
             let output = ops::with_session(&self.model_session, || {
-                self.model
-                    .infer_eager_from_latents(
-                        &self.inputs.context,
-                        &self.inputs.proprio,
-                        &first_frame,
-                        &self.inputs.action_noise,
-                        self.inputs.video_noise.as_ref(),
-                    )
-                    .map(|output| output.action)
+                self.model.infer_eager_from_latents(
+                    &self.inputs.context,
+                    &self.inputs.proprio,
+                    &self.first_frame_bridge,
+                    &self.inputs.action_noise,
+                    self.inputs.video_noise.as_ref(),
+                )
             })?;
             output
         };
-        Ok(Action::new(output))
-    }
-
-}
-
-impl VlaRuntime for FastWamRuntime {
-    fn model_variant(&self) -> Option<&'static str> {
-        Some(match self.config.mode {
-            FastWamMode::Fast => "fast",
-            FastWamMode::Idm => "idm",
-            FastWamMode::Joint => "joint",
-        })
-    }
-
-    fn contract(&self) -> VlaContract {
-        VlaContract {
-            action_shape: [self.config.action_horizon, self.config.action_dim],
-            patch_shape: [0, 0],
-            max_token_len: self.config.context_len,
-            num_views: self.config.num_views,
-            image_size: self.config.camera_width,
-            patch_size: 1,
-            accepts_rgb_u8: false,
-        }
-    }
-
-    fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        Ok(self.infer_with_outputs(request)?.action)
-    }
-
-    fn infer_action_only(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        match self.execution_policy.get() {
-            ExecutionPolicy::Eager => {
-                let inputs = self.build_inputs(request)?;
-                Ok(Action::new(self.run_device(&inputs)?))
-            }
-            ExecutionPolicy::PreferGraph | ExecutionPolicy::RequireGraph => {
-                if self.execution_policy.get() == ExecutionPolicy::PreferGraph
-                    && self.graph_setup_failed.get()
-                {
-                    let inputs = self.build_inputs(request)?;
-                    return Ok(Action::new(self.run_device(&inputs)?));
-                }
-                match self.prepared_for_request(request) {
-                    Ok(plan) => self.run_prepared_plan(&plan),
-                    Err(error) if self.execution_policy.get() == ExecutionPolicy::PreferGraph => {
-                        // A graph attempt may fail before a prepared traversal
-                        // exists (for example, when the fixed arena is too
-                        // small). PreferGraph promises an eager fallback even
-                        // for that preflight failure.
-                        eprintln!(
-                            "[apxinf] Fast-WAM prepared graph setup failed, using eager: {error}"
-                        );
-                        self.graph_setup_failed.set(true);
-                        let inputs = self.build_inputs(request)?;
-                        Ok(Action::new(self.run_device(&inputs)?))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-        }
-    }
-
-    fn synchronize(&self) -> Result<()> {
-        self.model.backend().synchronize()
-    }
-
-    fn infer_with_outputs(&self, request: &VlaRequest<'_>) -> Result<InferenceOutputs> {
-        let inputs = self.build_inputs(request)?;
-        let first_frame = self.vae.encode_first_frame(&inputs.image)?;
-        let output = self.model.infer_eager_from_latents(
-            &inputs.context,
-            &inputs.proprio,
-            &first_frame,
-            &inputs.action_noise,
-            inputs.video_noise.as_ref(),
-        )?;
-        let decoded_video = output
-            .video_latents
-            .as_ref()
-            .map(|latents| self.vae.decode(latents))
-            .transpose()?;
-        Ok(InferenceOutputs {
-            action: Action::new(to_cpu(&output.action)?),
-            video_latents: output.video_latents.as_ref().map(to_cpu).transpose()?,
-            decoded_video: decoded_video.as_ref().map(to_cpu).transpose()?,
-        })
-    }
-
-    fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        spec.validate()?;
-        if spec.image_layout.is_some() {
-            return Err(Error::Other(
-                "Fast-WAM prepared inference accepts preprocessed NCHW input only".into(),
-            ));
-        }
-        Err(Error::Other(
-            "Fast-WAM preparation needs a real fixed input; use prepare_for".into(),
-        ))
-    }
-
-    fn prepare_with_policy(
-        &self,
-        spec: &InferenceSpec,
-        _policy: ExecutionPolicy,
-    ) -> Result<Box<dyn PreparedInference>> {
-        spec.validate()?;
-        Err(Error::Other(
-            "Fast-WAM preparation needs a real fixed input; use prepare_for".into(),
-        ))
-    }
-
-    fn prepare_for(
-        &self,
-        sample: &VlaRequest<'_>,
-        policy: ExecutionPolicy,
-    ) -> Result<Box<dyn PreparedInference>> {
-        let plan = self.build_prepared_plan(sample, policy)?;
-        Ok(Box::new(FastWamPreparedInference { plan }))
-    }
-
-    fn clear_prepared(&self) -> Result<()> {
-        self.model.backend().synchronize()?;
-        drop(self.prepared.borrow_mut().take());
-        self.graph_setup_failed.set(false);
-        Ok(())
-    }
-
-    fn execution_mode(&self) -> &'static str {
-        match self.prepared.borrow().as_ref() {
-            Some(plan) if plan.graph.is_some() => "musa-graph",
-            Some(_) => "no_graph",
-            None => "no_graph",
-        }
-    }
-
-    fn infer_host_f32(&self, request: &VlaRequest<'_>) -> Result<Vec<f32>> {
-        self.infer(request)?.tensor().to_f32_vec()
-    }
-}
-
-impl PreparedInference for FastWamPreparedInference {
-    fn spec(&self) -> &InferenceSpec {
-        &self.plan.spec
-    }
-
-    fn status(&self) -> crate::vla::PreparationStatus {
-        match self.plan.graph.is_some() {
-            true => crate::vla::PreparationStatus::Ready {
-                mode: ExecutionMode::Graph,
-                // A graph plan may still contain the prepared-eager VAE when
-                // muDNN rejects VAE capture. Preserve that reason for callers
-                // inspecting preparation status; the DiT graph remains valid.
-                fallback_reason: self.plan.fallback_reason.clone(),
-            },
-            false => crate::vla::PreparationStatus::Ready {
-                mode: ExecutionMode::Eager,
-                fallback_reason: self.plan.fallback_reason.clone(),
-            },
-        }
-    }
-
-    fn run(&self, request: &VlaRequest<'_>) -> Result<Action> {
-        if !self.spec().matches(request.observation) {
-            return Err(Error::Other(format!(
-                "Fast-WAM prepared profile expects {:?}, got {:?}",
-                self.spec(),
-                request.observation.inference_spec()
-            )));
-        }
-        self.plan.run()
+        Ok(output)
     }
 }
 

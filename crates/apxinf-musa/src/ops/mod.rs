@@ -23,11 +23,13 @@ mod norm;
 mod pointwise;
 mod quantization;
 mod rope;
-mod spatial;
-mod tensor;
+pub mod sampling;
+pub mod spatial;
+pub mod tensor;
 pub mod w8a8;
 
-pub use attention::masked_math_attention_bf16;
+pub use attention::{masked_flash_attention_bf16, masked_math_attention_bf16};
+pub use crate::kernels::gemm::{gemm_bf16_bias, mudnn_bf16_bias_residual};
 pub use attention::{attention, prepare_attention, AttentionArgs, AttentionMask, AttentionPolicy};
 pub use cache::{concat_rows, contiguous_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherSemantic, PatchGeometry as GatherPatchGeometry};
@@ -46,14 +48,9 @@ pub use norm::{
 pub use pointwise::{pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use quantization::{quantization, QuantizationArgs, QuantizationSemantic};
 pub use rope::{rope, RopeArgs, RopeSemantic};
-pub use spatial::{convolution_bf16, interpolate_nearest_exact_bf16, ConvolutionArgs};
-pub use tensor::{
-    binary_bf16, binary_bf16_into, layer_norm_bf16, pairwise_rope_bf16, permute_bf16, rms_norm_bf16,
-    unary_bf16, BinaryOp, UnaryOp,
-};
-
 pub use crate::workspace::{ExecutionSession, GraphWorkspace};
 
+use crate::MusaContext;
 use apxinf_core::{DType, Error, Result, Tensor};
 
 /// Run a fixed-shape forward pass that may prepare native executions.
@@ -168,4 +165,33 @@ fn require_scaled_output(out: &Tensor, scale: f32, operation: &str) -> Result<Sc
             "MUSA {operation} out expects BF16 or F8E4M3, got {dtype}"
         ))),
     }
+}
+
+pub use rope::vision_axial_rope;
+
+/// Vision self-attention delegates kernel selection to the noncausal backend.
+pub fn vision_self_attention(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> Result<Tensor> {
+    let &[n, h, d] = q.shape().dims() else {
+        return Err(Error::Other("vision attention requires rank three".into()));
+    };
+    if n == 0
+        || h == 0
+        || h > 65535
+        || d == 0
+        || d > 128
+        || q.shape().numel() > i32::MAX as usize
+        || [q, k, v].iter().any(|t| {
+            t.shape() != q.shape()
+                || t.dtype() != DType::BF16
+                || t.device() != apxinf_core::Device::Musa(ctx.device_id())
+        })
+    {
+        return Err(Error::Other("invalid vision attention operands".into()));
+    }
+    crate::kernels::attention::noncausal(ctx, q, k, v, h, d)
 }

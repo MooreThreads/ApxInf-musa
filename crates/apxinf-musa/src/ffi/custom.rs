@@ -14,6 +14,15 @@ use std::ffi::c_void;
 use super::musa::musaError_t;
 
 extern "C" {
+    pub fn apxinf_musa_qkv_post_bf16(query: *const c_void, key: *const c_void, value: *const c_void,
+        query_weight: *const c_void, key_weight: *const c_void, cosine: *const c_void, sine: *const c_void,
+        query_out: *mut c_void, key_out: *mut c_void, value_out: *mut c_void, tokens: i32, width: i32,
+        stride: i32, pairs: i32, eps: f32, prefix: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_kv_prefix_bf16(key: *const c_void, value: *const c_void, key_out: *mut c_void,
+        value_out: *mut c_void, heads: i32, prefix: i32, total: i32, depth: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_block_epilogue(mode: i32, input: *const c_void, aux: *const c_void,
+        third: *const c_void, fourth: *const c_void, output: *mut c_void, rows: i32,
+        cols: i32, aux_extent: i32, eps: f32, stream: *mut c_void) -> musaError_t;
     #[cfg(apxinf_musa_mutlass_fmha)]
     pub fn apxinf_musa_mp31_attention_prepare() -> musaError_t;
     #[cfg(apxinf_musa_mutlass_fmha)]
@@ -135,6 +144,9 @@ extern "C" {
     pub fn apxinf_musa_mublas_release_stream(stream: *mut c_void);
     pub fn apxinf_musa_mudnn_release_stream(stream: *mut c_void);
 
+    pub fn apxinf_musa_mudnn_greedy(input: *const c_void, n: i32, kind: i32,
+        host_index: *mut i32, stream: *mut c_void) -> i32;
+
     /// Exact MP22 BF16 GEMV over row-major `[1, K] @ [K, N]`.
     pub fn apxinf_musa_bf16_gemv(
         activation: *const c_void,
@@ -157,6 +169,21 @@ extern "C" {
         n: i32,
         k: i32,
         stream: *mut c_void,
+    ) -> i32;
+    pub fn apxinf_musa_mudnn_bf16_gemm_bias_residual(
+        a: *const c_void, w: *const c_void, y: *mut c_void, bias: *const c_void,
+        residual: *const c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
+    ) -> i32;
+    pub fn apxinf_musa_mudnn_try_bf16_gemm_bias(
+        a: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        bias: *const c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+        fused: *mut bool,
     ) -> i32;
     /// muDNN FP8 GEMM: E4M3 x E4M3 with a BF16 result and one f32 `alpha`.
     ///
@@ -284,16 +311,6 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
-    pub fn apxinf_musa_mudnn_concat_rows_bf16(
-        first: *const c_void,
-        second: *const c_void,
-        output: *mut c_void,
-        first_rows: i32,
-        second_rows: i32,
-        cols: i32,
-        stream: *mut c_void,
-    ) -> i32;
-
     pub fn apxinf_musa_mudnn_permute_bf16(
         input: *const c_void,
         output: *mut c_void,
@@ -329,9 +346,9 @@ extern "C" {
         causal: bool,
         stream: *mut c_void,
     ) -> i32;
-    /// muDNN math SDPA with a contiguous boolean mask `[Tq,Tk]`. Q/K/V and
-    /// output are physically contiguous `[B,T,H,D]` BF16 tensors.
-    pub fn apxinf_musa_mudnn_masked_math_attention_bf16(
+    /// muDNN SDPA with a contiguous boolean mask `[Tq,Tk]`. Q/K/V and
+    /// output are physically contiguous `[B,H,T,D]` BF16 tensors.
+    pub fn apxinf_musa_mudnn_masked_attention_bf16(
         q: *const c_void,
         k: *const c_void,
         v: *const c_void,
@@ -342,6 +359,7 @@ extern "C" {
         query_tokens: i32,
         key_tokens: i32,
         dim: i32,
+        flash: bool,
         stream: *mut c_void,
     ) -> i32;
     /// Noncausal BF16 flash attention over a physical `[B,T,3,H,D]` QKV
@@ -1231,4 +1249,12 @@ pub fn check_mudnn(status: i32, operation: impl FnOnce() -> String) -> Result<()
     crate::ffi::check_status(status, || {
         format!("{}: {}", operation(), mudnn_detail(status))
     })
+}
+
+#[cfg(apxinf_musa_available)]
+extern "C" {
+    pub fn apxinf_musa_mudnn_vision_rope(
+        input: *const c_void, output: *mut c_void, angles: *const c_void,
+        tokens: i32, heads: i32, dim: i32, stream: *mut c_void,
+    ) -> i32;
 }

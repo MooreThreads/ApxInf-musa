@@ -21,6 +21,7 @@ thread_local! {
 #[derive(Debug)]
 pub struct MusaStream {
     handle: AtomicPtr<c_void>,
+    device: usize,
 }
 
 // SAFETY: a MUSA stream handle is an opaque driver object; the runtime
@@ -40,9 +41,16 @@ impl MusaStream {
     }
 
     pub fn new() -> Result<Self> {
+        let mut device = 0;
+        unsafe { ffi::check_runtime(ffi::musa::musaGetDevice(&mut device)) }.map_err(Error::Other)?;
         Ok(Self {
             handle: AtomicPtr::new(Self::create()?),
+            device: device as usize,
         })
+    }
+
+    pub(crate) fn device(&self) -> usize {
+        self.device
     }
 
     /// Bind operations using this stream object to `stream` on this thread.
@@ -51,6 +59,7 @@ impl MusaStream {
     /// warm and record on a dedicated capture stream without replacing the
     /// context's normal replay stream or changing any eager caller.
     pub(crate) fn with_override<T>(&self, stream: &Self, operation: impl FnOnce() -> T) -> T {
+        assert_eq!(self.device, stream.device);
         struct Restore(usize, Option<*mut c_void>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -114,6 +123,7 @@ impl MusaStream {
     /// this synchronised before it opened, so the retired stream never executed
     /// the record it was building.
     pub fn replace(&self) -> Result<()> {
+        crate::context::set_device(self.device)?;
         let fresh = Self::create()?;
         self.release(self.handle.swap(fresh, Ordering::AcqRel));
         // What the failed end left in the slot, and whatever the destroy added,

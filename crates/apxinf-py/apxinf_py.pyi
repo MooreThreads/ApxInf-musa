@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Literal, overload
 
 import numpy as np
 import numpy.typing as npt
@@ -36,6 +37,29 @@ class ModelRunner:
     """A loaded VLA model handle exposing its bare-model inference contract."""
 
     @staticmethod
+    @overload
+    def load(
+        model: Literal["fastwam"],
+        path: str,
+        device: str = ...,
+        precision: str = ...,
+        calibration: str | os.PathLike[str] | None = ...,
+        tactics: str | None = ...,
+        autotune: bool = ...,
+        config_json: str | None = ...,
+        action_horizon: int | None = ...,
+        num_views: int | None = ...,
+        num_flow_steps: int | None = ...,
+        flow_start_time: float | None = ...,
+        sampling_seed: int = ...,
+        assets: dict[str, str] | None = ...,
+        model_variant: str | None = ...,
+        weight_layout_budget_bytes: int | None = ...,
+        execution: str | None = ...,
+    ) -> "FastWamRunner": ...
+
+    @staticmethod
+    @overload
     def load(
         model: str,
         path: str,
@@ -54,7 +78,7 @@ class ModelRunner:
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
-    ) -> "ModelRunner":
+    ) -> "ModelRunner | FastWamRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
         ``device`` selects a compiled backend: ``cuda:N`` (default), ``hip:N``,
@@ -175,28 +199,6 @@ class ModelRunner:
         """Private L0 path used by model-specific policies and parity tests."""
         ...
 
-    def _infer_fastwam_preprocessed(
-        self,
-        input_image: npt.NDArray[np.float32],
-        context: npt.NDArray[np.float32],
-        context_mask: npt.NDArray[np.uint8],
-        proprio: npt.NDArray[np.float32],
-        action_noise: npt.NDArray[np.float32],
-        video_noise: npt.NDArray[np.float32] | None = ...,
-    ) -> dict[str, object]: ...
-
-    def prepare_fastwam_preprocessed(
-        self,
-        input_image: npt.NDArray[np.float32],
-        context: npt.NDArray[np.float32],
-        context_mask: npt.NDArray[np.uint8],
-        proprio: npt.NDArray[np.float32],
-        action_noise: npt.NDArray[np.float32],
-        video_noise: npt.NDArray[np.float32] | None = ...,
-    ) -> None: ...
-
-    def _infer_fastwam_prepared(self) -> dict[str, object]: ...
-
     def infer_rgb(
         self,
         rgb_u8: npt.NDArray[np.uint8],
@@ -248,10 +250,39 @@ class ModelRunner:
     def max_token_len(self) -> int: ...
     @property
     def accepts_rgb_u8(self) -> bool: ...
+
+class FastWamRunner:
+    """Available in MUSA wheels only."""
     @property
-    def fastwam_mode(self) -> str | None: ...
+    def fastwam_mode(self) -> str: ...
+    @property
+    def optimizations(self) -> dict[str, bool]: ...
+    @property
+    def model_variant(self) -> str: ...
     @property
     def execution_mode(self) -> str: ...
+
+    def _infer_fastwam_preprocessed(
+        self,
+        input_image: npt.NDArray[np.float32],
+        context: npt.NDArray[np.float32],
+        context_mask: npt.NDArray[np.uint8],
+        proprio: npt.NDArray[np.float32],
+        action_noise: npt.NDArray[np.float32],
+        video_noise: npt.NDArray[np.float32] | None = ...,
+    ) -> dict[str, object]: ...
+
+    def prepare_fastwam_preprocessed(
+        self,
+        input_image: npt.NDArray[np.float32],
+        context: npt.NDArray[np.float32],
+        context_mask: npt.NDArray[np.uint8],
+        proprio: npt.NDArray[np.float32],
+        action_noise: npt.NDArray[np.float32],
+        video_noise: npt.NDArray[np.float32] | None = ...,
+    ) -> None: ...
+
+    def _infer_fastwam_prepared(self) -> dict[str, object]: ...
 
 class DecisionRunner:
     """A loaded decision model handle for encoded-prompt or schema requests."""

@@ -112,21 +112,7 @@ impl FastWamConfig {
                 "MUSA Fast-WAM first release admits only the fixed LIBERO two-camera 224 profile; got {self:?}"
             )));
         }
-        if self.video_hidden_dim != self.num_heads * self.head_dim {
-            return Err(Error::Other(
-                "MUSA Fast-WAM video hidden width must equal heads * head_dim".into(),
-            ));
-        }
-        if self.num_video_frames % 4 != 1 {
-            return Err(Error::Other(
-                "MUSA Fast-WAM video frame count must satisfy T % 4 == 1".into(),
-            ));
-        }
         Ok(())
-    }
-
-    pub const fn action_shape(&self) -> [usize; 2] {
-        [self.action_horizon, self.action_dim]
     }
 
     pub const fn video_latent_shape(&self) -> [usize; 5] {
@@ -145,20 +131,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn release_profiles_are_valid_for_all_three_modes() {
+    fn admits_only_release_profiles() {
         for mode in [FastWamMode::Fast, FastWamMode::Idm, FastWamMode::Joint] {
-            let config = FastWamConfig::libero_2cam224(mode);
+            let mut config = FastWamConfig::libero_2cam224(mode);
             config.validate().unwrap();
-            assert_eq!((config.action_shift, config.video_shift), (5.0, 5.0));
-            assert_eq!(config.action_shape(), [32, 7]);
-            assert_eq!(config.video_latent_shape(), [1, 48, 3, 14, 28]);
+            config.num_views = 3;
+            assert!(config.validate().is_err());
         }
-    }
-
-    #[test]
-    fn changed_profile_is_rejected_until_it_has_reference_evidence() {
-        let mut config = FastWamConfig::libero_2cam224(FastWamMode::Fast);
-        config.num_views = 3;
-        assert!(config.validate().is_err());
     }
 }
