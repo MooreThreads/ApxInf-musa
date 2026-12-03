@@ -28,8 +28,8 @@ mod tilelang;
 pub use assembly::{prepare_bf16_nn_weight, prepare_bf16_nt_weight};
 
 pub use bf16::{
-    gemm_bf16 as bf16, gemm_bf16_geglu_fused as bf16_geglu_fused, gemm_bf16_into,
-    gemm_bf16_into_with,
+    gemm_bf16 as bf16, gemm_bf16_bias, gemm_bf16_geglu_fused as bf16_geglu_fused, gemm_bf16_into,
+    gemm_bf16_into_with, mudnn_bf16_bias_residual,
 };
 pub use fp8::{gemm_fp8_bias_into, gemm_fp8_bias_residual_into, gemm_fp8_into};
 pub use mp31_fp8::prepare_fp8_weight;

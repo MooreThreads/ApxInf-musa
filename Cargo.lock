@@ -175,9 +175,7 @@ version = "0.1.0"
 dependencies = [
  "apxinf-core",
  "apxinf-model",
- "apxinf-musa",
  "apxinf-tokenizer",
- "half",
  "numpy",
  "pyo3",
 ]

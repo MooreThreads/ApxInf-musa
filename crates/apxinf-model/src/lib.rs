@@ -30,6 +30,8 @@ pub mod profiling;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
 pub mod qwen3vl;
+#[cfg(feature = "musa")]
+pub mod musa_qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
 #[cfg(feature = "cuda")]
@@ -67,6 +69,6 @@ pub use qwen_drive::QwenDriveModelRunner;
 pub use registry::{get, list, register};
 pub use vla::{
     Action, ExecutionMode, ExecutionPolicy, ImageLayout, InferenceSpec, InitialLatent, Observation,
-    InferenceOutputs, PreparationStatus, PreparedInference, VisionObservation, VlaContract,
-    VlaMetadata, VlaRequest, VlaRuntime,
+    PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
+    VlaRuntime,
 };

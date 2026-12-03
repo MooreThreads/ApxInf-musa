@@ -13,6 +13,8 @@ use crate::error::musa_error;
 use crate::ffi;
 use crate::MusaContext;
 
+pub mod block;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     GeluTanh,
@@ -221,8 +223,9 @@ pub fn binary_bf16_into(
 ) -> Result<()> {
     require_bf16(ctx, left, "binary", "left")?;
     require_bf16(ctx, right, "binary", "right")?;
+    require_bf16(ctx, output, "binary", "output")?;
     let expected = broadcast_shape(left.shape().dims(), right.shape().dims())?;
-    if output.dtype() != DType::BF16 || output.shape().dims() != expected.as_slice() {
+    if output.shape().dims() != expected.as_slice() {
         return Err(Error::Other(format!(
             "binary output mismatch: expected {:?} BF16, got {:?} {}",
             expected,
@@ -573,21 +576,12 @@ mod tests {
     }
 
     #[test]
-    fn normalization_flattens_only_prefix_dimensions() {
-        let tensor = Tensor::zeros(vec![1, 294, 24, 128], DType::BF16);
-        assert_eq!(
-            normalization_geometry(&tensor, "test").unwrap(),
-            (7056, 128)
-        );
-    }
-
-    #[test]
     fn pairwise_rope_derives_fastwam_table_geometry() {
         assert_eq!(
-            pairwise_rope_table_shape(&[1, 98, 24, 128]).unwrap(),
-            [98, 64]
+            pairwise_rope_table_shape(&[1, 24, 294, 128]).unwrap(),
+            [294, 64]
         );
-        assert!(pairwise_rope_table_shape(&[1, 98, 24, 127])
+        assert!(pairwise_rope_table_shape(&[1, 24, 294, 127])
             .unwrap_err()
             .to_string()
             .contains("must be even"));

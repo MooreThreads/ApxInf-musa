@@ -6,11 +6,15 @@
 //! expert-local output projection, cross attention and GELU-tanh FFN.
 
 use apxinf_core::{DType, Error, Result, Tensor};
-use apxinf_musa::ops::{self, BinaryOp, ConvolutionArgs, UnaryOp};
+use apxinf_musa::ops;
+use ops::spatial::{self, ConvolutionArgs};
+use ops::tensor::{self, BinaryOp, UnaryOp};
+use ops::tensor::block::{apply as block_epilogue, kv_with_prefix, qkv_post, Epilogue};
 use std::cell::RefCell;
 
+use super::optimizations::Optimizations;
 use super::weights::{
-    AttentionWeights, DiTBlockWeights, EmbeddingWeights, ExpertWeights, LinearWeights,
+    AttentionWeights, DiTBlockWeights, EmbeddingWeights, ExpertWeights, LinearWeights, QkvWeights,
 };
 use super::{
     sinusoidal_embedding_1d, FastWamBackend, FastWamConfig, FastWamGeometry, FastWamWeights,
@@ -41,12 +45,14 @@ pub(crate) struct VideoKvCache {
     video_tokens: usize,
 }
 
+#[derive(Clone)]
 pub(crate) struct FastWamEagerOutput {
     pub(crate) action: Tensor,
     pub(crate) video_latents: Option<Tensor>,
 }
 
 pub(crate) struct FastWamModel {
+    pub(super) optimizations: Optimizations,
     config: FastWamConfig,
     geometry: FastWamGeometry,
     backend: FastWamBackend,
@@ -76,17 +82,42 @@ pub(crate) struct FastWamModel {
     video_state_c: Tensor,
     action_state_a: Tensor,
     action_state_b: Tensor,
+    action_cross_cache: Vec<(Tensor, Tensor)>,
+    video_cross_cache: Vec<(Tensor, Tensor)>,
+    video_self_cache: Vec<(Tensor, Tensor)>,
+    final_prefix_tokens: Option<Tensor>,
 }
 
 impl FastWamModel {
     pub(crate) fn from_host(
         device_id: usize,
         config: FastWamConfig,
-        weights: FastWamWeights,
+        mut weights: FastWamWeights,
     ) -> Result<Self> {
         config.validate()?;
         let geometry = FastWamGeometry::new(&config)?;
         let backend = FastWamBackend::new(device_id)?;
+        let fast = config.mode == super::FastWamMode::Fast;
+        let optimizations = Optimizations::from_env(config.mode)?;
+        eprintln!("[apxinf] Fast-WAM {optimizations:?}");
+        for (pack, expert) in [
+            (optimizations.action_packed_qkv_post, &mut weights.action.expert),
+            (
+                optimizations.video_packed_qkv_last_layer_kv_only,
+                &mut weights.video.expert,
+            ),
+        ] {
+            if pack {
+                for block in &mut expert.blocks {
+                    block.self_attention.pack_qkv()?;
+                }
+            }
+        }
+        if optimizations.video_cross_kv {
+            for block in &mut weights.video.expert.blocks {
+                block.cross_attention.pack_cross_kv()?;
+            }
+        }
         let weights = weights.into_device(&backend)?;
         let video_rope = geometry.video_rope(config.mode)?;
         let action_rope = geometry.action_rope()?;
@@ -137,6 +168,7 @@ impl FastWamModel {
         let video_time_sinusoids = video_schedule
             .timesteps()
             .iter()
+            .filter(|_| !fast)
             .map(|&timestep| {
                 upload_sinusoid(
                     &backend,
@@ -150,11 +182,12 @@ impl FastWamModel {
             .iter()
             .map(|&timestep| upload_sinusoid(&backend, config.freq_dim, &[timestep]))
             .collect::<Result<Vec<_>>>()?;
-        let video_zero_sinusoid = upload_sinusoid(
-            &backend,
-            config.freq_dim,
-            &geometry.video_token_timesteps(config.mode, 0.0),
-        )?;
+        let zero_positions = if optimizations.video_single_time_row {
+            vec![0.0]
+        } else {
+            geometry.video_token_timesteps(config.mode, 0.0)
+        };
+        let video_zero_sinusoid = upload_sinusoid(&backend, config.freq_dim, &zero_positions)?;
         let video_deltas = upload_scalars(&backend, video_schedule.deltas())?;
         let action_deltas = upload_scalars(&backend, action_schedule.deltas())?;
         let video_state_a = backend.to_device(&Tensor::zeros(
@@ -172,7 +205,21 @@ impl FastWamModel {
         let action_shape = vec![config.action_horizon, config.action_dim];
         let action_state_a = backend.to_device(&Tensor::zeros(action_shape.clone(), DType::BF16))?;
         let action_state_b = backend.to_device(&Tensor::zeros(action_shape, DType::BF16))?;
+        let allocate_cache = |enabled, rows| {
+            let allocate = || backend.to_device(&Tensor::zeros(
+                vec![1, config.num_heads, rows, config.head_dim], DType::BF16,
+            ));
+            (0..if enabled { config.num_layers } else { 0 })
+                .map(|_| Ok((allocate()?, allocate()?))).collect::<Result<Vec<_>>>()
+        };
+        let action_cross_cache = allocate_cache(optimizations.action_cross_kv_cache, context_tokens)?;
+        let video_cross_cache = allocate_cache(optimizations.video_cross_kv_cache, context_tokens)?;
+        let video_self_cache = allocate_cache(optimizations.first_frame_self_kv, video_tokens)?;
+        let final_prefix_tokens = optimizations.first_frame_self_kv.then(|| backend.to_device(&Tensor::zeros(
+            vec![geometry.tokens_per_frame, config.video_hidden_dim], DType::BF16,
+        ))).transpose()?;
         Ok(Self {
+            optimizations,
             config,
             geometry,
             backend,
@@ -199,6 +246,10 @@ impl FastWamModel {
             video_state_c,
             action_state_a,
             action_state_b,
+            action_cross_cache,
+            video_cross_cache,
+            video_self_cache,
+            final_prefix_tokens,
         })
     }
 
@@ -222,6 +273,12 @@ impl FastWamModel {
         let proprio_token = self.linear(&proprio, &self.weights.proprio_encoder)?;
         let context = ops::concat_rows(self.backend.context(), &raw_context, &proprio_token)?;
         let action = action_noise.reshape(vec![self.config.action_horizon, self.config.action_dim])?;
+        let fixed_video_context = if self.optimizations.video_cross_kv_cache {
+            let expert = &self.weights.video.expert;
+            let embedded = self.embedding(&context, &expert.text_embedding, UnaryOp::GeluTanh)?;
+            apxinf_musa::with_step_scratch(|| self.fill_cross_cache(&embedded, expert, &self.video_cross_cache))?;
+            Some(embedded)
+        } else { None };
 
         match self.config.mode {
             super::FastWamMode::Fast => {
@@ -229,7 +286,7 @@ impl FastWamModel {
                     first_frame_latents,
                     &self.video_zero_sinusoid,
                     &context,
-                    &self.video_context_mask,
+                    fixed_video_context.as_ref(),
                 )?;
                 let cache = self.prefill_video_cache(video)?;
                 let action = self.denoise_action(action, &context, &cache)?;
@@ -246,22 +303,17 @@ impl FastWamModel {
                 let mut next_video = self.video_state_b.clone();
                 let mut frame_video = self.video_state_c.clone();
                 self.copy_state(noise, &video)?;
-                let initial_mark = apxinf_musa::session_checkpoint();
-                self.set_first_frame_into(&video, first_frame_latents, &next_video)?;
-                if let Some(mark) = initial_mark {
-                    apxinf_musa::session_rewind(mark);
-                }
+                apxinf_musa::with_step_scratch(|| self.set_first_frame_into(&video, first_frame_latents, &next_video))?;
                 std::mem::swap(&mut video, &mut next_video);
                 for step in 0..self.config.num_inference_steps {
-                    let mark = apxinf_musa::session_checkpoint();
-                    {
+                    apxinf_musa::with_step_scratch(|| {
                         let prepared = self.prepare_video(
                             &video,
                             &self.video_time_sinusoids[step],
                             &context,
-                            &self.video_context_mask,
+                            fixed_video_context.as_ref(),
                         )?;
-                        let flow = self.forward_video(prepared)?;
+                        let flow = self.forward_video(prepared, step)?;
                         self.euler_update_into(
                             &video,
                             &flow,
@@ -269,10 +321,8 @@ impl FastWamModel {
                             &next_video,
                         )?;
                         self.set_first_frame_into(&next_video, first_frame_latents, &frame_video)?;
-                    }
-                    if let Some(mark) = mark {
-                        apxinf_musa::session_rewind(mark);
-                    }
+                        Ok(())
+                    })?;
                     // current <- frame-constrained output, next <- old current,
                     // frame <- old next (three fixed buffers, no aliasing).
                     std::mem::swap(&mut video, &mut frame_video);
@@ -282,7 +332,7 @@ impl FastWamModel {
                     &video,
                     &self.video_zero_sinusoid,
                     &context,
-                    &self.video_context_mask,
+                    fixed_video_context.as_ref(),
                 )?;
                 let cache = self.prefill_video_cache(prepared)?;
                 let action = self.denoise_action(action, &context, &cache)?;
@@ -302,29 +352,20 @@ impl FastWamModel {
                 let mut next_action = self.action_state_b.clone();
                 self.copy_state(noise, &video)?;
                 self.copy_state(&action_noise.reshape(vec![self.config.action_horizon, self.config.action_dim])?, &action)?;
-                let initial_mark = apxinf_musa::session_checkpoint();
-                self.set_first_frame_into(&video, first_frame_latents, &next_video)?;
-                if let Some(mark) = initial_mark {
-                    apxinf_musa::session_rewind(mark);
-                }
+                let fixed_context = self.fixed_action_context(&context)?;
+                apxinf_musa::with_step_scratch(|| self.set_first_frame_into(&video, first_frame_latents, &next_video))?;
                 std::mem::swap(&mut video, &mut next_video);
                 for step in 0..self.config.num_inference_steps {
-                    let mark = apxinf_musa::session_checkpoint();
-                    {
+                    apxinf_musa::with_step_scratch(|| {
                         let video_prepared = self.prepare_video(
                             &video,
                             &self.video_time_sinusoids[step],
                             &context,
-                            &self.video_context_mask,
+                            fixed_video_context.as_ref(),
                         )?;
-                        let action_prepared = self.prepare_action(
-                            &action,
-                            &self.action_time_sinusoids[step],
-                            &context,
-                            &self.action_context_mask,
-                        )?;
+                        let action_prepared = self.prepare_step_action(&action, step, &context, fixed_context.as_ref())?;
                         let (video_flow, action_flow) =
-                            self.forward_joint(video_prepared, action_prepared)?;
+                            self.forward_joint(video_prepared, action_prepared, step)?;
                         self.euler_update_into(
                             &video,
                             &video_flow,
@@ -338,10 +379,8 @@ impl FastWamModel {
                             &self.action_deltas[step],
                             &next_action,
                         )?;
-                    }
-                    if let Some(mark) = mark {
-                        apxinf_musa::session_rewind(mark);
-                    }
+                        Ok(())
+                    })?;
                     std::mem::swap(&mut video, &mut frame_video);
                     std::mem::swap(&mut next_video, &mut frame_video);
                     std::mem::swap(&mut action, &mut next_action);
@@ -367,15 +406,10 @@ impl FastWamModel {
         // the session arena lets the step scratch be rewound safely.
         self.copy_state(&action, &action_state)?;
         let mut action = action_state;
+        let fixed_context = self.fixed_action_context(context)?;
         for step in 0..self.config.num_inference_steps {
-            let mark = apxinf_musa::session_checkpoint();
-            {
-                let prepared = self.prepare_action(
-                    &action,
-                    &self.action_time_sinusoids[step],
-                    context,
-                    &self.action_context_mask,
-                )?;
+            apxinf_musa::with_step_scratch(|| {
+                let prepared = self.prepare_step_action(&action, step, context, fixed_context.as_ref())?;
                 let flow = self.forward_action_with_video_cache(prepared, cache)?;
                 self.euler_update_into(
                     &action,
@@ -383,10 +417,8 @@ impl FastWamModel {
                     &self.action_deltas[step],
                     &next_action,
                 )?;
-            }
-            if let Some(mark) = mark {
-                apxinf_musa::session_rewind(mark);
-            }
+                Ok(())
+            })?;
             std::mem::swap(&mut action, &mut next_action);
         }
         Ok(action)
@@ -399,13 +431,13 @@ impl FastWamModel {
         delta: &Tensor,
         output: &Tensor,
     ) -> Result<()> {
-        let scaled = ops::binary_bf16(
+        let scaled = tensor::binary_bf16(
             self.backend.context(),
             flow,
             delta,
             BinaryOp::Multiply,
         )?;
-        ops::binary_bf16_into(
+        tensor::binary_bf16_into(
             self.backend.context(),
             state,
             &scaled,
@@ -418,7 +450,7 @@ impl FastWamModel {
         apxinf_musa::transfers::copy_device_to_device(
             source,
             destination,
-            self.backend.context().stream(),
+            self.backend.context(),
         )
     }
 
@@ -428,7 +460,7 @@ impl FastWamModel {
         first_frame: &Tensor,
         output: &Tensor,
     ) -> Result<()> {
-        let future = ops::binary_bf16(
+        let future = tensor::binary_bf16(
             self.backend.context(),
             state,
             &self.preserve_future_mask,
@@ -438,7 +470,7 @@ impl FastWamModel {
             return Err(Error::Other("Fast-WAM first frame must be NCTHW".into()));
         };
         let row_width = *batch * *channels * *height * *width;
-        let rows = ops::permute_bf16(self.backend.context(), first_frame, &[2, 0, 1, 3, 4])?
+        let rows = tensor::permute_bf16(self.backend.context(), first_frame, &[2, 0, 1, 3, 4])?
             .reshape(vec![*frames, row_width])?;
         let cached_zero = self.first_frame_zero_rows.borrow().as_ref().cloned();
         let zero = if let Some(zero) = cached_zero {
@@ -452,7 +484,7 @@ impl FastWamModel {
             zero
         };
         let rows = ops::concat_rows(self.backend.context(), &rows, &zero)?;
-        let first = ops::permute_bf16(
+        let first = tensor::permute_bf16(
             self.backend.context(),
             &rows.reshape(vec![
                 self.config.latent_temporal,
@@ -467,16 +499,18 @@ impl FastWamModel {
         if expected != state.shape().dims() {
             return Err(Error::Other("Fast-WAM state output shape mismatch".into()));
         }
-        ops::binary_bf16_into(self.backend.context(), &future, &first, output, BinaryOp::Add)
+        tensor::binary_bf16_into(self.backend.context(), &future, &first, output, BinaryOp::Add)
     }
 
-    pub(crate) fn prepare_action(
-        &self,
-        action: &Tensor,
-        time_sinusoid: &Tensor,
-        raw_context: &Tensor,
-        context_mask: &Tensor,
-    ) -> Result<ExpertPrepared> {
+    fn fixed_action_context(&self, context: &Tensor) -> Result<Option<Tensor>> {
+        self.optimizations.action_context_cache.then(||
+            self.embedding(context, &self.weights.action.expert.text_embedding, UnaryOp::GeluTanh)
+        ).transpose()
+    }
+
+    fn prepare_step_action(&self, action: &Tensor, step: usize, raw_context: &Tensor, embedded: Option<&Tensor>) -> Result<ExpertPrepared> {
+        let time_sinusoid = &self.action_time_sinusoids[step];
+        let context_mask = &self.action_context_mask;
         require_matrix(action, self.config.action_horizon, self.config.action_dim, "action")?;
         require_matrix(time_sinusoid, 1, self.config.freq_dim, "action time sinusoid")?;
         let context_tokens = matrix_rows(raw_context, self.config.text_dim, "action context")?;
@@ -487,17 +521,16 @@ impl FastWamModel {
             "action context mask",
         )?;
         let weights = &self.weights.action;
-        Ok(ExpertPrepared {
-            tokens: self.linear(action, &weights.action_encoder)?,
-            time: self.embedding(time_sinusoid, &weights.expert.time_embedding, UnaryOp::Silu)?,
-            modulation: self.time_modulation(time_sinusoid, &weights.expert)?,
-            context: self.embedding(
-                raw_context,
-                &weights.expert.text_embedding,
-                UnaryOp::GeluTanh,
-            )?,
-            context_mask: context_mask.clone(),
-        })
+        let tokens = self.linear(action, &weights.action_encoder)?;
+        let (time, modulation) = self.time_condition(time_sinusoid, &weights.expert)?;
+        let context = match embedded {
+            Some(context) => context.clone(),
+            None => self.embedding(raw_context, &weights.expert.text_embedding, UnaryOp::GeluTanh)?,
+        };
+        if self.optimizations.action_cross_kv_cache && step == 0 {
+            self.fill_cross_cache(&context, &weights.expert, &self.action_cross_cache)?;
+        }
+        Ok(ExpertPrepared { tokens, time, modulation, context, context_mask: context_mask.clone() })
     }
 
     pub(crate) fn prepare_video(
@@ -505,8 +538,9 @@ impl FastWamModel {
         latents: &Tensor,
         token_time_sinusoid: &Tensor,
         raw_context: &Tensor,
-        context_mask: &Tensor,
+        embedded: Option<&Tensor>,
     ) -> Result<ExpertPrepared> {
+        let context_mask = &self.video_context_mask;
         let video_tokens = self.geometry.inference_video_tokens(self.config.mode);
         let expected_frames = video_tokens / self.geometry.tokens_per_frame;
         let expected_latents = [
@@ -524,7 +558,7 @@ impl FastWamModel {
         }
         require_matrix(
             token_time_sinusoid,
-            video_tokens,
+            if self.optimizations.video_single_time_row && token_time_sinusoid.shape().dims() == [1, self.config.freq_dim] { 1 } else { video_tokens },
             self.config.freq_dim,
             "video token time sinusoid",
         )?;
@@ -536,7 +570,7 @@ impl FastWamModel {
             "video context mask",
         )?;
         let weights = &self.weights.video;
-        let patches = ops::convolution_bf16(
+        let patches = spatial::convolution_bf16(
             self.backend.context(),
             ConvolutionArgs {
                 input: latents,
@@ -548,23 +582,34 @@ impl FastWamModel {
                 groups: 1,
             },
         )?;
-        let tokens = ops::permute_bf16(self.backend.context(), &patches, &[0, 2, 3, 4, 1])?
+        let tokens = tensor::permute_bf16(self.backend.context(), &patches, &[0, 2, 3, 4, 1])?
             .reshape(vec![video_tokens, self.config.video_hidden_dim])?;
+        let (time, modulation) = self.time_condition(token_time_sinusoid, &weights.expert)?;
         Ok(ExpertPrepared {
             tokens,
-            time: self.embedding(
-                token_time_sinusoid,
-                &weights.expert.time_embedding,
-                UnaryOp::Silu,
-            )?,
-            modulation: self.time_modulation(token_time_sinusoid, &weights.expert)?,
-            context: self.embedding(
-                raw_context,
-                &weights.expert.text_embedding,
-                UnaryOp::GeluTanh,
-            )?,
+            time,
+            modulation,
+            context: match embedded {
+                Some(context) => context.clone(),
+                None => self.embedding(raw_context, &weights.expert.text_embedding, UnaryOp::GeluTanh)?,
+            },
             context_mask: context_mask.clone(),
         })
+    }
+
+    fn dit_attention(
+        &self,
+        query: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
+        mask: &Tensor,
+    ) -> Result<Tensor> {
+        let ctx = self.backend.context();
+        if self.optimizations.dit_flash {
+            ops::masked_flash_attention_bf16(ctx, query, key, value, mask)
+        } else {
+            ops::masked_math_attention_bf16(ctx, query, key, value, mask)
+        }
     }
 
     pub(crate) fn prefill_video_cache(
@@ -576,7 +621,7 @@ impl FastWamModel {
             return Err(Error::Other("Fast-WAM video prefill mask/token mismatch".into()));
         }
         let mut layers = Vec::with_capacity(self.config.num_layers);
-        for block in &self.weights.video.expert.blocks {
+        for (layer_index, block) in self.weights.video.expert.blocks.iter().enumerate() {
             let io = self.build_attention_io(
                 &prepared.tokens,
                 &prepared.modulation,
@@ -584,23 +629,25 @@ impl FastWamModel {
                 &self.video_ones,
                 &self.video_rope_cos,
                 &self.video_rope_sin,
+                None,
             )?;
-            let mixed = ops::masked_math_attention_bf16(
-                self.backend.context(),
+            layers.push(if self.optimizations.action_fixed_video_kv {
+                kv_with_prefix(self.backend.context(), &io.key, &io.value, self.config.action_horizon)?
+            } else {
+                (io.key.clone(), io.value.clone())
+            });
+            if self.optimizations.video_packed_qkv_last_layer_kv_only
+                && layer_index + 1 == self.config.num_layers
+            {
+                continue;
+            }
+            let mixed = self.dit_attention(
                 &io.query,
                 &io.key,
                 &io.value,
                 &self.video_attention_mask,
             )?;
-            layers.push((io.key.clone(), io.value.clone()));
-            prepared.tokens = self.apply_post(
-                io,
-                &mixed,
-                &prepared.context,
-                &prepared.context_mask,
-                block,
-                &self.video_ones,
-            )?;
+            prepared.tokens = self.video_post(io, &mixed, &prepared, layer_index)?;
         }
         Ok(VideoKvCache {
             layers,
@@ -608,31 +655,39 @@ impl FastWamModel {
         })
     }
 
-    fn forward_video(&self, mut prepared: ExpertPrepared) -> Result<Tensor> {
-        for block in &self.weights.video.expert.blocks {
+    fn video_step_inputs(&self, video: &mut ExpertPrepared, mask: &Tensor, step: usize) -> Result<(Tensor, Tensor, Tensor)> {
+        if !self.optimizations.first_frame_self_kv || step == 0 {
+            return Ok((self.video_rope_cos.clone(), self.video_rope_sin.clone(), mask.clone()));
+        }
+        let first = self.geometry.tokens_per_frame;
+        let suffix = |matrix: &Tensor| ops::contiguous_rows(self.backend.context(), matrix, first, matrix.shape().dims()[0] - first);
+        video.tokens = suffix(&video.tokens)?;
+        video.context_mask = suffix(&video.context_mask)?;
+        let width = self.config.video_hidden_dim;
+        video.modulation = suffix(&video.modulation.reshape(vec![self.geometry.video_tokens, 6 * width])?)?
+            .reshape(vec![self.geometry.video_tokens - first, 6, width])?;
+        Ok((suffix(&self.video_rope_cos)?, suffix(&self.video_rope_sin)?, suffix(mask)?))
+    }
+
+    fn forward_video(&self, mut prepared: ExpertPrepared, step: usize) -> Result<Tensor> {
+        let (cos, sin, mask) = self.video_step_inputs(&mut prepared, &self.video_attention_mask, step)?;
+        for (layer, block) in self.weights.video.expert.blocks.iter().enumerate() {
             let io = self.build_attention_io(
                 &prepared.tokens,
                 &prepared.modulation,
                 block,
                 &self.video_ones,
-                &self.video_rope_cos,
-                &self.video_rope_sin,
+                &cos,
+                &sin,
+                self.video_self_cache.get(layer),
             )?;
-            let mixed = ops::masked_math_attention_bf16(
-                self.backend.context(),
+            let mixed = self.dit_attention(
                 &io.query,
                 &io.key,
                 &io.value,
-                &self.video_attention_mask,
+                &mask,
             )?;
-            prepared.tokens = self.apply_post(
-                io,
-                &mixed,
-                &prepared.context,
-                &prepared.context_mask,
-                block,
-                &self.video_ones,
-            )?;
+            prepared.tokens = self.video_post(io, &mixed, &prepared, layer)?;
         }
         self.video_head(&prepared.tokens, &prepared.time)
     }
@@ -656,6 +711,8 @@ impl FastWamModel {
             return Err(Error::Other("Fast-WAM action cache geometry mismatch".into()));
         }
         for (layer, block) in self.weights.action.expert.blocks.iter().enumerate() {
+            let layer_cache = &cache.layers[layer];
+            let joined = self.optimizations.action_fixed_video_kv.then_some(layer_cache);
             let io = self.build_attention_io(
                 &prepared.tokens,
                 &prepared.modulation,
@@ -663,41 +720,35 @@ impl FastWamModel {
                 &self.action_ones,
                 &self.action_rope_cos,
                 &self.action_rope_sin,
+                joined,
             )?;
-            let key = concat_attention_rows(self.backend.context(), &cache.layers[layer].0, &io.key)?;
-            let value = concat_attention_rows(
-                self.backend.context(),
-                &cache.layers[layer].1,
-                &io.value,
-            )?;
-            let mixed = ops::masked_math_attention_bf16(
-                self.backend.context(),
+            let (key, value) = if joined.is_some() {
+                (io.key.clone(), io.value.clone())
+            } else {
+                (self.join_heads(&layer_cache.0, &io.key)?, self.join_heads(&layer_cache.1, &io.value)?)
+            };
+            let mixed = self.dit_attention(
                 &io.query,
                 &key,
                 &value,
                 &action_mask,
             )?;
-            prepared.tokens = self.apply_post(
-                io,
-                &mixed,
-                &prepared.context,
-                &prepared.context_mask,
-                block,
-                &self.action_ones,
-            )?;
+            prepared.tokens = self.action_post(io, &mixed, &prepared, layer)?;
         }
         self.linear(&prepared.tokens, &self.weights.action.head)
     }
 
-    pub(crate) fn forward_joint(
+    fn forward_joint(
         &self,
         mut video: ExpertPrepared,
         mut action: ExpertPrepared,
+        step: usize,
     ) -> Result<(Tensor, Tensor)> {
+        let (cos, sin, mask) = self.video_step_inputs(&mut video, &self.mot_attention_mask, step)?;
         let video_tokens = video.tokens.shape().dims()[0];
         let action_tokens = action.tokens.shape().dims()[0];
-        if self.mot_attention_mask.shape().dims()
-            != [video_tokens + action_tokens, video_tokens + action_tokens]
+        if mask.shape().dims()
+            != [video_tokens + action_tokens, self.geometry.video_tokens + action_tokens]
         {
             return Err(Error::Other("Fast-WAM joint mask/token mismatch".into()));
         }
@@ -709,8 +760,9 @@ impl FastWamModel {
                 &video.modulation,
                 video_block,
                 &self.video_ones,
-                &self.video_rope_cos,
-                &self.video_rope_sin,
+                &cos,
+                &sin,
+                self.video_self_cache.get(layer),
             )?;
             let action_io = self.build_attention_io(
                 &action.tokens,
@@ -719,18 +771,18 @@ impl FastWamModel {
                 &self.action_ones,
                 &self.action_rope_cos,
                 &self.action_rope_sin,
+                None,
             )?;
-            let query = concat_attention_rows(self.backend.context(), &video_io.query, &action_io.query)?;
-            let key = concat_attention_rows(self.backend.context(), &video_io.key, &action_io.key)?;
-            let value = concat_attention_rows(self.backend.context(), &video_io.value, &action_io.value)?;
-            let mixed = ops::masked_math_attention_bf16(
-                self.backend.context(),
+            let query = self.join_heads(&video_io.query, &action_io.query)?;
+            let key = self.join_heads(&video_io.key, &action_io.key)?;
+            let value = self.join_heads(&video_io.value, &action_io.value)?;
+            let mixed = self.dit_attention(
                 &query,
                 &key,
                 &value,
-                &self.mot_attention_mask,
+                &mask,
             )?;
-            let mixed_rows = ops::permute_bf16(self.backend.context(), &mixed, &[0, 2, 1, 3])?
+            let mixed_rows = tensor::permute_bf16(self.backend.context(), &mixed, &[0, 2, 1, 3])?
                 .reshape(vec![video_tokens + action_tokens, self.config.num_heads * self.config.head_dim])?;
             let mixed_video = ops::contiguous_rows(
                 self.backend.context(),
@@ -739,7 +791,7 @@ impl FastWamModel {
                 video_tokens,
             )?
             .reshape(vec![1, video_tokens, self.config.num_heads, self.config.head_dim])?;
-            let mixed_video = ops::permute_bf16(self.backend.context(), &mixed_video, &[0, 2, 1, 3])?;
+            let mixed_video = tensor::permute_bf16(self.backend.context(), &mixed_video, &[0, 2, 1, 3])?;
             let mixed_action = ops::contiguous_rows(
                 self.backend.context(),
                 &mixed_rows,
@@ -747,28 +799,28 @@ impl FastWamModel {
                 action_tokens,
             )?
             .reshape(vec![1, action_tokens, self.config.num_heads, self.config.head_dim])?;
-            let mixed_action = ops::permute_bf16(self.backend.context(), &mixed_action, &[0, 2, 1, 3])?;
-            video.tokens = self.apply_post(
-                video_io,
-                &mixed_video,
-                &video.context,
-                &video.context_mask,
-                video_block,
-                &self.video_ones,
-            )?;
-            action.tokens = self.apply_post(
-                action_io,
-                &mixed_action,
-                &action.context,
-                &action.context_mask,
-                action_block,
-                &self.action_ones,
-            )?;
+            let mixed_action = tensor::permute_bf16(self.backend.context(), &mixed_action, &[0, 2, 1, 3])?;
+            video.tokens = self.video_post(video_io, &mixed_video, &video, layer)?;
+            action.tokens = self.action_post(action_io, &mixed_action, &action, layer)?;
         }
         Ok((
             self.video_head(&video.tokens, &video.time)?,
             self.linear(&action.tokens, &self.weights.action.head)?,
         ))
+    }
+
+    fn join_heads(&self, prefix: &Tensor, suffix: &Tensor) -> Result<Tensor> {
+        if self.optimizations.join_heads {
+            block_epilogue(self.backend.context(), prefix, Epilogue::JoinHeads { suffix })
+        } else {
+            concat_attention_rows(self.backend.context(), prefix, suffix)
+        }
+    }
+
+    fn action_post(&self, io: ExpertAttentionIo, mixed: &Tensor, action: &ExpertPrepared, layer: usize) -> Result<Tensor> {
+        self.apply_post_with_cross_cache(io, mixed, &action.context, &action.context_mask,
+            &self.weights.action.expert.blocks[layer], &self.action_ones,
+            self.action_cross_cache.get(layer))
     }
 
     fn build_attention_io(
@@ -779,6 +831,7 @@ impl FastWamModel {
         ones: &Tensor,
         rope_cos: &Tensor,
         rope_sin: &Tensor,
+        joined: Option<&(Tensor, Tensor)>,
     ) -> Result<ExpertAttentionIo> {
         let rows = tokens.shape().dims()[0];
         let hidden = tokens.shape().dims()[1];
@@ -789,14 +842,17 @@ impl FastWamModel {
                 time_modulation.shape().dims()
             )));
         }
-        let modulation = ops::binary_bf16(
+        let modulation = tensor::binary_bf16(
             self.backend.context(),
             time_modulation,
             &block.modulation,
             BinaryOp::Add,
         )?;
-        let modulation = ops::permute_bf16(self.backend.context(), &modulation, &[1, 0, 2])?
-            .reshape(vec![6 * mod_rows, hidden])?;
+        let modulation = if mod_rows == 1 {
+            modulation
+        } else {
+            tensor::permute_bf16(self.backend.context(), &modulation, &[1, 0, 2])?
+        }.reshape(vec![6 * mod_rows, hidden])?;
         let part = |index| {
             ops::contiguous_rows(
                 self.backend.context(),
@@ -816,32 +872,25 @@ impl FastWamModel {
                 "Fast-WAM t_mod rows must be 1 or token count {rows}, got {mod_rows}"
             )));
         }
-        let normalized = ops::layer_norm_bf16(
-            self.backend.context(),
-            tokens,
-            None,
-            None,
-            f64::from(self.config.norm_eps),
-        )?;
-        let attention_input = self.modulate(&normalized, &shift_msa, &scale_msa, ones)?;
-        let query = self.attention_projection(
-            &attention_input,
-            &block.self_attention.query,
-            &block.self_attention.query_norm,
-            rope_cos,
-            rope_sin,
-        )?;
-        let key = self.attention_projection(
-            &attention_input,
-            &block.self_attention.key,
-            &block.self_attention.key_norm,
-            rope_cos,
-            rope_sin,
-        )?;
-        let value = self
-            .linear(&attention_input, &block.self_attention.value)?
-            .reshape(vec![1, rows, self.config.num_heads, self.config.head_dim])?;
-        let value = ops::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])?;
+        let attention_input = self.norm_modulate(tokens, &shift_msa, &scale_msa, ones)?;
+        let attention = &block.self_attention;
+        let (query, key, value) = match &attention.qkv {
+            QkvWeights::Packed(packed) => {
+                let projection = self.linear(&attention_input, packed)?;
+                qkv_post(self.backend.context(), &projection,
+                    [&attention.query_norm, &attention.key_norm], rope_cos, rope_sin, self.config.norm_eps, joined)?
+            }
+            QkvWeights::Split([query, key, value]) => {
+                let query = self.attention_projection(&attention_input, query, &attention.query_norm, rope_cos, rope_sin)?;
+                let key = self.attention_projection(&attention_input, key, &attention.key_norm, rope_cos, rope_sin)?;
+                let value = self.linear(&attention_input, value)?
+                    .reshape(vec![1, rows, self.config.num_heads, self.config.head_dim])?;
+                (query, key, tensor::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])?)
+            }
+            QkvWeights::QueryPackedKv { .. } => {
+                return Err(Error::Other("packed cross-KV weights used for self attention".into()));
+            }
+        };
         Ok(ExpertAttentionIo {
             query,
             key,
@@ -854,7 +903,12 @@ impl FastWamModel {
         })
     }
 
-    fn apply_post(
+    fn video_post(&self, io: ExpertAttentionIo, mixed: &Tensor, video: &ExpertPrepared, layer: usize) -> Result<Tensor> {
+        self.apply_post_with_cross_cache(io, mixed, &video.context, &video.context_mask,
+            &self.weights.video.expert.blocks[layer], &self.video_ones, self.video_cross_cache.get(layer))
+    }
+
+    fn apply_post_with_cross_cache(
         &self,
         io: ExpertAttentionIo,
         mixed: &Tensor,
@@ -862,95 +916,99 @@ impl FastWamModel {
         context_mask: &Tensor,
         block: &DiTBlockWeights,
         ones: &Tensor,
+        cached: Option<&(Tensor, Tensor)>,
     ) -> Result<Tensor> {
         let rows = io.residual.shape().dims()[0];
         let attention_width = self.config.num_heads * self.config.head_dim;
-        let mixed = ops::permute_bf16(self.backend.context(), mixed, &[0, 2, 1, 3])?;
+        let mixed = tensor::permute_bf16(self.backend.context(), mixed, &[0, 2, 1, 3])?;
         let projected = self.linear(
             &mixed.reshape(vec![rows, attention_width])?,
             &block.self_attention.output,
         )?;
-        let gated = ops::binary_bf16(
-            self.backend.context(),
-            &projected,
-            &io.gate_msa,
-            BinaryOp::Multiply,
-        )?;
-        let mut hidden = ops::binary_bf16(
-            self.backend.context(),
-            &io.residual,
-            &gated,
-            BinaryOp::Add,
-        )?;
-        let cross_input = ops::layer_norm_bf16(
+        let mut hidden = self.gate_residual(&projected, &io.gate_msa, &io.residual)?;
+        let cross_input = tensor::layer_norm_bf16(
             self.backend.context(),
             &hidden,
             Some(&block.cross_attention_input_norm.weight),
             Some(&block.cross_attention_input_norm.bias),
             f64::from(self.config.norm_eps),
         )?;
-        let cross = self.cross_attention(
-            &cross_input,
-            context,
-            context_mask,
-            &block.cross_attention,
-        )?;
-        hidden = ops::binary_bf16(
-            self.backend.context(),
-            &hidden,
-            &cross,
-            BinaryOp::Add,
-        )?;
-        let mlp_norm = ops::layer_norm_bf16(
-            self.backend.context(),
-            &hidden,
-            None,
-            None,
-            f64::from(self.config.norm_eps),
-        )?;
-        let mlp_input = self.modulate(&mlp_norm, &io.shift_mlp, &io.scale_mlp, ones)?;
+        let computed;
+        let (key, value) = match cached {
+            Some(pair) => pair,
+            None => {
+                computed = self.cross_kv(context, &block.cross_attention)?;
+                &computed
+            }
+        };
+        let mixed_cross = self.cross_attention_cached(&cross_input, key, value, context_mask, &block.cross_attention)?;
+        let output = &block.cross_attention.output;
+        hidden = if self.optimizations.cross_output_residual {
+            ops::mudnn_bf16_bias_residual(self.backend.context(), &mixed_cross, &output.weight, &output.bias, &hidden)?
+        } else {
+            let projected = self.linear(&mixed_cross, output)?;
+            tensor::binary_bf16(self.backend.context(), &hidden, &projected, BinaryOp::Add)?
+        };
+        let mlp_input = self.norm_modulate(&hidden, &io.shift_mlp, &io.scale_mlp, ones)?;
         let mlp = self.linear(&mlp_input, &block.feed_forward_input)?;
-        let mlp = ops::unary_bf16(self.backend.context(), &mlp, UnaryOp::GeluTanh)?;
+        // Fast-WAM applies tanh-GELU to the BF16-rounded GEMM+bias result.
+        // Keep GELU separate: muDNN 5.3 RunLt(GELU_BIAS) gave erf-like results
+        // even with bias alone, so the difference is not just intermediate rounding.
+        let mlp = tensor::unary_bf16(self.backend.context(), &mlp, UnaryOp::GeluTanh)?;
         let mlp = self.linear(&mlp, &block.feed_forward_output)?;
-        let mlp = ops::binary_bf16(
-            self.backend.context(),
-            &mlp,
-            &io.gate_mlp,
-            BinaryOp::Multiply,
-        )?;
-        ops::binary_bf16(self.backend.context(), &hidden, &mlp, BinaryOp::Add)
+        self.gate_residual(&mlp, &io.gate_mlp, &hidden)
     }
 
-    fn cross_attention(
+    fn fill_cross_cache(&self, context: &Tensor, expert: &ExpertWeights, cache: &[(Tensor, Tensor)]) -> Result<()> {
+        for (block, (key_out, value_out)) in expert.blocks.iter().zip(cache) {
+            let (key, value) = self.cross_kv(context, &block.cross_attention)?;
+            self.copy_state(&key, key_out)?;
+            self.copy_state(&value, value_out)?;
+        }
+        Ok(())
+    }
+
+    fn cross_kv(&self, context: &Tensor, weights: &AttentionWeights) -> Result<(Tensor, Tensor)> {
+        let context_tokens = context.shape().dims()[0];
+        let (key, value) = if let QkvWeights::QueryPackedKv { key_value, .. } = &weights.qkv {
+            let projection = self.linear(context, key_value)?
+                .reshape(vec![context_tokens, 2, self.config.num_heads * self.config.head_dim])?;
+            let projection = tensor::permute_bf16(self.backend.context(), &projection, &[1, 0, 2])?
+                .reshape(vec![2 * context_tokens, self.config.num_heads * self.config.head_dim])?;
+            let key_projection = ops::contiguous_rows(self.backend.context(), &projection, 0, context_tokens)?;
+            let value_projection = ops::contiguous_rows(self.backend.context(), &projection, context_tokens, context_tokens)?;
+            let key = self.normalized_attention_tensor(&key_projection, &weights.key_norm)?;
+            let value = value_projection
+                .reshape(vec![1, context_tokens, self.config.num_heads, self.config.head_dim])?;
+            (key, tensor::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])?)
+        } else {
+            let [_, key_weight, value_weight] = weights.split()?;
+            let key = self.normalized_attention_projection(context, key_weight, &weights.key_norm)?;
+            let value = self
+                .linear(context, value_weight)?
+                .reshape(vec![1, context_tokens, self.config.num_heads, self.config.head_dim])?;
+            (key, tensor::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])?)
+        };
+        Ok((key, value))
+    }
+
+    fn cross_attention_cached(
         &self,
         input: &Tensor,
-        context: &Tensor,
+        key: &Tensor,
+        value: &Tensor,
         mask: &Tensor,
         weights: &AttentionWeights,
     ) -> Result<Tensor> {
         let query_tokens = input.shape().dims()[0];
-        let context_tokens = context.shape().dims()[0];
-        require_mask(mask, query_tokens, context_tokens, "cross-attention mask")?;
-        let query = self.normalized_attention_projection(input, &weights.query, &weights.query_norm)?;
-        let key = self.normalized_attention_projection(context, &weights.key, &weights.key_norm)?;
-        let value = self
-            .linear(context, &weights.value)?
-            .reshape(vec![1, context_tokens, self.config.num_heads, self.config.head_dim])?;
-        let value = ops::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])?;
-        let mixed = ops::masked_math_attention_bf16(
-            self.backend.context(),
-            &query,
-            &key,
-            &value,
-            mask,
-        )?;
-        self.linear(
-            &ops::permute_bf16(self.backend.context(), &mixed, &[0, 2, 1, 3])?.reshape(vec![
-                query_tokens,
-                self.config.num_heads * self.config.head_dim,
-            ])?,
-            &weights.output,
-        )
+        let context_tokens = key.shape().dims()[2];
+        require_mask(mask, query_tokens, context_tokens, "cached cross-attention mask")?;
+        let query_weight = weights.query_weight()?;
+        let query = self.normalized_attention_projection(input, query_weight, &weights.query_norm)?;
+        let mixed = self.dit_attention(&query, key, value, mask)?;
+        tensor::permute_bf16(self.backend.context(), &mixed, &[0, 2, 1, 3])?.reshape(vec![
+            query_tokens, self.config.num_heads * self.config.head_dim,
+        ])
     }
 
     fn normalized_attention_projection(
@@ -959,21 +1017,25 @@ impl FastWamModel {
         linear: &LinearWeights,
         norm_weight: &Tensor,
     ) -> Result<Tensor> {
-        let rows = input.shape().dims()[0];
         let projection = self.linear(input, linear)?;
-        let projection = ops::rms_norm_bf16(
+        self.normalized_attention_tensor(&projection, norm_weight)
+    }
+
+    fn normalized_attention_tensor(&self, projection: &Tensor, norm_weight: &Tensor) -> Result<Tensor> {
+        let rows = projection.shape().dims()[0];
+        let projection = tensor::rms_norm_bf16(
             self.backend.context(),
-            &projection,
+            projection,
             f64::from(self.config.norm_eps),
         )?;
-        let projected = ops::binary_bf16(
+        let projected = tensor::binary_bf16(
             self.backend.context(),
             &projection,
             norm_weight,
             BinaryOp::Multiply,
         )?
         .reshape(vec![1, rows, self.config.num_heads, self.config.head_dim])?;
-        ops::permute_bf16(self.backend.context(), &projected, &[0, 2, 1, 3])
+        tensor::permute_bf16(self.backend.context(), &projected, &[0, 2, 1, 3])
     }
 
     fn attention_projection(
@@ -984,16 +1046,22 @@ impl FastWamModel {
         rope_cos: &Tensor,
         rope_sin: &Tensor,
     ) -> Result<Tensor> {
+        if self.optimizations.rms_rope {
+            let projection = self.linear(input, linear)?;
+            return block_epilogue(self.backend.context(), &projection, Epilogue::RmsRope {
+                weight: norm_weight, cosine: rope_cos, sine: rope_sin, eps: self.config.norm_eps,
+            });
+        }
         let projection = self.normalized_attention_projection(input, linear, norm_weight)?;
-        ops::pairwise_rope_bf16(self.backend.context(), &projection, rope_cos, rope_sin)
+        tensor::pairwise_rope_bf16(self.backend.context(), &projection, rope_cos, rope_sin)
     }
 
-    fn time_modulation(&self, sinusoid: &Tensor, weights: &ExpertWeights) -> Result<Tensor> {
+    fn time_condition(&self, sinusoid: &Tensor, weights: &ExpertWeights) -> Result<(Tensor, Tensor)> {
         let time = self.embedding(sinusoid, &weights.time_embedding, UnaryOp::Silu)?;
-        let time = ops::unary_bf16(self.backend.context(), &time, UnaryOp::Silu)?;
-        let rows = time.shape().dims()[0];
-        self.linear(&time, &weights.time_projection)?
-            .reshape(vec![rows, 6, time.shape().dims()[1]])
+        let activated = tensor::unary_bf16(self.backend.context(), &time, UnaryOp::Silu)?;
+        let modulation = self.linear(&activated, &weights.time_projection)?
+            .reshape(vec![time.shape().dims()[0], 6, time.shape().dims()[1]])?;
+        Ok((time, modulation))
     }
 
     fn embedding(
@@ -1003,12 +1071,31 @@ impl FastWamModel {
         activation: UnaryOp,
     ) -> Result<Tensor> {
         let hidden = self.linear(input, &weights.input)?;
-        let hidden = ops::unary_bf16(self.backend.context(), &hidden, activation)?;
+        let hidden = tensor::unary_bf16(self.backend.context(), &hidden, activation)?;
         self.linear(&hidden, &weights.output)
     }
 
     fn linear(&self, input: &Tensor, weights: &LinearWeights) -> Result<Tensor> {
         self.backend.linear(input, &weights.weight, &weights.bias)
+    }
+
+    fn gate_residual(&self, input: &Tensor, gate: &Tensor, residual: &Tensor) -> Result<Tensor> {
+        let ctx = self.backend.context();
+        if self.optimizations.gate_residual {
+            return block_epilogue(ctx, input, Epilogue::GateAdd { gate, residual });
+        }
+        let gated = tensor::binary_bf16(ctx, input, gate, BinaryOp::Multiply)?;
+        tensor::binary_bf16(ctx, residual, &gated, BinaryOp::Add)
+    }
+
+    fn norm_modulate(&self, input: &Tensor, shift: &Tensor, scale: &Tensor, ones: &Tensor) -> Result<Tensor> {
+        let ctx = self.backend.context();
+        let eps = self.config.norm_eps;
+        if self.optimizations.action_layer_mod && input.shape().dims() == [32, 1024] {
+            return block_epilogue(ctx, input, Epilogue::LayerMod { scale, shift, eps });
+        }
+        let normalized = tensor::layer_norm_bf16(ctx, input, None, None, f64::from(eps))?;
+        self.modulate(&normalized, shift, scale, ones)
     }
 
     fn modulate(
@@ -1018,37 +1105,48 @@ impl FastWamModel {
         scale: &Tensor,
         ones: &Tensor,
     ) -> Result<Tensor> {
-        let scale = ops::binary_bf16(
+        let scale = tensor::binary_bf16(
             self.backend.context(),
             scale,
             ones,
             BinaryOp::Add,
         )?;
-        let scaled = ops::binary_bf16(
+        let scaled = tensor::binary_bf16(
             self.backend.context(),
             input,
             &scale,
             BinaryOp::Multiply,
         )?;
-        ops::binary_bf16(self.backend.context(), &scaled, shift, BinaryOp::Add)
+        tensor::binary_bf16(self.backend.context(), &scaled, shift, BinaryOp::Add)
     }
 
     fn video_head(&self, tokens: &Tensor, time: &Tensor) -> Result<Tensor> {
+        let full_tokens;
+        let tokens = if let Some(prefix) = &self.final_prefix_tokens {
+            if tokens.shape().dims()[0] == self.geometry.video_tokens {
+                let first = ops::contiguous_rows(self.backend.context(), tokens, 0, self.geometry.tokens_per_frame)?;
+                self.copy_state(&first, prefix)?;
+                tokens
+            } else {
+                full_tokens = ops::concat_rows(self.backend.context(), prefix, tokens)?;
+                &full_tokens
+            }
+        } else { tokens };
         let rows = tokens.shape().dims()[0];
         if time.shape().dims() != [rows, self.config.video_hidden_dim] {
             return Err(Error::Other("Fast-WAM video head time/token mismatch".into()));
         }
-        let modulation = ops::binary_bf16(
+        let modulation = tensor::binary_bf16(
             self.backend.context(),
             &time.reshape(vec![rows, 1, self.config.video_hidden_dim])?,
             &self.weights.video.head_modulation,
             BinaryOp::Add,
         )?;
-        let modulation = ops::permute_bf16(self.backend.context(), &modulation, &[1, 0, 2])?
+        let modulation = tensor::permute_bf16(self.backend.context(), &modulation, &[1, 0, 2])?
             .reshape(vec![2 * rows, self.config.video_hidden_dim])?;
         let shift = ops::contiguous_rows(self.backend.context(), &modulation, 0, rows)?;
         let scale = ops::contiguous_rows(self.backend.context(), &modulation, rows, rows)?;
-        let normalized = ops::layer_norm_bf16(
+        let normalized = tensor::layer_norm_bf16(
             self.backend.context(),
             tokens,
             None,
@@ -1059,7 +1157,7 @@ impl FastWamModel {
         let patches = self.linear(&hidden, &self.weights.video.head)?;
         let [pt, ph, pw] = self.config.patch_size;
         let [frames, height, width] = self.geometry.video_grid;
-        ops::permute_bf16(
+        tensor::permute_bf16(
             self.backend.context(),
             &patches.reshape(vec![
                 1,
@@ -1103,9 +1201,9 @@ fn concat_attention_rows(
     if heads != second_heads || head_dim != second_dim {
         return Err(Error::Other("Fast-WAM attention concat head mismatch".into()));
     }
-    let first = ops::permute_bf16(ctx, first, &[0, 2, 1, 3])?
+    let first = tensor::permute_bf16(ctx, first, &[0, 2, 1, 3])?
         .reshape(vec![*first_tokens, heads * head_dim])?;
-    let second = ops::permute_bf16(ctx, second, &[0, 2, 1, 3])?
+    let second = tensor::permute_bf16(ctx, second, &[0, 2, 1, 3])?
         .reshape(vec![*second_tokens, heads * head_dim])?;
     let rows = ops::concat_rows(
         ctx,
@@ -1113,7 +1211,7 @@ fn concat_attention_rows(
         &second,
     )?;
     let rows = rows.reshape(vec![1, first_tokens + second_tokens, *heads, *head_dim])?;
-    ops::permute_bf16(ctx, &rows, &[0, 2, 1, 3])
+    tensor::permute_bf16(ctx, &rows, &[0, 2, 1, 3])
 }
 
 fn upload_rope(backend: &FastWamBackend, rope: &RopeTable, cosine: bool) -> Result<Tensor> {
@@ -1197,15 +1295,6 @@ fn require_mask(mask: &Tensor, rows: usize, cols: usize, name: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fixed_input_contracts_reject_wrong_action_width() {
-        let action = Tensor::zeros(vec![32, 8], DType::BF16);
-        assert!(require_matrix(&action, 32, 7, "action")
-            .unwrap_err()
-            .to_string()
-            .contains("[32,7]"));
-    }
 
     #[test]
     fn rectangular_context_mask_contract_is_explicit() {

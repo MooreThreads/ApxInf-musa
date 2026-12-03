@@ -356,6 +356,9 @@ impl MusaBuffer {
         num_bytes: usize,
         stream: &crate::MusaStream,
     ) -> Result<(), String> {
+        if stream.device() != self.device {
+            return Err(format!("device copy targets {} but stream belongs to {}", self.device, stream.device()));
+        }
         if self.device != source.device {
             return Err(format!(
                 "device copy crosses MUSA devices: source {}, destination {}",

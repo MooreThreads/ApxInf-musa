@@ -24,11 +24,6 @@ from formats import exact_input_mismatches, load_fixture, load_reference
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument(
-        "--config-json",
-        type=Path,
-        help="optional ApxInf Fast-WAM architecture JSON; mode is encoded here",
-    )
     parser.add_argument("--mode", choices=("fast", "idm", "joint"), required=True)
     parser.add_argument(
         "--fixture",
@@ -44,6 +39,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--precision", choices=("bf16",), default="bf16")
     parser.add_argument("--device", type=int, default=0)
+    parser.add_argument("--tactics", type=Path, help="BF16 GEMM tactics JSON file to read or generate")
+    parser.add_argument("--autotune", action="store_true", help="measure missing exact GEMM shapes before capture")
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument(
@@ -55,6 +52,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("devlocal/fastwam-musa/results/fastwam-musa-wheel.json"),
     )
     args = parser.parse_args()
+    if args.autotune and args.tactics is None:
+        parser.error("--autotune requires --tactics FILE")
     if args.warmup < 1 or args.iterations <= 0:
         parser.error("--warmup must be at least 1 and --iterations must be positive")
     if args.output.suffix != ".json":
@@ -131,7 +130,6 @@ def main() -> None:
                 "artifact directory or pass --allow-unverified-reference-inputs"
             )
 
-    config_json = args.config_json.read_text() if args.config_json is not None else None
     import apxinf_py
 
     started = time.perf_counter()
@@ -141,7 +139,8 @@ def main() -> None:
         device=f"musa:{args.device}",
         precision=args.precision,
         model_variant=args.mode,
-        config_json=config_json,
+        tactics=str(args.tactics.resolve()) if args.tactics else None,
+        autotune=args.autotune,
         execution=args.execution,
     )
     load_ms = (time.perf_counter() - started) * 1000.0
@@ -200,7 +199,7 @@ def main() -> None:
         "model": "fastwam",
         "mode": args.mode,
         "checkpoint": str(args.checkpoint),
-        "config_json": str(args.config_json) if args.config_json else None,
+        "optimizations": model.optimizations,
         "fixture": str(args.fixture),
         "fixture_schema": fixture_metadata.get("schema"),
         "reference_schema": reference_metadata.get("schema"),
@@ -210,6 +209,8 @@ def main() -> None:
         "device_mapping": "device is process-local; physical identity comes from MUSA_VISIBLE_DEVICES",
         "precision": args.precision,
         "requested_execution": args.execution,
+        "tactics": str(args.tactics.resolve()) if args.tactics else None,
+        "autotune": args.autotune,
         "execution": execution,
         "timing_kind": "rust-reported-synchronized-action-latency",
         "timing_boundary": (

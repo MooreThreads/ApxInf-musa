@@ -9,7 +9,9 @@
 //! groups on the time axis.
 
 use apxinf_core::{DType, Error, Result, Tensor};
-use apxinf_musa::ops::{self, BinaryOp, ConvolutionArgs, UnaryOp};
+use apxinf_musa::ops;
+use ops::spatial::{self, ConvolutionArgs};
+use ops::tensor::{self, BinaryOp, UnaryOp};
 use std::cell::RefCell;
 
 use super::{FastWamBackend, FastWamConfig, WanVaeWeights};
@@ -125,7 +127,7 @@ impl WanVae {
                 // The official encoder's first (and only) cache chunk stores
                 // the temporal input and deliberately skips `time_conv`.
             }
-            x = ops::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)?;
+            x = tensor::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)?;
             debug_assert_eq!(x.shape().dims()[1], output_channels);
             debug_assert_eq!(shortcut.shape().dims()[1], output_channels);
             debug_assert!(input_channels <= output_channels);
@@ -135,17 +137,17 @@ impl WanVae {
         x = self.attention_block(&x, "model.encoder.middle.1")?;
         x = self.residual_block(&x, "model.encoder.middle.2")?;
         x = self.channel_rms_norm(&x, "model.encoder.head.0.gamma")?;
-        x = ops::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
+        x = tensor::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
         x = self.causal_conv3d(&x, "model.encoder.head.2", [1, 1, 1], [1, 1, 1])?;
         x = self.causal_conv3d(&x, "model.conv1", [0, 0, 0], [1, 1, 1])?;
         let mu = self.channel_slice(&x, 0, VAE_CHANNELS)?;
-        let centered = ops::binary_bf16(
+        let centered = tensor::binary_bf16(
             self.backend.context(),
             &mu,
             &self.negative_mean,
             BinaryOp::Add,
         )?;
-        ops::binary_bf16(
+        tensor::binary_bf16(
             self.backend.context(),
             &centered,
             &self.inv_std,
@@ -162,13 +164,13 @@ impl WanVae {
                 latents.shape().dims()
             )));
         }
-        let scaled = ops::binary_bf16(
+        let scaled = tensor::binary_bf16(
             self.backend.context(),
             latents,
             &self.std,
             BinaryOp::Multiply,
         )?;
-        let mut x = ops::binary_bf16(
+        let mut x = tensor::binary_bf16(
             self.backend.context(),
             &scaled,
             &self.mean,
@@ -208,23 +210,23 @@ impl WanVae {
                     2,
                     temporal,
                 )?;
-                x = ops::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)?;
+                x = tensor::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)?;
             }
             debug_assert_eq!(stage_input.shape().dims()[1], input_channels);
             debug_assert_eq!(x.shape().dims()[1], output_channels);
         }
 
         x = self.channel_rms_norm(&x, "model.decoder.head.0.gamma")?;
-        x = ops::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
+        x = tensor::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
         x = self.causal_conv3d(&x, "model.decoder.head.2", [1, 1, 1], [1, 1, 1])?;
         x = self.unpatchify_2x2(&x)?;
-        x = ops::binary_bf16(
+        x = tensor::binary_bf16(
             self.backend.context(),
             &x,
             &self.negative_one,
             BinaryOp::Maximum,
         )?;
-        ops::binary_bf16(
+        tensor::binary_bf16(
             self.backend.context(),
             &x,
             &self.positive_one,
@@ -242,12 +244,12 @@ impl WanVae {
             self.causal_conv3d(input, &format!("{prefix}.shortcut"), [0, 0, 0], [1, 1, 1])?
         };
         let mut x = self.channel_rms_norm(input, &format!("{prefix}.residual.0.gamma"))?;
-        x = ops::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
+        x = tensor::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
         x = self.causal_conv3d(&x, &format!("{prefix}.residual.2"), [1, 1, 1], [1, 1, 1])?;
         x = self.channel_rms_norm(&x, &format!("{prefix}.residual.3.gamma"))?;
-        x = ops::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
+        x = tensor::unary_bf16(self.backend.context(), &x, UnaryOp::Silu)?;
         x = self.causal_conv3d(&x, &format!("{prefix}.residual.6"), [1, 1, 1], [1, 1, 1])?;
-        ops::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)
+        tensor::binary_bf16(self.backend.context(), &x, &shortcut, BinaryOp::Add)
     }
 
     fn attention_block(&self, input: &Tensor, prefix: &str) -> Result<Tensor> {
@@ -262,7 +264,7 @@ impl WanVae {
                 height * width
             )));
         }
-        let mut x = ops::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
+        let mut x = tensor::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
             .reshape(vec![batch * time, channels, height, width])?;
         x = self.channel_rms_norm_4d(&x, &format!("{prefix}.norm.gamma"))?;
         x = self.conv2d(&x, &format!("{prefix}.to_qkv"), [0, 0], [1, 1])?;
@@ -270,10 +272,10 @@ impl WanVae {
         let k = self.channel_slice_4d(&x, channels, channels)?;
         let v = self.channel_slice_4d(&x, 2 * channels, channels)?;
         let to_attention = |value: &Tensor| -> Result<Tensor> {
-            Ok(ops::permute_bf16(self.backend.context(), value, &[0, 2, 3, 1])?
+            Ok(tensor::permute_bf16(self.backend.context(), value, &[0, 2, 3, 1])?
                 .reshape(vec![batch * time, height * width, 1, channels])
                 .and_then(|value| {
-                    ops::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])
+                    tensor::permute_bf16(self.backend.context(), &value, &[0, 2, 1, 3])
                 })?)
         };
         let q = to_attention(&q)?;
@@ -286,37 +288,37 @@ impl WanVae {
             &v,
             &self.spatial_attention_mask,
         )?;
-        x = ops::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3])?
+        x = tensor::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3])?
             .reshape(vec![batch * time, height, width, channels])?;
-        x = ops::permute_bf16(self.backend.context(), &x, &[0, 3, 1, 2])?;
+        x = tensor::permute_bf16(self.backend.context(), &x, &[0, 3, 1, 2])?;
         x = self.conv2d(&x, &format!("{prefix}.proj"), [0, 0], [1, 1])?;
         x = x.reshape(vec![batch, time, channels, height, width])?;
-        x = ops::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?;
-        ops::binary_bf16(self.backend.context(), &x, input, BinaryOp::Add)
+        x = tensor::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?;
+        tensor::binary_bf16(self.backend.context(), &x, input, BinaryOp::Add)
     }
 
     fn channel_rms_norm(&self, input: &Tensor, gamma_name: &str) -> Result<Tensor> {
         let [batch, channels, time, height, width] = input.shape().dims() else {
             return Err(Error::Other("Wan VAE channel RMS norm expects NCTHW".into()));
         };
-        let mut x = ops::permute_bf16(self.backend.context(), input, &[0, 2, 3, 4, 1])?;
-        x = ops::rms_norm_bf16(self.backend.context(), &x, NORMALIZE_EPS)?;
+        let mut x = tensor::permute_bf16(self.backend.context(), input, &[0, 2, 3, 4, 1])?;
+        x = tensor::rms_norm_bf16(self.backend.context(), &x, NORMALIZE_EPS)?;
         let gamma = self.weight(gamma_name)?.reshape(vec![*channels])?;
-        x = ops::binary_bf16(self.backend.context(), &x, &gamma, BinaryOp::Multiply)?;
+        x = tensor::binary_bf16(self.backend.context(), &x, &gamma, BinaryOp::Multiply)?;
         debug_assert_eq!(x.shape().dims(), [*batch, *time, *height, *width, *channels]);
-        ops::permute_bf16(self.backend.context(), &x, &[0, 4, 1, 2, 3])
+        tensor::permute_bf16(self.backend.context(), &x, &[0, 4, 1, 2, 3])
     }
 
     fn channel_rms_norm_4d(&self, input: &Tensor, gamma_name: &str) -> Result<Tensor> {
         let [batch, channels, height, width] = input.shape().dims() else {
             return Err(Error::Other("Wan VAE image RMS norm expects NCHW".into()));
         };
-        let mut x = ops::permute_bf16(self.backend.context(), input, &[0, 2, 3, 1])?;
-        x = ops::rms_norm_bf16(self.backend.context(), &x, NORMALIZE_EPS)?;
+        let mut x = tensor::permute_bf16(self.backend.context(), input, &[0, 2, 3, 1])?;
+        x = tensor::rms_norm_bf16(self.backend.context(), &x, NORMALIZE_EPS)?;
         let gamma = self.weight(gamma_name)?.reshape(vec![*channels])?;
-        x = ops::binary_bf16(self.backend.context(), &x, &gamma, BinaryOp::Multiply)?;
+        x = tensor::binary_bf16(self.backend.context(), &x, &gamma, BinaryOp::Multiply)?;
         debug_assert_eq!(x.shape().dims(), [*batch, *height, *width, *channels]);
-        ops::permute_bf16(self.backend.context(), &x, &[0, 3, 1, 2])
+        tensor::permute_bf16(self.backend.context(), &x, &[0, 3, 1, 2])
     }
 
     fn causal_conv3d(
@@ -332,7 +334,7 @@ impl WanVae {
             [padding[1], padding[1]],
             [padding[2], padding[2]],
         )?;
-        ops::convolution_bf16(
+        spatial::convolution_bf16(
             self.backend.context(),
             ConvolutionArgs {
                 input: &padded,
@@ -363,7 +365,7 @@ impl WanVae {
         let mut x = input.clone();
         if time != [0, 0] {
             let row_width = *batch * *channels * *rows * *cols;
-            let rows_in = ops::permute_bf16(self.backend.context(), &x, &[2, 0, 1, 3, 4])?
+            let rows_in = tensor::permute_bf16(self.backend.context(), &x, &[2, 0, 1, 3, 4])?
                 .reshape(vec![*frames, row_width])?;
             let before = self.zero_rows(time[0], row_width)?;
             let after = self.zero_rows(time[1], row_width)?;
@@ -371,17 +373,17 @@ impl WanVae {
             let out_frames = *frames + time[0] + time[1];
             x = rows_out
                 .reshape(vec![out_frames, *batch, *channels, *rows, *cols])?;
-            x = ops::permute_bf16(self.backend.context(), &x, &[1, 2, 0, 3, 4])?;
+            x = tensor::permute_bf16(self.backend.context(), &x, &[1, 2, 0, 3, 4])?;
         }
         if height != [0, 0] || width != [0, 0] {
             let current_frames = x.shape().dims()[2];
-            x = ops::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?
+            x = tensor::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?
                 .reshape(vec![*batch * current_frames, *channels, *rows, *cols])?;
             x = self.pad_nchw(&x, height, width)?;
             let out_rows = *rows + height[0] + height[1];
             let out_cols = *cols + width[0] + width[1];
             x = x.reshape(vec![*batch, current_frames, *channels, out_rows, out_cols])?;
-            x = ops::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?;
+            x = tensor::permute_bf16(self.backend.context(), &x, &[0, 2, 1, 3, 4])?;
         }
         Ok(x)
     }
@@ -391,7 +393,7 @@ impl WanVae {
             return Err(Error::Other("Wan VAE pad expects NCHW".into()));
         };
         let row_width = *batch * *channels * *cols;
-        let rows_in = ops::permute_bf16(self.backend.context(), input, &[2, 0, 1, 3])?
+        let rows_in = tensor::permute_bf16(self.backend.context(), input, &[2, 0, 1, 3])?
             .reshape(vec![*rows, row_width])?;
         let rows_out = self.concat_rows(
             &self.zero_rows(height[0], row_width)?,
@@ -401,9 +403,9 @@ impl WanVae {
         let out_rows = *rows + height[0] + height[1];
         let x = rows_out
             .reshape(vec![out_rows, *batch, *channels, *cols])?;
-        let x = ops::permute_bf16(self.backend.context(), &x, &[1, 2, 0, 3])?;
+        let x = tensor::permute_bf16(self.backend.context(), &x, &[1, 2, 0, 3])?;
         let row_width = *batch * *channels * out_rows;
-        let rows_in = ops::permute_bf16(self.backend.context(), &x, &[3, 0, 1, 2])?
+        let rows_in = tensor::permute_bf16(self.backend.context(), &x, &[3, 0, 1, 2])?
             .reshape(vec![*cols, row_width])?;
         let rows_out = self.concat_rows(
             &self.zero_rows(width[0], row_width)?,
@@ -413,7 +415,7 @@ impl WanVae {
         let out_cols = *cols + width[0] + width[1];
         let x = rows_out
             .reshape(vec![out_cols, *batch, *channels, out_rows])?;
-        ops::permute_bf16(self.backend.context(), &x, &[1, 2, 3, 0])
+        tensor::permute_bf16(self.backend.context(), &x, &[1, 2, 3, 0])
     }
 
     fn zero_rows(&self, rows: usize, width: usize) -> Result<Tensor> {
@@ -459,7 +461,7 @@ impl WanVae {
         padding: [usize; 2],
         stride: [usize; 2],
     ) -> Result<Tensor> {
-        ops::convolution_bf16(
+        spatial::convolution_bf16(
             self.backend.context(),
             ConvolutionArgs {
                 input,
@@ -477,30 +479,30 @@ impl WanVae {
         let [batch, channels, time, height, width] = input.shape().dims() else {
             return Err(Error::Other("Wan VAE downsample expects NCTHW".into()));
         };
-        let frames = ops::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
+        let frames = tensor::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
             .reshape(vec![batch * time, *channels, *height, *width])?;
         let frames = self.pad_nchw(&frames, [0, 1], [0, 1])?;
         let frames = self.conv2d(&frames, prefix, [0, 0], [2, 2])?;
         let output_height = frames.shape().dims()[2];
         let output_width = frames.shape().dims()[3];
         let frames = frames.reshape(vec![*batch, *time, *channels, output_height, output_width])?;
-        ops::permute_bf16(self.backend.context(), &frames, &[0, 2, 1, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &frames, &[0, 2, 1, 3, 4])
     }
 
     fn upsample_spatial(&self, input: &Tensor, prefix: &str) -> Result<Tensor> {
         let [batch, channels, time, height, width] = input.shape().dims() else {
             return Err(Error::Other("Wan VAE upsample expects NCTHW".into()));
         };
-        let frames = ops::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
+        let frames = tensor::permute_bf16(self.backend.context(), input, &[0, 2, 1, 3, 4])?
             .reshape(vec![batch * time, *channels, *height, *width])?;
-        let frames = ops::interpolate_nearest_exact_bf16(
+        let frames = spatial::interpolate_nearest_exact_bf16(
             self.backend.context(),
             &frames,
             &[2 * height, 2 * width],
         )?;
         let frames = self.conv2d(&frames, prefix, [1, 1], [1, 1])?;
         let frames = frames.reshape(vec![*batch, *time, *channels, 2 * height, 2 * width])?;
-        ops::permute_bf16(self.backend.context(), &frames, &[0, 2, 1, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &frames, &[0, 2, 1, 3, 4])
     }
 
     fn temporal_upsample_main(&self, input: &Tensor, time_conv: &str) -> Result<Tensor> {
@@ -514,7 +516,7 @@ impl WanVae {
         let future = self.temporal_slice(input, 1, time - 1)?;
         let future = self.causal_conv3d(&future, time_conv, [1, 0, 0], [1, 1, 1])?;
         let future = future.reshape(vec![*batch, 2, *channels, time - 1, *height, *width])?;
-        let future = ops::permute_bf16(self.backend.context(), &future, &[0, 2, 3, 1, 4, 5])?
+        let future = tensor::permute_bf16(self.backend.context(), &future, &[0, 2, 3, 1, 4, 5])?
             .reshape(vec![*batch, *channels, 2 * (time - 1), *height, *width])?;
         self.concat_temporal(&first, &future)
     }
@@ -558,7 +560,7 @@ impl WanVae {
             output_width,
             factor_s,
         ])?;
-        let x = ops::permute_bf16(self.backend.context(), &x, &[0, 1, 3, 5, 7, 2, 4, 6])?
+        let x = tensor::permute_bf16(self.backend.context(), &x, &[0, 1, 3, 5, 7, 2, 4, 6])?
             .reshape(vec![
                 *batch,
                 output_channels,
@@ -581,14 +583,14 @@ impl WanVae {
                 "Wan VAE fixed profile expects AvgDown3D group size 1 or 4, got {group_size}"
             )));
         }
-        let rows = ops::permute_bf16(self.backend.context(), &x, &[2, 0, 1, 3, 4, 5])?
+        let rows = tensor::permute_bf16(self.backend.context(), &x, &[2, 0, 1, 3, 4, 5])?
             .reshape(vec![group_size, x.numel() / group_size])?;
         let mut sum = ops::contiguous_rows(self.backend.context(), &rows, 0, 1)?;
         for row in 1..group_size {
             let value = ops::contiguous_rows(self.backend.context(), &rows, row, 1)?;
-            sum = ops::binary_bf16(self.backend.context(), &sum, &value, BinaryOp::Add)?;
+            sum = tensor::binary_bf16(self.backend.context(), &sum, &value, BinaryOp::Add)?;
         }
-        let mean = ops::binary_bf16(
+        let mean = tensor::binary_bf16(
             self.backend.context(),
             &sum,
             &self.quarter,
@@ -633,7 +635,7 @@ impl WanVae {
             *height,
             *width,
         ])?;
-        let mut output = ops::permute_bf16(
+        let mut output = tensor::permute_bf16(
             self.backend.context(),
             &repeated,
             &[0, 1, 5, 2, 6, 3, 7, 4],
@@ -658,16 +660,16 @@ impl WanVae {
         let [batch, channels, time, height, width] = input.shape().dims() else {
             return Err(Error::Other("Wan VAE channel repeat expects NCTHW".into()));
         };
-        let base = ops::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3, 4])?
+        let base = tensor::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3, 4])?
             .reshape(vec![*channels, batch * time * height * width])?;
         let mut blocks = base.clone();
         for _ in 1..repeats {
             blocks = ops::concat_rows(self.backend.context(), &blocks, &base)?;
         }
         let blocks = blocks.reshape(vec![repeats, *channels, *batch, *time, *height, *width])?;
-        let blocks = ops::permute_bf16(self.backend.context(), &blocks, &[1, 0, 2, 3, 4, 5])?
+        let blocks = tensor::permute_bf16(self.backend.context(), &blocks, &[1, 0, 2, 3, 4, 5])?
             .reshape(vec![channels * repeats, *batch, *time, *height, *width])?;
-        ops::permute_bf16(self.backend.context(), &blocks, &[1, 0, 2, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &blocks, &[1, 0, 2, 3, 4])
     }
 
     fn patchify_2x2(&self, input: &Tensor) -> Result<Tensor> {
@@ -678,7 +680,7 @@ impl WanVae {
             return Err(Error::Other("Wan VAE patchify expects even spatial dimensions".into()));
         }
         let x = input.reshape(vec![*batch, *channels, *time, height / 2, 2, width / 2, 2])?;
-        let x = ops::permute_bf16(self.backend.context(), &x, &[0, 1, 6, 4, 2, 3, 5])?;
+        let x = tensor::permute_bf16(self.backend.context(), &x, &[0, 1, 6, 4, 2, 3, 5])?;
         x.reshape(vec![*batch, channels * 4, *time, height / 2, width / 2])
     }
 
@@ -691,7 +693,7 @@ impl WanVae {
         }
         let channels = packed_channels / 4;
         let x = input.reshape(vec![*batch, channels, 2, 2, *time, *height, *width])?;
-        let x = ops::permute_bf16(self.backend.context(), &x, &[0, 1, 4, 5, 3, 6, 2])?;
+        let x = tensor::permute_bf16(self.backend.context(), &x, &[0, 1, 4, 5, 3, 6, 2])?;
         x.reshape(vec![*batch, channels, *time, height * 2, width * 2])
     }
 
@@ -705,11 +707,11 @@ impl WanVae {
                 start.saturating_add(count)
             )));
         }
-        let rows = ops::permute_bf16(self.backend.context(), input, &[2, 0, 1, 3, 4])?
+        let rows = tensor::permute_bf16(self.backend.context(), input, &[2, 0, 1, 3, 4])?
             .reshape(vec![*time, batch * channels * height * width])?;
         let rows = ops::contiguous_rows(self.backend.context(), &rows, start, count)?;
         let rows = rows.reshape(vec![count, *batch, *channels, *height, *width])?;
-        ops::permute_bf16(self.backend.context(), &rows, &[1, 2, 0, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &rows, &[1, 2, 0, 3, 4])
     }
 
     fn concat_temporal(&self, first: &Tensor, second: &Tensor) -> Result<Tensor> {
@@ -727,13 +729,13 @@ impl WanVae {
             return Err(Error::Other("Wan VAE temporal concat geometry mismatch".into()));
         }
         let row_width = batch * channels * height * width;
-        let first = ops::permute_bf16(self.backend.context(), first, &[2, 0, 1, 3, 4])?
+        let first = tensor::permute_bf16(self.backend.context(), first, &[2, 0, 1, 3, 4])?
             .reshape(vec![*first_time, row_width])?;
-        let second = ops::permute_bf16(self.backend.context(), second, &[2, 0, 1, 3, 4])?
+        let second = tensor::permute_bf16(self.backend.context(), second, &[2, 0, 1, 3, 4])?
             .reshape(vec![*second_time, row_width])?;
         let rows = ops::concat_rows(self.backend.context(), &first, &second)?;
         let rows = rows.reshape(vec![first_time + second_time, *batch, *channels, *height, *width])?;
-        ops::permute_bf16(self.backend.context(), &rows, &[1, 2, 0, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &rows, &[1, 2, 0, 3, 4])
     }
 
     fn channel_slice(&self, input: &Tensor, start: usize, count: usize) -> Result<Tensor> {
@@ -743,11 +745,11 @@ impl WanVae {
         if start + count > *channels {
             return Err(Error::Other("Wan VAE channel slice exceeds input".into()));
         }
-        let rows = ops::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3, 4])?
+        let rows = tensor::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3, 4])?
             .reshape(vec![*channels, batch * time * height * width])?;
         let rows = ops::contiguous_rows(self.backend.context(), &rows, start, count)?;
         let rows = rows.reshape(vec![count, *batch, *time, *height, *width])?;
-        ops::permute_bf16(self.backend.context(), &rows, &[1, 0, 2, 3, 4])
+        tensor::permute_bf16(self.backend.context(), &rows, &[1, 0, 2, 3, 4])
     }
 
     fn channel_slice_4d(&self, input: &Tensor, start: usize, count: usize) -> Result<Tensor> {
@@ -757,11 +759,11 @@ impl WanVae {
         if start + count > *channels {
             return Err(Error::Other("Wan VAE image channel slice exceeds input".into()));
         }
-        let rows = ops::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3])?
+        let rows = tensor::permute_bf16(self.backend.context(), input, &[1, 0, 2, 3])?
             .reshape(vec![*channels, batch * height * width])?;
         let rows = ops::contiguous_rows(self.backend.context(), &rows, start, count)?;
         let rows = rows.reshape(vec![count, *batch, *height, *width])?;
-        ops::permute_bf16(self.backend.context(), &rows, &[1, 0, 2, 3])
+        tensor::permute_bf16(self.backend.context(), &rows, &[1, 0, 2, 3])
     }
 
     fn weight(&self, name: &str) -> Result<&Tensor> {

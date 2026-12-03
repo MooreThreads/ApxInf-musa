@@ -85,6 +85,7 @@ enum Allocator {
 pub struct GraphWorkspace {
     storage: MusaBuffer,
     allocator: Allocator,
+    scratch: RefCell<Option<Arc<MusaBuffer>>>,
 }
 
 impl GraphWorkspace {
@@ -114,7 +115,7 @@ impl GraphWorkspace {
                 offset: Cell::new(0),
             }
         };
-        Ok(Self { storage, allocator })
+        Ok(Self { storage, allocator, scratch: RefCell::default() })
     }
 
     /// Test-only constructor that picks the allocator without the process-wide
@@ -156,6 +157,10 @@ impl GraphWorkspace {
     }
 
     fn reset(&self) -> Result<()> {
+        if self.scratch.borrow().as_ref().is_some_and(|owner| Arc::strong_count(owner) != 1) {
+            return Err(Error::Other("cannot reset arena with escaped scratch tensors".into()));
+        }
+        self.scratch.borrow_mut().take();
         match &self.allocator {
             Allocator::Bump { offset } => {
                 offset.set(0);
@@ -211,7 +216,11 @@ impl GraphWorkspace {
             return Err(exhaustion_error(end, self.storage.len()));
         }
         offset.set(end);
-        self.storage.view(start, bytes).map_err(musa_error)
+        if let Some(owner) = self.scratch.borrow().as_ref() {
+            self.storage.view_with_owner(start, bytes, owner.clone()).map_err(musa_error)
+        } else {
+            self.storage.view(start, bytes).map_err(musa_error)
+        }
     }
 
     fn allocate_pool(
@@ -352,7 +361,7 @@ fn exhaustion_error(need: usize, capacity: usize) -> Error {
 }
 
 struct ExecutionSessionInner {
-    workspace: GraphWorkspace,
+    workspace: Rc<GraphWorkspace>,
     /// GEMM and attention shapes the prepare traversal touched, in first-use
     /// order. A `run` traversal must stay inside this set; see [`note_shape`].
     ///
@@ -373,19 +382,16 @@ pub struct ExecutionSession {
     inner: Rc<ExecutionSessionInner>,
 }
 
-/// A temporary allocation watermark inside the active prepared session.
-///
-/// Model code may use this only at a proven lifetime boundary: every Tensor
-/// backed by allocations after the watermark must be dropped before rewind.
-/// This is deliberately separate from `ExecutionSession::reset`, which resets
-/// a whole request and is used before prepare/run.
-#[derive(Clone, Copy, Debug)]
-pub struct SessionCheckpoint {
-    offset: usize,
-}
-
 impl ExecutionSession {
     pub fn new(workspace: GraphWorkspace) -> Self {
+        Self::new_shared(Rc::new(workspace))
+    }
+
+    /// Create a session with an independent shape ledger over shared storage.
+    ///
+    /// Separate VAE and DiT graphs can then prepare their own provider shapes
+    /// while their serialized traversals reuse one backing arena.
+    fn new_shared(workspace: Rc<GraphWorkspace>) -> Self {
         Self {
             inner: Rc::new(ExecutionSessionInner {
                 workspace,
@@ -398,8 +404,15 @@ impl ExecutionSession {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new)
     }
 
-    pub fn with_bump_capacity(capacity_bytes: usize, device: usize) -> Result<Self> {
-        GraphWorkspace::build(capacity_bytes, device, false).map(Self::new)
+    pub fn with_shared_bump_capacity(
+        capacity_bytes: usize,
+        device: usize,
+    ) -> Result<(Self, Self)> {
+        let workspace = Rc::new(GraphWorkspace::build(capacity_bytes, device, false)?);
+        Ok((
+            Self::new_shared(Rc::clone(&workspace)),
+            Self::new_shared(workspace),
+        ))
     }
 
     pub fn workspace(&self) -> &GraphWorkspace {
@@ -535,36 +548,24 @@ pub(crate) fn with_session<T>(
     with_session_phase(session, false, operation)
 }
 
-/// Mark the current end of the active prepared arena. Returns `None` for the
-/// ordinary eager path, where allocations are owned by the stream allocator.
-pub fn session_checkpoint() -> Option<SessionCheckpoint> {
+pub fn with_step_scratch(operation: impl FnOnce() -> Result<()>) -> Result<()> {
     ACTIVE_SESSION.with(|active| {
-        let ptr = active.get();
-        if ptr.is_null() {
-            None
-        } else {
-            // SAFETY: ACTIVE_SESSION is installed only for the duration of a
-            // live ExecutionSession traversal.
-            match &unsafe { &*ptr }.workspace.allocator {
-                Allocator::Bump { offset } => Some(SessionCheckpoint { offset: offset.get() }),
-                Allocator::Pool { .. } => None,
-            }
+        let Some(session) = (unsafe { active.get().as_ref() }) else { return operation() };
+        let workspace = &session.workspace;
+        let Allocator::Bump { offset } = &workspace.allocator else { return operation() };
+        if workspace.scratch.borrow().is_some() {
+            return Err(Error::Other("nested or unfinished step scratch".into()));
         }
+        let start = offset.get();
+        *workspace.scratch.borrow_mut() = Some(Arc::new(workspace.storage.clone()));
+        let result = operation();
+        if Arc::strong_count(workspace.scratch.borrow().as_ref().unwrap()) != 1 {
+            return Err(Error::Other("step scratch tensor escaped its scope".into()));
+        }
+        workspace.scratch.borrow_mut().take();
+        offset.set(start);
+        result
     })
-}
-
-/// Rewind temporary allocations to a previously marked watermark.
-pub fn session_rewind(checkpoint: SessionCheckpoint) {
-    ACTIVE_SESSION.with(|active| {
-        let ptr = active.get();
-        if !ptr.is_null() {
-            // SAFETY: the checkpoint is consumed on the same active session;
-            // callers must drop all post-checkpoint Tensor handles first.
-            if let Allocator::Bump { offset } = &unsafe { &*ptr }.workspace.allocator {
-                offset.set(checkpoint.offset);
-            }
-        }
-    });
 }
 
 pub(crate) fn begin_capture_retention() {
@@ -725,6 +726,27 @@ pub(crate) fn output_buffer_zeroed(ctx: &MusaContext, bytes: usize) -> Result<Mu
 mod tests {
     use super::*;
     use apxinf_core::DType;
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn step_scratch_refuses_escaped_storage_and_recovers() {
+        let ctx = MusaContext::new(0).unwrap();
+        let (session, _) = ExecutionSession::with_shared_bump_capacity(4096, ctx.device_id()).unwrap();
+        let mut escaped = None;
+        let result = session.prepare(|| with_step_scratch(|| {
+            assert!(with_step_scratch(|| Ok(())).is_err());
+            escaped = Some(session.workspace().allocate(256, ctx.device_id())?);
+            Ok(())
+        }));
+        assert!(result.is_err());
+        assert!(session.run(|| Ok(())).is_err());
+        drop(escaped);
+        session.run(|| {
+            with_step_scratch(|| session.workspace().allocate(256, ctx.device_id()).map(drop))?;
+            assert_eq!(session.workspace().used(), 0);
+            Ok(())
+        }).unwrap();
+    }
 
     /// A refused nested traversal must not touch the arena the outer one is
     /// still allocating from.
