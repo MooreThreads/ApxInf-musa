@@ -247,3 +247,11 @@ MUSA-specific authorities:
 
 Apache 2.0. Vendored third-party components retain their own licenses; see
 `LICENSE` and `NOTICE`.
+
+### OpenWAM hybrid core (experimental)
+
+A fixed-shape BF16 joint video/action transformer core and thin C ABI are available
+for hybrid OpenWAM validation. Resource preparation, checkpoint identity checks,
+reference generation and benchmark commands are documented in
+[OpenWAM hybrid inference](doc/openwam-hybrid.md). This is a fixed-condition
+benchmark integration, not a replacement for the official robot policy server.
