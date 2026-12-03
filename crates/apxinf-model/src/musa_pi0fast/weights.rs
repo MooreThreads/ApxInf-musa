@@ -434,13 +434,8 @@ fn fold_input_scale(mut linear: LinearWeights, scale: &Tensor) -> Result<LinearW
         }
     }
     linear.weight = Tensor::from_f32(vec![rows, cols], &weight)?;
-    if let Some(bias) = linear.bias.take() {
-        let mut values = bias.to_f32_vec()?;
-        for (value, multiplier) in values.iter_mut().zip(&scale) {
-            *value *= multiplier;
-        }
-        linear.bias = Some(Tensor::from_f32(vec![cols], &values)?);
-    }
+    // The scale belongs to the input dimension; the bias is added after the
+    // product and keeps its value: x·diag(s)·Wᵀ + b == x·(diag(s)·W)ᵀ + b.
     Ok(linear)
 }
 

@@ -11,6 +11,7 @@
 //! `apxinf-musa` has no FP8 operator path, and π0-FAST's precision selection
 //! resolves `auto` to BF16 anyway.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,11 +19,12 @@ use apxinf_core::{DType, Device, Error, Result, Tensor};
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::vla::{
-    Action, InferenceSpec, ImageLayout, Observation, PreparedInference, VisionObservation,
-    VlaContract, VlaRequest, VlaRuntime,
+    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, ImageLayout, Observation,
+    PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaRequest, VlaRuntime,
 };
 
 use super::backend::{ops, Context as MusaContext, DeviceBuffer as MusaBuffer};
+use super::prepared::{self, Pi0FastPreparedInference};
 use super::{Pi0FastBf16Runtime, Pi0FastConfig, Pi0FastWeights, StaticBf16Pi0FastWeights};
 
 /// Checkpoint directory for a path that may point at the safetensors file.
@@ -40,6 +42,9 @@ pub struct Pi0FastVlaRuntime {
     backend: Arc<MusaContext>,
     config: Arc<Pi0FastConfig>,
     runtime: Arc<Pi0FastBf16Runtime>,
+    /// Implicit fixed-shape plan for `stop_token`-free calls. An explicit
+    /// `prepare` hands the caller a plan of its own instead.
+    prepared: RefCell<Option<(InferenceSpec, Pi0FastPreparedInference)>>,
 }
 
 impl Pi0FastVlaRuntime {
@@ -82,8 +87,11 @@ impl Pi0FastVlaRuntime {
                         &Tensor::zeros(self.patch_shape().to_vec(), DType::F32),
                         self.backend.device_id(),
                     )?;
-                let images =
-                    MusaBuffer::alloc(bytes.len(), self.backend.device_id()).map_err(Error::Other)?;
+                // Stream-ordered: the gather below launches asynchronously and
+                // reads these bytes after this binding is dropped, so the free
+                // has to queue behind it rather than return the block at once.
+                let images = MusaBuffer::alloc_on(self.backend.as_ref(), bytes.len())
+                    .map_err(Error::Other)?;
                 images.copy_from_host(bytes).map_err(Error::Other)?;
                 let geometry = ops::GatherPatchGeometry {
                     views: config.effective_views(),
@@ -116,9 +124,36 @@ impl Pi0FastVlaRuntime {
     }
 
     fn run(&self, observation: &Observation, stop_token: Option<u32>) -> Result<Vec<u32>> {
+        if stop_token.is_none() {
+            return self.run_prepared(observation);
+        }
         let (patches, tokens) = self.device_inputs(observation)?;
         self.runtime
             .infer(&patches, &tokens, observation.token_ids.len(), stop_token)
+    }
+
+    /// Run the fixed-shape plan for this observation, building it on first use.
+    ///
+    /// The decode loop only reports host-side stop tokens when asked to, so a
+    /// call without one cannot use the prepared graph; it keeps the eager
+    /// runtime path and its per-step readback.
+    fn run_prepared(&self, observation: &Observation) -> Result<Vec<u32>> {
+        observation.validate()?;
+        let spec = observation.inference_spec();
+        let mut cache = self.prepared.borrow_mut();
+        if cache
+            .as_ref()
+            .is_none_or(|(prepared_spec, _)| *prepared_spec != spec)
+        {
+            *cache = None;
+            let plan = prepared::build(&self.runtime, &spec, ExecutionPolicy::PreferGraph)?;
+            *cache = Some((spec, plan));
+        }
+        cache
+            .as_ref()
+            .expect("the implicit plan is built above")
+            .1
+            .run_tokens(observation)
     }
 
     fn token_tensor(&self, tokens: &[u32]) -> Result<Tensor> {
@@ -165,10 +200,47 @@ impl VlaRuntime for Pi0FastVlaRuntime {
         Ok(tokens.iter().map(|token| *token as f32).collect())
     }
 
-    fn prepare(&self, _spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
-        Err(Error::Other(
-            "π0-FAST does not implement prepared/captured execution yet".into(),
-        ))
+    fn prepare(&self, spec: &InferenceSpec) -> Result<Box<dyn PreparedInference>> {
+        self.prepare_with_policy(spec, ExecutionPolicy::PreferGraph)
+    }
+
+    fn prepare_with_policy(
+        &self,
+        spec: &InferenceSpec,
+        policy: ExecutionPolicy,
+    ) -> Result<Box<dyn PreparedInference>> {
+        Ok(Box::new(prepared::build(&self.runtime, spec, policy)?))
+    }
+
+    fn prepare_for(
+        &self,
+        sample: &VlaRequest<'_>,
+        policy: ExecutionPolicy,
+    ) -> Result<Box<dyn PreparedInference>> {
+        sample.observation.validate()?;
+        self.prepare_with_policy(&sample.observation.inference_spec(), policy)
+    }
+
+    fn execution_mode(&self) -> &'static str {
+        match self.prepared.borrow().as_ref().map(|(_, plan)| plan.status()) {
+            None => "unprepared",
+            Some(PreparationStatus::Ready {
+                mode: ExecutionMode::Graph,
+                ..
+            }) => "graph",
+            Some(PreparationStatus::Ready {
+                mode: ExecutionMode::Eager,
+                ..
+            }) => "eager",
+            Some(PreparationStatus::Invalidated) => "invalidated",
+            Some(PreparationStatus::RuntimeManaged) => "runtime-managed",
+        }
+    }
+
+    fn clear_prepared(&self) -> Result<()> {
+        self.backend.synchronize()?;
+        drop(self.prepared.borrow_mut().take());
+        Ok(())
     }
 }
 
@@ -274,5 +346,6 @@ pub fn load(
         backend: context,
         config,
         runtime,
+        prepared: RefCell::new(None),
     })))
 }

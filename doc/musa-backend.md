@@ -6,8 +6,9 @@ tensor and workspace contracts while using MUSA's own APIs (`musaMalloc`,
 `musart` and `mublas`). The current CUDA runtime is `apxinf-cuda-new`; the two
 backends evolve independently.
 
-PI0.5 and GR00T reach it through `crates/apxinf-model/src/musa_pi05/` and
-`crates/apxinf-model/src/musa_gr00t/`, backend-native ports that **copy** what
+PI0.5, π0-FAST and GR00T reach it through `crates/apxinf-model/src/musa_pi05/`,
+`crates/apxinf-model/src/musa_pi0fast/` and `crates/apxinf-model/src/musa_gr00t/`,
+backend-native ports that **copy** what
 they need instead of sharing the CUDA families' code. That placement is the
 rule in [model-layer-architecture](model-layer-architecture.md#where-backend-native-model-code-lives),
 and it is what makes an upstream change to a CUDA family unable to alter the
@@ -25,6 +26,20 @@ Both policies are bit-identical to each other, and repeated replays are
 bit-identical to the first. Read the numbers with
 [the benchmark caveats](#measuring-a-change) below; they move with host load,
 which is why every figure here names the run it came from.
+
+π0-FAST is BF16 only: `auto` and `bf16` resolve to the same compute path, and
+the family refuses FP8 because its argmax decoder has no error budget for a
+guessed activation scale. A prepared plan captures the prefix and the entire
+decode loop — the argmax-to-embedding feedback stays on device — so the only
+host transfer in the captured path is the public token output. A request that
+asks for a `stop_token` uses the eager runtime path instead, which reads one id
+per step so it can end the stream early.
+
+The capture starts *after* the FP32 SigLIP patch GEMM: muBLAS's FP32 path is not
+stream-capturable on this stack (`kernels/gemm/f32.rs` pins that with a probe
+test), so every prepared call first runs that one GEMM eagerly into a fixed
+arena slot and then replays the position epilogue, the vision tower, the
+language prefix and the whole decode loop.
 
 ## Enabling it
 

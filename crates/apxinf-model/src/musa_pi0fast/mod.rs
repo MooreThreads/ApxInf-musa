@@ -25,13 +25,14 @@ mod bf16_runtime;
 mod bf16_weights;
 mod config;
 mod device_weights;
+mod prepared;
 mod static_bf16_weights;
 mod vla_runtime;
 mod weights;
 
 pub use bf16_executor::{
-    language_layer_bf16, language_layer_cached_bf16, language_layer_cached_decode_bf16,
-    vision_layer_bf16, vision_patch_embed_f32_bf16, Bf16LanguageLayerOutput,
+    language_layer_bf16, language_layer_cached_decode_bf16, vision_layer_bf16,
+    vision_patch_embed_f32_bf16, Bf16LanguageLayerOutput,
 };
 pub use bf16_runtime::Pi0FastBf16Runtime;
 pub use bf16_weights::{bf16_to_device, f32_to_device, Bf16LinearWeights};

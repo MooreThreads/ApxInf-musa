@@ -892,6 +892,39 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
 
+    /// π0-FAST's MUSA branch must be reachable under every spelling the policy
+    /// layer or a caller may hand it. A frontend `config` override is what the
+    /// loader refuses, so the error proves routing landed in
+    /// `musa_pi0fast::load` rather than in admission.
+    #[cfg(feature = "musa")]
+    #[test]
+    fn pi0fast_musa_aliases_reach_the_musa_loader() {
+        let path = temporary_directory("pi0fast-musa-routing");
+        std::fs::write(path.join("config.json"), br#"{"model_type":"pi0_fast"}"#).unwrap();
+        for alias in [
+            "pi0fast",
+            "pi0_fast",
+            "pi0fast-musa",
+            "pi0_fast-musa",
+            "pi0_fast-cuda",
+        ] {
+            let options = LoadOptions {
+                model_name: Some(alias.into()),
+                config: Some(crate::pi05::Pi05Config::default()),
+                ..LoadOptions::default()
+            };
+            let error = match AutoModel::load_model(Device::Musa(0), &path, &options) {
+                Ok(_) => panic!("{alias}: an empty directory cannot load as π0-FAST"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("π0-FAST takes its shape"),
+                "model_name={alias} did not reach the π0-FAST loader: {error}"
+            );
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn metal_names_resolve_without_double_prefixes() {
         for family in ["qwen3", "minicpm5"] {

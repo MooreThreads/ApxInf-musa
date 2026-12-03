@@ -57,29 +57,40 @@ pub fn bf16_to_device(ctx: &Context, tensor: &Tensor) -> Result<Tensor> {
             "cannot convert scale-less E4M3 data to BF16".into(),
         ));
     }
-    let values = tensor
-        .to_f32_vec()?
-        .into_iter()
-        .map(half::bf16::from_f32)
-        .collect::<Vec<_>>();
-    let host = Tensor::from_bf16(tensor.shape().dims().to_vec(), &values)?;
+    let host = match tensor.dtype() {
+        // Already in the upload dtype: hand the storage straight to the
+        // transfer instead of widening to FP32 and narrowing back.
+        DType::BF16 => tensor.clone(),
+        _ => {
+            let values = tensor
+                .to_f32_vec()?
+                .into_iter()
+                .map(half::bf16::from_f32)
+                .collect::<Vec<_>>();
+            Tensor::from_bf16(tensor.shape().dims().to_vec(), &values)?
+        }
+    };
     apxinf_musa::transfers::to_device(&host, ctx.device_id())
 }
 
-/// Upload a host tensor unchanged in FP32.
+/// Upload a host tensor in FP32, widening narrower checkpoints where needed.
 ///
 /// PaliGemma deliberately keeps the SigLIP patch embedding (weight, bias, and
 /// position embedding) in FP32 while the rest of the tower is BF16, so these
-/// three tensors bypass the BF16 conversion.
+/// three tensors bypass the BF16 conversion. A checkpoint that stores them in
+/// BF16 or FP16 is widened here rather than rejected.
 pub fn f32_to_device(ctx: &Context, tensor: &Tensor) -> Result<Tensor> {
-    if tensor.dtype() != DType::F32 {
-        return Err(Error::Other(format!(
-            "π0-FAST FP32 passthrough expects F32, got {}",
-            tensor.dtype()
-        )));
-    }
-    let values = tensor.to_f32_vec()?;
-    let host = Tensor::from_f32(tensor.shape().dims().to_vec(), &values)?;
+    let host = match tensor.dtype() {
+        DType::F32 => tensor.clone(),
+        DType::BF16 | DType::F16 => {
+            Tensor::from_f32(tensor.shape().dims().to_vec(), &tensor.to_f32_vec()?)?
+        }
+        dtype => {
+            return Err(Error::Other(format!(
+                "π0-FAST FP32 passthrough cannot widen {dtype}"
+            )))
+        }
+    };
     apxinf_musa::transfers::to_device(&host, ctx.device_id())
 }
 

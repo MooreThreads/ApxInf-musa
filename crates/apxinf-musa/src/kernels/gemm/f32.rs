@@ -137,3 +137,109 @@ fn launch(
 ) -> Result<()> {
     Err(native_unavailable("gemm::matmul_f32"))
 }
+
+#[cfg(all(test, apxinf_musa_available))]
+mod tests {
+    //! Device tests for the FP32 GEMM seam.
+    //!
+    //! This is a MUBLAS call, not a hand-written kernel, so the comparison is a
+    //! relative-L2 bound against a host sum rather than bit equality: the
+    //! accumulation order is MUBLAS's to choose. The gate is far tighter than
+    //! the 1%-of-peak used for reductions -- an FP32 GEMM over a handful of
+    //! terms must agree to a few ulps -- so a transposed operand or a wrong
+    //! leading dimension fails loudly.
+    //!
+    //! Needs a MUSA device, so they are `#[ignore]`d:
+    //! `cargo test -p apxinf-musa --lib -- --ignored --nocapture`.
+
+    use apxinf_core::{DType, Shape};
+
+    use crate::buffer::MusaBuffer;
+    use crate::context::MusaContext;
+    use crate::kernels::gemm::f32::matmul_f32_into;
+    use crate::kernels::test_support::{relative_l2, values};
+
+    fn upload_f32(ctx: &MusaContext, host: &[f32], dims: &[usize]) -> apxinf_core::Tensor {
+        let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+        let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate f32 operand");
+        buffer.copy_from_host(&bytes).expect("upload f32 operand");
+        buffer
+            .as_tensor(Shape::new(dims.to_vec()), DType::F32)
+            .expect("view as f32")
+    }
+
+    fn read_f32(tensor: &apxinf_core::Tensor) -> Vec<f32> {
+        let buffer = MusaBuffer::from_tensor(tensor).expect("device tensor");
+        let mut bytes = vec![0u8; tensor.size_in_bytes()];
+        buffer.copy_to_host(&mut bytes).expect("read back");
+        bytes
+            .chunks_exact(4)
+            .map(|word| f32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn matmul_f32_contracts_the_last_and_first_axes() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let (rows, k, cols) = (3usize, 7usize, 5usize);
+        let a = values(rows * k, 0x0a0a_1234);
+        let weight = values(k * cols, 0x0b0b_5678);
+        let a_device = upload_f32(&ctx, &a, &[rows, k]);
+        let weight_device = upload_f32(&ctx, &weight, &[k, cols]);
+        let out_buffer = MusaBuffer::alloc_zeros(rows * cols * 4, ctx.device_id())
+            .expect("allocate output");
+        let out = out_buffer
+            .as_tensor(Shape::new(vec![rows, cols]), DType::F32)
+            .expect("view output as f32");
+
+        matmul_f32_into(&ctx, &a_device, &weight_device, &out).expect("native f32 GEMM");
+        ctx.stream().synchronize().expect("synchronise");
+
+        let mut expected = Vec::with_capacity(rows * cols);
+        for row in 0..rows {
+            for col in 0..cols {
+                let mut sum = 0.0f32;
+                for inner in 0..k {
+                    sum += a[row * k + inner] * weight[inner * cols + col];
+                }
+                expected.push(sum);
+            }
+        }
+        let got = read_f32(&out);
+        let error = relative_l2(&got, &expected);
+        println!("  matmul_f32 relative L2: {error:.3e}");
+        assert!(error <= 1e-5, "relative L2 {error:.3e} > 1e-5");
+
+        let wrong = upload_f32(&ctx, &values(k * cols, 0x0b0b_5678), &[cols, k]);
+        assert!(matmul_f32_into(&ctx, &a_device, &wrong, &out).is_err());
+    }
+
+    /// Pins the reason π0-FAST's prepared plan runs this GEMM eagerly: muBLAS's
+    /// FP32 path rejects stream capture on this stack, and the failure leaves
+    /// the stream invalidated. If a future stack starts capturing it, the
+    /// assertion below points at the split that can then be collapsed.
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn fp32_gemm_is_not_stream_capturable() {
+        let ctx = std::sync::Arc::new(MusaContext::new(0).expect("MUSA device 0"));
+        let (rows, k, cols) = (512usize, 1152usize, 1152usize);
+        let a = upload_f32(&ctx, &values(rows * k, 0x0a0a_1234), &[rows, k]);
+        let weight = upload_f32(&ctx, &values(k * cols, 0x0b0b_5678), &[k, cols]);
+        let out_buffer =
+            MusaBuffer::alloc_zeros(rows * cols * 4, ctx.device_id()).expect("allocate output");
+        let out = out_buffer
+            .as_tensor(Shape::new(vec![rows, cols]), DType::F32)
+            .expect("view output as f32");
+        let probe = |ctx: &MusaContext| matmul_f32_into(ctx, &a, &weight, &out);
+        probe(&ctx).expect("warm");
+        ctx.synchronize().expect("sync");
+        match crate::capture(std::sync::Arc::clone(&ctx), || probe(&ctx)) {
+            Ok(_) => panic!(
+                "FP32 muBLAS GEMM is capturable now; the π0-FAST plan can capture the whole \
+                 traversal instead of running the projection eagerly"
+            ),
+            Err(error) => println!("FP32 GEMM capture rejected as expected: {error}"),
+        }
+    }
+}

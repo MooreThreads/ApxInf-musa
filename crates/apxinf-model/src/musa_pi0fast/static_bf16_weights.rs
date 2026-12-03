@@ -1,6 +1,6 @@
 //! Fully materialized native-BF16 π0-FAST weights.
 
-use apxinf_core::{Result, Tensor};
+use apxinf_core::{DType, Result, Tensor};
 
 use super::backend::Context;
 use super::{
@@ -209,17 +209,42 @@ impl LinearView {
         }
         // Host tensor is `[vocab, width]`; the GEMM wants `[width, columns]`.
         let (vocab, width) = (dims[0], dims[1]);
-        let src = tensor.to_f32_vec()?;
         let mut dst = vec![0.0f32; width * columns.len()];
-        for (slot, &column) in columns.iter().enumerate() {
-            if column >= vocab {
-                return Err(apxinf_core::Error::Other(format!(
-                    "π0-FAST lm_head column {column} is outside the {vocab}-row vocabulary"
-                )));
+        // Read the selected rows straight out of the host storage: a full
+        // `to_f32_vec()` here would materialize the whole 257152×2048 embedding
+        // (2.1 GB) just to copy a few thousand rows.
+        match tensor.dtype() {
+            DType::F32 => {
+                let src = tensor.as_f32()?;
+                for (slot, &column) in columns.iter().enumerate() {
+                    let source = row(src, vocab, width, column)?;
+                    for input in 0..width {
+                        dst[input * columns.len() + slot] = source[input];
+                    }
+                }
             }
-            let source = &src[column * width..column * width + width];
-            for input in 0..width {
-                dst[input * columns.len() + slot] = source[input];
+            DType::BF16 => {
+                let src = tensor.as_bf16()?;
+                for (slot, &column) in columns.iter().enumerate() {
+                    let source = row(src, vocab, width, column)?;
+                    for input in 0..width {
+                        dst[input * columns.len() + slot] = source[input].to_f32();
+                    }
+                }
+            }
+            DType::F16 => {
+                let src = tensor.as_f16()?;
+                for (slot, &column) in columns.iter().enumerate() {
+                    let source = row(src, vocab, width, column)?;
+                    for input in 0..width {
+                        dst[input * columns.len() + slot] = source[input].to_f32();
+                    }
+                }
+            }
+            dtype => {
+                return Err(apxinf_core::Error::Other(format!(
+                    "π0-FAST lm_head cannot be read from {dtype} storage"
+                )))
             }
         }
         Ok(super::LinearWeights {
@@ -227,4 +252,14 @@ impl LinearView {
             bias: None,
         })
     }
+}
+
+/// Bounds-checked `[column]` row of a row-major `[rows, width]` host matrix.
+fn row<T>(storage: &[T], rows: usize, width: usize, column: usize) -> Result<&[T]> {
+    if column >= rows || storage.len() < rows * width {
+        return Err(apxinf_core::Error::Other(format!(
+            "π0-FAST lm_head row {column} is outside the {rows}-row vocabulary"
+        )));
+    }
+    Ok(&storage[column * width..column * width + width])
 }
