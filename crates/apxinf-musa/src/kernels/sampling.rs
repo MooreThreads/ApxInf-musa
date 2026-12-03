@@ -61,7 +61,31 @@ pub fn argmax_remap_bf16(
             out.device()
         )));
     }
+    // A tensor view can be narrower than the shape it advertises. Compare the
+    // required byte counts with the backing storage before taking pointers:
+    // a mismatch here would become an out-of-bounds device read, not a Rust
+    // slice panic.
+    #[cfg(apxinf_musa_available)]
+    {
+        check_storage(logits, *cols * DType::BF16.size_in_bytes(), "logits")?;
+        if let Some(remap) = remap {
+            check_storage(remap, *cols * DType::I32.size_in_bytes(), "remap")?;
+        }
+        check_storage(out, DType::I32.size_in_bytes(), "output")?;
+    }
     launch(ctx, logits, remap, out, *cols)
+}
+
+#[cfg(apxinf_musa_available)]
+fn check_storage(tensor: &Tensor, needed: usize, what: &str) -> Result<()> {
+    let buffer = crate::MusaBuffer::from_tensor(tensor).map_err(Error::Other)?;
+    if buffer.len() < needed {
+        return Err(Error::Other(format!(
+            "MUSA argmax {what} storage holds {} bytes but {needed} are required",
+            buffer.len()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(apxinf_musa_available)]
@@ -99,4 +123,118 @@ fn launch(
     _cols: usize,
 ) -> Result<()> {
     Err(native_unavailable("sampling::argmax"))
+}
+
+#[cfg(all(test, apxinf_musa_available))]
+mod tests {
+    //! Device tests for the greedy selector.
+    //!
+    //! The kernel's contract is entirely integer/order based, so the reference
+    //! below is the same scan written on the host and the comparison is exact:
+    //! a wrong thread reduction or a missing remap shows up as a different id,
+    //! not as a rounding difference.
+    //!
+    //! Needs a MUSA device, so every case is `#[ignore]`d:
+    //! `cargo test -p apxinf-musa --lib -- --ignored --nocapture`.
+
+    use apxinf_core::{DType, Shape};
+
+    use crate::buffer::MusaBuffer;
+    use crate::context::MusaContext;
+    use crate::kernels::sampling::argmax_remap_bf16;
+    use crate::kernels::test_support::{from_bf16_bits, to_bf16_bits, upload, values};
+
+    fn i32_buffer(ctx: &MusaContext, entries: &[i32]) -> MusaBuffer {
+        let bytes: Vec<u8> = entries.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate int32 buffer");
+        buffer.copy_from_host(&bytes).expect("upload int32 buffer");
+        buffer
+    }
+
+    fn i32_tensor(buffer: &MusaBuffer, len: usize) -> apxinf_core::Tensor {
+        buffer
+            .as_tensor(Shape::new(vec![len]), DType::I32)
+            .expect("view as int32")
+    }
+
+    fn read_i32(tensor: &apxinf_core::Tensor) -> i32 {
+        let buffer = MusaBuffer::from_tensor(tensor).expect("device tensor");
+        let mut bytes = [0u8; 4];
+        buffer.copy_to_host(&mut bytes).expect("read back");
+        i32::from_le_bytes(bytes)
+    }
+
+    /// Ties resolve to the **last** index attaining the maximum: each thread
+    /// keeps the first max in its own strided subsequence, and the reduction
+    /// compares `(ordered(value), index)`, so the higher index wins.
+    fn reference(logits: &[f32], remap: Option<&[i32]>) -> i32 {
+        let mut best = f32::NEG_INFINITY;
+        let mut index = 0usize;
+        for (position, value) in logits.iter().enumerate() {
+            if *value >= best {
+                best = *value;
+                index = position;
+            }
+        }
+        match remap {
+            Some(table) => table[index],
+            None => index as i32,
+        }
+    }
+
+    fn rounded(values: &[f32]) -> Vec<f32> {
+        values
+            .iter()
+            .map(|value| from_bf16_bits(to_bf16_bits(*value)))
+            .collect()
+    }
+
+    fn select(
+        ctx: &MusaContext,
+        logits: &apxinf_core::Tensor,
+        remap: Option<&apxinf_core::Tensor>,
+    ) -> i32 {
+        let output_buffer = MusaBuffer::alloc_zeros(4, ctx.device_id()).expect("allocate output");
+        let mut output = i32_tensor(&output_buffer, 1);
+        argmax_remap_bf16(ctx, logits, remap, &mut output).expect("native argmax");
+        ctx.stream().synchronize().expect("synchronise");
+        read_i32(&output)
+    }
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn argmax_remap_bf16_matches_the_reference_and_remaps() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        // The FAST vocabulary's full width, so the single-block grid-stride
+        // loop is exercised at the size the model actually runs.
+        let cols = 2112usize;
+        let host = rounded(&values(cols, 0x51ee_d123));
+        let logits = upload(&ctx, &host, Shape::new(vec![1, cols]));
+        assert_eq!(select(&ctx, &logits, None), reference(&host, None));
+
+        let table: Vec<i32> = (0..cols as i32).map(|column| 255_000 + column).collect();
+        let table_buffer = i32_buffer(&ctx, &table);
+        let table_tensor = i32_tensor(&table_buffer, cols);
+        assert_eq!(
+            select(&ctx, &logits, Some(&table_tensor)),
+            reference(&host, Some(&table)),
+            "the remap table must replace the column index"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn argmax_remap_bf16_breaks_ties_on_the_higher_index() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let cols = 2112usize;
+        let mut host = rounded(&values(cols, 0x0bad_cafe));
+        for value in host.iter_mut() {
+            *value = value.min(0.5);
+        }
+        // Two columns share the maximum; the kernel keeps the later one.
+        host[7] = 1.0;
+        host[1200] = 1.0;
+        let logits = upload(&ctx, &host, Shape::new(vec![1, cols]));
+        assert_eq!(select(&ctx, &logits, None), 1200);
+    }
 }

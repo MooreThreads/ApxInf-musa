@@ -166,7 +166,6 @@ pub fn language_layer_bf16(
     config: Pi0FastLanguageConfig,
     weights: &Bf16DeviceLanguageLayer,
     input: &Tensor,
-    compute_tail: bool,
     position_offset: usize,
     rms_eps: f32,
     rope_theta: f32,
@@ -188,13 +187,6 @@ pub fn language_layer_bf16(
         position_offset,
     )?;
     let tokens = input.shape().dims()[0];
-    if !compute_tail {
-        return Ok(Bf16LanguageLayerOutput {
-            hidden: input.clone(),
-            key: key.reshape(vec![tokens, config.head_dim])?,
-            value: value.reshape(vec![tokens, config.head_dim])?,
-        });
-    }
     let attention = super::attention_mqa(ctx, &query, &key, &value, tokens)?
         .reshape(vec![tokens, config.num_heads * config.head_dim])?;
     let projected = plain_gemm(ctx, &attention, &weights.output.weight)?;
@@ -239,11 +231,10 @@ pub fn language_layer_bf16(
 /// that split matters numerically: doing the projection in BF16 changes the
 /// autoregressive action tokens. On this backend the projection is one muBLAS
 /// FP32 GEMM and the epilogue one custom kernel.
-pub fn vision_patch_embed_f32_bf16(
+pub fn vision_patch_projection_f32(
     ctx: &Context,
     weights: &VisionPatchEmbeddingF32,
     patches: &Tensor,
-    patches_per_view: usize,
 ) -> Result<Tensor> {
     let dims = patches.shape().dims();
     let weight_dims = weights.weight.shape().dims();
@@ -252,15 +243,40 @@ pub fn vision_patch_embed_f32_bf16(
             "PI0-FAST FP32 patch GEMM shape mismatch: {dims:?} @ {weight_dims:?}"
         )));
     }
-    let mut projection = ctx.allocate_output(Shape::new(vec![dims[0], weight_dims[1]]), DType::F32)?;
+    let projection = ctx.allocate_output(Shape::new(vec![dims[0], weight_dims[1]]), DType::F32)?;
     ops::matmul_f32(ctx, patches, &weights.weight, &projection)?;
+    Ok(projection)
+}
+
+/// The FP32 position/bias epilogue, separate from the muBLAS GEMM above.
+///
+/// The split exists because muBLAS's FP32 GEMM is not stream-capturable on this
+/// stack: a prepared plan runs the projection eagerly and captures everything
+/// from this kernel onward, which is also why the pair stays two functions
+/// rather than one.
+pub fn vision_patch_position_f32_bf16(
+    ctx: &Context,
+    weights: &VisionPatchEmbeddingF32,
+    projection: &Tensor,
+    patches_per_view: usize,
+) -> Result<Tensor> {
     ops::add_position_f32_bf16(
         ctx,
-        &projection,
+        projection,
         weights.bias.as_ref(),
         &weights.position,
         patches_per_view,
     )
+}
+
+pub fn vision_patch_embed_f32_bf16(
+    ctx: &Context,
+    weights: &VisionPatchEmbeddingF32,
+    patches: &Tensor,
+    patches_per_view: usize,
+) -> Result<Tensor> {
+    let projection = vision_patch_projection_f32(ctx, weights, patches)?;
+    vision_patch_position_f32_bf16(ctx, weights, &projection, patches_per_view)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -325,101 +341,15 @@ pub fn vision_layer_bf16(
     Ok(output)
 }
 
-/// Project one activation row through `weight`.
+/// One cached (single-token) language layer.
 ///
-/// This is the single seam between the decode layer and its projection
-/// backend, and it deliberately uses the formal GEMM semantic. The CUDA
-/// runtime's note on why a dedicated matrix-vector kernel was tried and removed
-/// applies here unchanged: the decode loop has no budget for a different
-/// summation order, because argmax turns one-ulp ties into different action
-/// tokens.
-fn projection(ctx: &Context, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    plain_gemm(ctx, input, weight)
-}
-
-/// One cached (single-token) language layer evaluated through the decode
-/// projection seam so a decode-specific backend has a place to live.
-///
-/// This is `language_layer_cached_bf16` with the same norms, the same RoPE,
-/// the same fused residual paths and the same `gelu(gate) * up` epilogue, but
-/// every projection goes through [`projection`]. Keeping the GeGLU as a matmul
-/// followed by `pointwise::geglu` instead of the fused epilogue costs a
-/// few tens of kilobytes of traffic at one token, against a hundred megabytes
-/// of weights.
+/// Same norms, RoPE, fused residual paths and `gelu(gate) * up` epilogue as the
+/// prefill layer; the only difference is that K/V land in the persistent cache
+/// instead of a fresh buffer. Keeping the GeGLU as a matmul followed by
+/// `pointwise::geglu` instead of the fused epilogue costs a few tens of
+/// kilobytes of traffic at one token, against a hundred megabytes of weights.
 #[allow(clippy::too_many_arguments)]
 pub fn language_layer_cached_decode_bf16(
-    ctx: &Context,
-    config: Pi0FastLanguageConfig,
-    weights: &Bf16DeviceLanguageLayer,
-    input: &Tensor,
-    key_cache: &Tensor,
-    value_cache: &Tensor,
-    position_offset: usize,
-    rms_eps: f32,
-    rope_theta: f32,
-) -> Result<Tensor> {
-    let tokens = input.shape().dims()[0];
-    let mut normalized = ctx.allocate_output(input.shape().clone(), input.dtype())?;
-    ops::rms_norm(
-        ctx,
-        ops::RmsNormArgs::new(input, &weights.input_norm_scale, &mut normalized, rms_eps),
-    )?;
-    let qkv = projection(ctx, &normalized, &weights.qkv.weight)?;
-    let q = split_qkv_rope_into_cache(
-        ctx,
-        &qkv,
-        weights.qkv.bias.as_ref(),
-        config.num_heads,
-        config.num_kv_heads,
-        config.head_dim,
-        rope_theta,
-        position_offset,
-        key_cache,
-        value_cache,
-        position_offset,
-    )?;
-    let attention =
-        super::attention_mqa(ctx, &q, key_cache, value_cache, position_offset + tokens)?
-            .reshape(vec![tokens, config.num_heads * config.head_dim])?;
-    let projected = projection(ctx, &attention, &weights.output.weight)?;
-    let mut residual = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;
-    let mut normalized = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;
-    ops::bias_residual_rms_norm(
-        ctx,
-        ops::BiasResidualRmsNormArgs::new(
-            &projected,
-            weights.output.bias.as_ref(),
-            input,
-            &weights.post_attention_norm_scale,
-            &mut residual,
-            &mut normalized,
-            rms_eps,
-        ),
-    )?;
-    let gate_up = projection(ctx, &normalized, &weights.gate_up.weight)?;
-    let activated = geglu(ctx, &gate_up)?;
-    let projected = projection(ctx, &activated, &weights.down.weight)?;
-    let mut hidden = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;
-    ops::bias_residual(
-        ctx,
-        ops::BiasResidualArgs::new(
-            &projected,
-            weights.down.bias.as_ref(),
-            &residual,
-            &mut hidden,
-        ),
-    )?;
-    Ok(hidden)
-}
-
-/// The LM head uses the same decode-tuned projection; at one token it is the
-/// widest projection in the model and dominates the per-step weight read.
-pub(super) fn decode_projection(ctx: &Context, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
-    projection(ctx, input, weight)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn language_layer_cached_bf16(
     ctx: &Context,
     config: Pi0FastLanguageConfig,
     weights: &Bf16DeviceLanguageLayer,
@@ -468,7 +398,8 @@ pub fn language_layer_cached_bf16(
             rms_eps,
         ),
     )?;
-    let activated = geglu_gemm(ctx, &normalized, &weights.gate_up.weight)?;
+    let gate_up = plain_gemm(ctx, &normalized, &weights.gate_up.weight)?;
+    let activated = geglu(ctx, &gate_up)?;
     let projected = plain_gemm(ctx, &activated, &weights.down.weight)?;
     let mut hidden = ctx.allocate_output(projected.shape().clone(), DType::BF16)?;
     ops::bias_residual(

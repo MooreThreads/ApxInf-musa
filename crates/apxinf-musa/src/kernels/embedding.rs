@@ -79,6 +79,33 @@ pub fn lookup_bf16_into(
     output: &mut Tensor,
     tokens: usize,
 ) -> Result<()> {
+    lookup_bf16_into_impl(ctx, table, ids, output, tokens, true)
+}
+
+/// Same gather for ids this crate produced itself.
+///
+/// The π0-FAST decode loop feeds its own argmax output -- already remapped into
+/// the table's rows -- straight back in. Re-reading those ids to host-check them
+/// would put a device-to-host round trip inside every generated token, which
+/// dominates an m=1 step, so this entry point skips the check.
+pub fn lookup_bf16_into_trusted(
+    ctx: &MusaContext,
+    table: &Tensor,
+    ids: &MusaBuffer,
+    output: &mut Tensor,
+    tokens: usize,
+) -> Result<()> {
+    lookup_bf16_into_impl(ctx, table, ids, output, tokens, false)
+}
+
+fn lookup_bf16_into_impl(
+    ctx: &MusaContext,
+    table: &Tensor,
+    ids: &MusaBuffer,
+    output: &mut Tensor,
+    tokens: usize,
+    check_ids: bool,
+) -> Result<()> {
     let (vocab, width) = require_matrix_bf16(ctx, table, "embedding lookup", "table")?;
     if tokens == 0 {
         return Err(Error::Other(
@@ -101,7 +128,7 @@ pub fn lookup_bf16_into(
         )));
     }
     require_output_matrix(ctx, output, tokens, width, "embedding lookup", "out")?;
-    launch_lookup(ctx, table, ids, output, tokens, width, vocab)
+    launch_lookup(ctx, table, ids, output, tokens, width, vocab, check_ids)
 }
 
 /// The bf16 value `sqrtf(width)` rounds to, as an f32.
@@ -156,8 +183,9 @@ fn launch_lookup(
     tokens: usize,
     width: usize,
     vocab: usize,
+    check_ids: bool,
 ) -> Result<()> {
-    if !crate::workspace::is_capturing() {
+    if check_ids && !crate::workspace::is_capturing() {
         let mut raw = vec![0u8; tokens * std::mem::size_of::<u32>()];
         ids.copy_to_host(&mut raw)
             .map_err(|message| Error::Other(format!("MUSA embedding lookup ids: {message}")))?;
@@ -202,6 +230,7 @@ fn launch_lookup(
     _tokens: usize,
     _width: usize,
     _vocab: usize,
+    _check_ids: bool,
 ) -> Result<()> {
     Err(native_unavailable("embedding::lookup_bf16"))
 }
@@ -632,5 +661,55 @@ mod tests {
             "unhelpful refusal: {error}"
         );
         println!("  position embedding refused: {error}");
+    }
+
+    fn upload_f32(ctx: &MusaContext, host: &[f32], dims: &[usize]) -> Tensor {
+        let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+        let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate f32 operand");
+        buffer.copy_from_host(&bytes).expect("upload f32 operand");
+        buffer
+            .as_tensor(Shape::new(dims.to_vec()), DType::F32)
+            .expect("view as f32")
+    }
+
+    /// `add_position_f32_bf16`: FP32 projection plus a per-view position row
+    /// and an optional bias, rounded once to BF16 per element.
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn add_position_f32_bf16_adds_both_tables_and_rounds_once() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let (tokens_per_view, views, cols) = (4usize, 2usize, 6usize);
+        let rows = tokens_per_view * views;
+        let projection = values(rows * cols, 0x1234_5678);
+        let position = values(tokens_per_view * cols, 0x0f0f_2222);
+        let bias = values(cols, 0x7777_1234);
+        let projection_device = upload_f32(&ctx, &projection, &[rows, cols]);
+        let position_device = upload_f32(&ctx, &position, &[tokens_per_view, cols]);
+        let bias_device = upload_f32(&ctx, &bias, &[cols]);
+
+        for use_bias in [false, true] {
+            let output = super::add_position_f32_bf16(
+                &ctx,
+                &projection_device,
+                use_bias.then_some(&bias_device),
+                &position_device,
+                tokens_per_view,
+            )
+            .expect("native FP32 position embedding");
+            ctx.stream().synchronize().expect("synchronise");
+
+            let mut expected = Vec::with_capacity(rows * cols);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let mut value =
+                        projection[row * cols + col] + position[(row % tokens_per_view) * cols + col];
+                    if use_bias {
+                        value += bias[col];
+                    }
+                    expected.push(from_bf16_bits(to_bf16_bits(value)));
+                }
+            }
+            assert_eq!(read_back(&output), expected, "use_bias={use_bias}");
+        }
     }
 }

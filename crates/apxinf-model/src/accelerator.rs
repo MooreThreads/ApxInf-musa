@@ -39,10 +39,11 @@ pub(crate) fn create_backend_with_recipe_options(
         Device::Hip(id) => hip::create(id),
         #[cfg(not(feature = "hip"))]
         Device::Hip(_) => Err(Error::Other("HIP support not compiled in".into())),
-        // No `dyn Backend` family is ported to MUSA: PI0.5 reaches it through
-        // its own concrete seam in `musa_pi05/`. Both arms spell `Error` out in
-        // full because the import above is gone exactly when every other
-        // backend feature is on, and one of these two arms always compiles.
+        // No `dyn Backend` family is ported to MUSA: PI0.5 and π0-FAST reach
+        // it through their own concrete seams (`musa_pi05/`, `musa_pi0fast/`).
+        // Both arms spell `Error` out in full because the import above is gone
+        // exactly when every other backend feature is on, and one of these two
+        // arms always compiles.
         #[cfg(feature = "musa")]
         Device::Musa(_) => Err(apxinf_core::Error::UnsupportedDevice(device)),
         #[cfg(not(feature = "musa"))]
@@ -69,8 +70,9 @@ pub(crate) mod hip {
 
 /// Moore Threads seam.
 ///
-/// No `dyn Backend` family is ported to MUSA — PI0.5 reaches the device through
-/// its own concrete port in `musa_pi05/`, which owns every device import. What
+/// No `dyn Backend` family is ported to MUSA — PI0.5 and π0-FAST reach the
+/// device through their own concrete ports (`musa_pi05/`, `musa_pi0fast/`),
+/// which own every device import. What
 /// the model layer needs from this backend is the profiling marker, so it is
 /// re-exported here and `profiling::trace` reaches it the same way it reaches
 /// `apxinf_cuda_new::nvtx`. That module picks one backend for the whole process,
