@@ -162,10 +162,10 @@ pub enum W4Layout {
     /// `[n][k/2]` bytes with two consecutive k per byte, plus an `[n][groups]`
     /// scale table. Consumed by the decode kernel.
     NMajor,
-    /// `[k][n/2]` bytes with two consecutive n per byte, plus a
-    /// `[groups][n]` scale plane. Consumed by the fused assembly GEMM.
+    /// Fused G16: down uses `[k][n/2]`; gate/up uses `[n/128][k][64]`.
+    /// Both use a shifted `[groups][n]` BF16 scale plane.
     KMajorFused,
-    /// Same nibble layout as [`W4Layout::KMajorFused`] but in the unshifted
+    /// Plain `[k][n/2]` nibble layout in the unshifted
     /// scale domain, consumed by the expanding decode kernel.
     KMajorDecode,
 }
@@ -231,11 +231,11 @@ impl W4LinearWeights {
         let (k,n)=(dims[0],dims[1]);
         let groups=k.div_ceil(group_size);
         let (bytes,table)=pack_w4(&weight.to_f32_vec()?,k,n,group_size,clip_ratio)?;
-        // The fused ASM GEMM consumes `[k][n/2]` nibbles with a `[groups][n]`
+        // The fused ASM GEMM consumes K-major nibbles (gate/up in N slabs) with a `[groups][n]`
         // plane, so repack on the host and drop the `[n][k/2]` copy instead of
         // holding both: device residency stays identical to the two-stage path.
         let fused = std::env::var_os("APXINF_W4_FUSED").is_some()
-            && ((n, k) == (32768, 2048) || (group_size == 16 && (n, k) == (2048, 16384)));
+            && group_size == 16 && matches!((n, k), (32768, 2048) | (2048, 16384));
         // The two-stage decoder expands k-major nibbles straight into its
         // `[k][n]` scratch (no shared-memory transpose, one scale fetch per 16
         // k). Its scales stay in the same domain as the weight's, unlike the
@@ -243,6 +243,17 @@ impl W4LinearWeights {
         let kmajor=!fused && group_size==16 && n%8==0 && k%16==0;
         let (bytes,scales,layout,scale_shape)=if fused {
             let (kn,plane)=pack_w4_kn(&bytes,&table,k,n,group_size)?;
+            // Each gate/up CTA streams one contiguous 128-column weight slab.
+            let kn = if (n, k) == (32768, 2048) {
+                let mut slabs = vec![0; kn.len()];
+                for (tile, slab) in slabs.chunks_exact_mut(k * 64).enumerate() {
+                    for (row, out) in slab.chunks_exact_mut(64).enumerate() {
+                        let start = row * (n / 2) + tile * 64;
+                        out.copy_from_slice(&kn[start..start + 64]);
+                    }
+                }
+                slabs
+            } else { kn };
             (kn,plane,W4Layout::KMajorFused,vec![groups,n])
         } else if kmajor {
             let (kn,plane)=pack_w4_kn_plain(&bytes,&table,k,n,group_size)?;

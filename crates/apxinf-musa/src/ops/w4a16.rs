@@ -49,11 +49,11 @@ pub fn linear(
         let aa = MusaBuffer::from_tensor(a).map_err(Error::Other)?;
         let ss = MusaBuffer::from_tensor(w.scales).map_err(Error::Other)?;
         let cc = MusaBuffer::from_tensor(out).map_err(Error::Other)?;
-        // Fused path: the packed weight is already `[k][n/2]` with a
+        // Fused path: the weight is already in kernel-specific packed layout with a
         // `[k/16][n]` scale plane, so the decode pass disappears entirely.
         let down_fused = group == 16 && (w.n, w.k) == (2048, 16384);
         if std::env::var_os("APXINF_W4_FUSED").is_some()
-            && (down_fused || (w.n, w.k) == (32768, 2048))
+            && group == 16 && (down_fused || (w.n, w.k) == (32768, 2048))
         {
             let groups = kp / group;
             if w.scales.dtype() != DType::BF16 || w.scales.shape().dims() != [groups, w.n] {
@@ -68,7 +68,14 @@ pub fn linear(
                     (aa.ptr() as *const u8).add(offset*w.k*2).cast(), w.packed.ptr(), ss.ptr(),
                     (cc.ptr() as *mut u8).add(offset*w.n*2).cast(),rows as i32,w.n as i32,w.k as i32,id,ctx.stream().handle()),"w4a16 fused gemm").map_err(Error::Other) }
             };
-            if down_fused { let tail=dims[0]%256; let body=dims[0]-tail; launch(body,tail,20)?; launch(0,body,19)?; } else {launch(0,dims[0],16)?;}
+            let tail = dims[0] % 256;
+            let body = dims[0] - tail;
+            // The tail and body write disjoint rows. Both consume the full K dimension.
+            let (tail_id, body_id) = if down_fused { (20, 19) } else if tail <= 32 {
+                (23, 21)
+            } else { (22, 21) };
+            launch(body, tail, tail_id)?;
+            launch(0, body, body_id)?;
             return Ok(());
         }
         let groups = kp / group;

@@ -126,6 +126,9 @@ const KernelInfo kKernelTable[] = {
     {Arch::Mp22, KernelId::Mp22Bf16Nn256_256x128WideNFast, DType::Bf16, Layout::Nn,
      Schedule::WideNFast, kMp22Bf16Nn256_256x128WideNFast, kMp22Bf16Nn256_256x128WideNFastSize,
      "asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", 256, 128, 256, 32},
+    {Arch::Mp22,static_cast<KernelId>(21),DType::Bf16,Layout::Nn,Schedule::Standard,kgate_body,kgate_bodySize,"gate_body",256,128,256,32},
+    {Arch::Mp22,static_cast<KernelId>(22),DType::Bf16,Layout::Nn,Schedule::Standard,kgate_tail64,kgate_tail64Size,"gate_tail64",64,128,128,32},
+    {Arch::Mp22,static_cast<KernelId>(23),DType::Bf16,Layout::Nn,Schedule::Standard,kgate_tail32,kgate_tail32Size,"gate_tail32",32,128,128,32},
     // Fused W4A16: packed int4 B tile with an in-loop G16 group-scale multiply.
     // `k_alignment` is 16: the main loop steps 16-wide k-groups.
     {Arch::Mp22, KernelId::Mp22Bf16Nn128_128x128W4a16, DType::Bf16, Layout::Nn,
