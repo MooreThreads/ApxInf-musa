@@ -310,6 +310,14 @@ One or two views, batch 1. Best recorded P50.
 
 [Details](doc/gr00t-n1.7.md).
 
+### Moore Threads MUSA
+
+On M1000, the measured two-view graph P50 is 304.96 ms for PI0.5 INT8
+and 266.735 ms for GR00T N1.7 BF16. On S5000, static FP8 reaches 21.92 ms
+for PI0.5 and 16.0896 ms for GR00T N1.7. These use MUSA-specific benchmark
+fixtures; see the [MUSA performance report](doc/musa-backend.md#performance)
+for measurement boundaries, accuracy and tactics provenance.
+
 ### Qwen3.8-27B-NVFP4
 
 Text LLM, 48 Gated DeltaNet + 16 full-attention layers, mixed NVFP4/FP8.
@@ -436,6 +444,10 @@ toolchain. If `nvcc --version` or `cargo --version` fails, set them up first:
 
 - [NVIDIA build environment](#nvidia-build-environment)
 - [Rust toolchain](#rust-toolchain)
+
+For Moore Threads GPUs, use the `musa` feature and set `APXINF_MUSA_ARCH` to
+`mp_22` for M1000 or `mp_31` for S5000. The [MUSA backend guide](doc/musa-backend.md)
+lists toolkit setup, supported model variants, wheel builds, and launch examples.
 
 
 ## Using ApxInf from Python

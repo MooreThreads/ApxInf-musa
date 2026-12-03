@@ -208,7 +208,7 @@ not copied into the read-only checkpoint and is not committed to this tree.
 - Fuse quantization, normalization, RoPE, attention, and projection epilogues to reduce kernel launches and intermediate tensors.
 - GR00T explicitly selects optimized operations; shared default paths and interfaces remain compatible.
 
-## Best measured performance
+## Measured performance
 
 | Device | Precision | 1-view P50 | 2-view P50 |
 | --- | --- | ---: | ---: |
@@ -217,12 +217,16 @@ not copied into the read-only checkpoint and is not committed to this tree.
 | Orin | BF16 | 75.778 ms | 84.864 ms |
 | Orin | W8A8 | 56.711 ms | 64.924 ms |
 | gfx1151 (HIP, BF16, graph) | BF16 | — | 73.1 ms |
-| MTT S5000 (MUSA) | BF16 | — | 23.1 ms (2026-11-17) |
-| MTT S5000 (MUSA) | static FP8 | — | 17.46 ms (2026-11-17) |
+| MTT M1000 (MUSA) | BF16 | — | 266.735 ms |
+| MTT S5000 (MUSA) | BF16 | — | 21.8226 ms |
+| MTT S5000 (MUSA) | static FP8 | — | **16.0896 ms** |
 
-The S5000 rows are the 145-token preprocessed fixture on an idle card, not the
-LIBERO simulator; see `doc/musa-backend.md` for the FP8 route, fusion
-inventory, tactics regeneration and the rejected native plain-GEMM prototype.
+The MUSA rows are the 145-token preprocessed fixture, two views, `require-graph`,
+warmup 10 / iterations 100, 3 repetitions, on commit `8e0fac0`; the M1000 data
+uses the MTT E300 64 GB module with compute-only high-performance mode enabled
+(the card held ~6.4 GiB), and the S5000 was idle. They are not the LIBERO simulator;
+see `doc/musa-backend.md#performance` for the route, tactics database, capture
+and the accuracy gate.
 
 ## LIBERO-10 task accuracy
 
@@ -251,16 +255,15 @@ Build the example once; later runs reuse it:
 ```sh
 cargo build --release -p apxinf-model --features cuda --example gr00t_bench
 python scripts/bench_gr00t.py \
-  --checkpoint /models/GR00T-N1.7-LIBERO/libero_10 \
-  --backbone /models/GR00T-N1.7-LIBERO/libero_10/assets/cosmos \
-  --fixture devlocal/gr00t/fixtures/libero-two-view \
-  --precision bf16 \
-  --warmup 10 \
-  --iterations 50
+  --model-dir /models/GR00T-N1.7-LIBERO/libero_10 \
+  --model-variant bf16 --views 2 --warmup 30 --samples 200 \
+  --binary target/release/examples/gr00t_bench \
+  --tactics devlocal/gr00t/results/thor-bf16-2v-tactics.json --autotune \
+  --out devlocal/gr00t/results/thor-bf16-2v.json
 ```
 
-Use `--calibration` for FP8, `--tactics` for an explicit tactic database, and
-`--reference` for a numerical parity gate. When the installed CUDA/cuBLAS or
+Use `--calibration` for FP8 and `--tactics` for an explicit tactic database.
+When the installed CUDA/cuBLAS or
 kernel implementation version does not match a stored database, pass an
 explicit new `--tactics` path together with `--autotune`; never rewrite the
 bundled database merely to bypass provenance validation. The report records
@@ -274,7 +277,7 @@ The MUSA implementation is a self-contained backend-native port under
 `crates/apxinf-model/src/musa_gr00t/`; it does not import or modify the CUDA
 `gr00t/` implementation. The maintained MUSA scope is batch 1, two camera
 grids, explicit processor-owned initial noise, and preprocessed tensors from
-NVIDIA's official processor. BF16 runs on every generation; calibrated static
+the official processor. BF16 runs on every generation; calibrated static
 FP8 runs only on native-E4M3 hardware (`MP31`, S5000/S4000) and is rejected at
 load on `MP22` and on builds without the muDNN FP8 route. INT8 is rejected on
 MUSA. `precision="auto"` stays BF16; FP8 is an explicit choice that requires a
@@ -294,10 +297,10 @@ python scripts/gr00t/bench_apxinf_musa_rust.py \
   --checkpoint path_to/GR00T-N1.7-LIBERO/libero_10 \
   --backbone path_to/Cosmos-Reason2-2B \
   --fixture path_to/libero-two-view \
-  --reference path_to/orin_gold/debug.npz \
+  --reference path_to/reference/debug.npz \
   --execution require-graph \
   --warmup 10 \
-  --iterations 50 \
+  --iterations 100 \
   --output path_to/gr00t-musa-bf16.json
 ```
 
@@ -308,7 +311,7 @@ by the shared model-neutral `CalibrationRunner` through
 seam). The MUSA FP8 executor quantizes every backbone and action-head linear
 with per-tensor E4M3 scales; activations, biases, normalization and attention
 stay BF16, matching the CUDA static-FP8 boundaries. See
-`doc/musa-backend.md` for the FP8 route and the measured S5000 numbers.
+`doc/musa-backend.md#performance` for the route, tactics and measured numbers.
 
 The benchmark defaults to strict prepared Graph execution (`require-graph`) and
 requires the runtime to report `musa-graph`; capture failure is an error rather
@@ -404,15 +407,15 @@ and install the MUSA wheel in the intended Python environment:
 APXINF_MUSA_ARCH=mp_22 maturin build --release \
   --manifest-path crates/apxinf-py/Cargo.toml --features musa \
   --interpreter python --compatibility linux --out path_to/wheels
-python -m pip install path_to/wheels/apxinf_py-0.1.0-cp310-cp310-linux_aarch64.whl
+python -m pip install path_to/wheels/apxinf_py-0.1.0-cp310-cp310-linux_x86_64.whl
 
 python scripts/gr00t/bench_apxinf_musa_wheel.py \
   --precision bf16 \
   --checkpoint path_to/GR00T-N1.7-LIBERO/libero_10 \
   --backbone path_to/Cosmos-Reason2-2B \
   --fixture path_to/libero-two-view \
-  --reference path_to/orin_gold/debug.npz \
-  --execution require-graph --warmup 10 --iterations 50 \
+  --reference path_to/reference/debug.npz \
+  --execution require-graph --warmup 10 --iterations 100 \
   --output path_to/gr00t-musa-wheel.json
 ```
 
@@ -431,20 +434,24 @@ normalization, and RoPE fallbacks; 145 is a measured profile, not a required
 constant. MUSA-specific assembly images are selected inside the backend
 dispatcher and never by model-layer kernel names.
 
-The repository's shared LIBERO evaluator selects the GR00T state adapter while
-leaving the existing OpenPI state wire format unchanged for other policies:
+On MUSA, the shared LIBERO evaluator uses the GR00T state adapter and the
+checkpoint's official processor:
 
 ```bash
 python scripts/eval_libero.py \
-  --backend in-process \
+  --backend in-process --device musa:0 \
   --model-dir /models/GR00T-N1.7-LIBERO/libero_10 \
-  --model-variant bf16 --views 2 --warmup 30 --samples 200 \
-  --tactics devlocal/gr00t-bench/thor-bf16-2v.json --autotune \
-  --binary target/release/examples/gr00t_bench \
-  --out devlocal/gr00t-bench/thor-bf16-2v-results.json
+  --precision bf16 \
+  --suite libero_10 \
+  --trials-per-task 10 \
+  --max-steps 720 \
+  --replan-steps 8 \
+  --results-jsonl devlocal/gr00t/results/libero-musa-bf16.jsonl \
+  --summary-json devlocal/gr00t/results/libero-musa-bf16-summary.json
 ```
 
-Run `--views 1` and `--views 2` for every supported table row:
+For the CUDA [fixed-input benchmark](#fixed-input-benchmark), run `--views 1`
+and `--views 2` for every supported table row:
 
 | Hardware | `--model-variant` | Additional input |
 |---|---|---|
@@ -463,7 +470,7 @@ the source commit, binary hash and calibration/tactic hashes with each run.
 
 Robo's `scripts/bench_gr00t.py` forwards to this same implementation in its
 pinned ApxInf checkout. It takes the same arguments. The table retains the
-previously published results; use the command above for new measurements.
+previously published results; use the fixed-input benchmark for new measurements.
 
 Real LIBERO task evaluation uses simulator observations through the shared
 evaluator. It selects GR00T's named state and decoded-gripper adapter:
