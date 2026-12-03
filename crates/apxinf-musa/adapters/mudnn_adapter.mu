@@ -16,11 +16,18 @@
 // `mublas_adapter.mu` and the two FA adapters return their own status types;
 // this one returns `int` because muDNN's own Run() does, and translating would
 // mean inventing a mapping for codes this file does not own.
+#if __has_include(<mudnncxx/mudnn.h>)
+#include <mudnncxx/mudnn.h>
+#else
 #include <mudnn.h>
+#endif
 #include <musa_runtime.h>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -29,6 +36,7 @@
 
 namespace {
 namespace md = musa::dnn;
+
 
 // This adapter's own failure codes. 1000 and up, so they cannot collide with a
 // `md::Status` value, and named, so a caller reading `status 1004` can find out
@@ -86,12 +94,20 @@ struct Matmul {
   md::Tensor a, w, y;
   md::MatMul operation;
   Scratch scratch;
-  Matmul(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+  md::Tensor bias, side;
+  Matmul(int m,int n,int k,musaStream_t stream,bool biased=false,bool residual=false) : scratch(stream) {
     for(auto p:{&a,&w,&y}) check(p->SetType(md::Tensor::Type::BFLOAT16));
     check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n})); check(y.SetNdInfo({m,n}));
     check(operation.SetTranspose(false,false));
     check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
-    check(operation.SetAlpha(1)); check(operation.SetBeta(0));
+    check(operation.SetAlpha(1)); check(operation.SetBeta(residual ? 1 : 0));
+    if(residual) {
+      check(side.SetType(md::Tensor::Type::BFLOAT16)); check(side.SetNdInfo({m,n}));
+    }
+    if(biased) {
+      check(bias.SetType(md::Tensor::Type::BFLOAT16)); check(bias.SetNdInfo({n}));
+      check(operation.SetGamma(1));
+    }
     check(operation.SetDeterministic(true));
   }
 };
@@ -209,13 +225,240 @@ struct GeneralFlash {
   }
   ~GeneralFlash() { if(lse_buffer) musaFree(lse_buffer); }
 };
+
+struct DeviceFree {
+  void operator()(void* ptr) const { if(ptr) musaFree(ptr); }
+};
+using DeviceMemory = std::unique_ptr<void,DeviceFree>;
+DeviceMemory allocate_device(size_t bytes) {
+  void* ptr=nullptr;
+  if(musaMalloc(&ptr,bytes)!=musaSuccess) throw StatusError{kStatusAllocationFailed};
+  return DeviceMemory(ptr);
+}
+
+struct MaskedAttention {
+  md::Tensor q,k,v,y,mask,aux,dropout;
+  md::ScaledDotProductAttention operation;
+  Scratch scratch;
+  DeviceMemory aux_buffer;
+  MaskedAttention(int batch,int heads,int query_tokens,int key_tokens,
+                  int dim,bool flash,musaStream_t stream) : scratch(stream) {
+    for(auto p:{&q,&k,&v,&y}) check(p->SetType(md::Tensor::Type::BFLOAT16));
+    check(q.SetNdInfo({batch,heads,query_tokens,dim},
+      {heads*query_tokens*dim,query_tokens*dim,dim,1}));
+    check(y.SetNdInfo({batch,heads,query_tokens,dim},
+      {heads*query_tokens*dim,query_tokens*dim,dim,1}));
+    for(auto p:{&k,&v}) check(p->SetNdInfo({batch,heads,key_tokens,dim},
+      {heads*key_tokens*dim,key_tokens*dim,dim,1}));
+    check(mask.SetType(md::Tensor::Type::BOOL));
+    check(mask.SetNdInfo({query_tokens,key_tokens}));
+    if(flash) {
+      check(aux.SetType(md::Tensor::Type::FLOAT));
+      check(aux.SetNdInfo({batch,heads,query_tokens}));
+      check(operation.SetMaxSeqlenQ(query_tokens));
+      check(operation.SetMaxSeqlenK(key_tokens));
+    } else {
+      check(aux.SetType(md::Tensor::Type::BFLOAT16));
+      check(aux.SetNdInfo({batch,heads,query_tokens,key_tokens}));
+      check(operation.SetComputeMode(md::ScaledDotProductAttention::ComputeMode::TENSOR));
+    }
+    check(dropout.SetType(md::Tensor::Type::BOOL));
+    check(dropout.SetNdInfo({0}));
+    check(operation.SetBatchSize(batch));
+    check(operation.SetHeadsNum(heads));
+    check(operation.SetEmbedDim(heads*dim));
+    check(operation.SetScale(1./std::sqrt(double(dim))));
+    check(operation.SetMaskMode(false));
+    check(operation.SetCausal(false));
+    check(operation.SetTraining(false));
+    check(operation.SetDropoutP(0));
+    check(operation.SetIsDeterministic(true));
+    const size_t rows=size_t(batch)*heads*query_tokens;
+    aux_buffer=allocate_device(rows*(flash ? sizeof(float) : size_t(key_tokens)*sizeof(uint16_t)));
+    check(aux.SetAddr(aux_buffer.get()));
+  }
+};
+
+md::Tensor::Format channel_first_format(int rank) {
+  switch (rank) {
+    case 3: return md::Tensor::Format::NCW;
+    case 4: return md::Tensor::Format::NCHW;
+    case 5: return md::Tensor::Format::NCDHW;
+    default: throw StatusError{kStatusInvalidArgument};
+  }
+}
+
+void configure_bf16_tensor(md::Tensor& tensor, const int64_t* dims, int rank) {
+  if (!dims || rank < 1 || rank > 5) throw StatusError{kStatusInvalidArgument};
+  for (int i = 0; i < rank; ++i) {
+    if (dims[i] <= 0) throw StatusError{kStatusInvalidArgument};
+  }
+  check(tensor.SetType(md::Tensor::Type::BFLOAT16));
+  check(tensor.SetNdInfo(rank, dims));
+  if (rank >= 3) check(tensor.SetFormat(channel_first_format(rank)));
+}
+
+void configure_empty_bf16_tensor(md::Tensor& tensor) {
+  check(tensor.SetType(md::Tensor::Type::BFLOAT16));
+  check(tensor.SetNdInfo({0}));
+}
+
+void configure_contiguous_bf16_tensor(md::Tensor& tensor,const int64_t* dims,int rank) {
+  if(!dims||rank<1||rank>8) throw StatusError{kStatusInvalidArgument};
+  for(int i=0;i<rank;++i) if(dims[i]<=0) throw StatusError{kStatusInvalidArgument};
+  check(tensor.SetType(md::Tensor::Type::BFLOAT16));
+  check(tensor.SetNdInfo(rank,dims));
+}
+
+struct LayerNormOp {
+  md::Tensor input,weight,bias,output,mean,inv_var;
+  md::LayerNorm operation;
+  Scratch scratch;
+  DeviceMemory statistics;
+  bool affine;
+  LayerNormOp(int rows,int cols,double eps,bool use_affine,musaStream_t stream)
+      : scratch(stream),affine(use_affine) {
+    const int64_t matrix_dims[2]={rows,cols};
+    for(auto p:{&input,&output}) configure_contiguous_bf16_tensor(*p,matrix_dims,2);
+    if(affine) {
+      const int64_t affine_dims[1]={cols};
+      configure_contiguous_bf16_tensor(weight,affine_dims,1);
+      configure_contiguous_bf16_tensor(bias,affine_dims,1);
+    } else {
+      configure_empty_bf16_tensor(weight);
+      configure_empty_bf16_tensor(bias);
+    }
+    for(auto p:{&mean,&inv_var}) {
+      check(p->SetType(md::Tensor::Type::FLOAT));
+      check(p->SetNdInfo({rows}));
+    }
+    check(operation.SetAxis({1}));
+    check(operation.SetEpsilon(eps));
+    check(operation.SetVarMode(md::LayerNorm::VarMode::DIRECT));
+    const size_t bytes=size_t(rows)*2*sizeof(float);
+    statistics=allocate_device(bytes);
+    check(mean.SetAddr(statistics.get()));
+    check(inv_var.SetAddr(static_cast<unsigned char*>(statistics.get())+size_t(rows)*sizeof(float)));
+  }
+};
+
+struct RmsNormOp {
+  md::Tensor input,weight,output,inv_var;
+  md::RMSNorm operation;
+  DeviceMemory statistics;
+  RmsNormOp(int rows,int cols,double eps,musaStream_t) {
+    const int64_t matrix_dims[2]={rows,cols};
+    for(auto p:{&input,&output}) configure_contiguous_bf16_tensor(*p,matrix_dims,2);
+    configure_empty_bf16_tensor(weight);
+    check(inv_var.SetType(md::Tensor::Type::FLOAT));
+    check(inv_var.SetNdInfo({rows}));
+    check(operation.SetAxis({1}));
+    check(operation.SetEpsilon(eps));
+    check(operation.SetVarMode(md::RMSNorm::VarMode::DIRECT));
+    statistics=allocate_device(size_t(rows)*sizeof(float));
+    check(inv_var.SetAddr(statistics.get()));
+  }
+};
+
+// Adjacent-pair RoPE implemented entirely with muDNN tensor operators. The
+// strided BF16 descriptors expose even and odd lanes without a gather kernel;
+// the five cached F32 planes preserve the reference's single final BF16 cast.
+struct PairwiseRopeOp {
+  md::Tensor input_even,input_odd,output_even,output_odd,cos,sin;
+  md::Tensor even_f32,odd_f32,product_a,product_b,result;
+  md::Unary cast;
+  md::Binary multiply,add,subtract;
+  DeviceMemory workspace;
+  size_t plane_bytes=0;
+
+  PairwiseRopeOp(int batch,int tokens,int heads,int head_dim,musaStream_t) {
+    const int pairs=head_dim/2;
+    const int64_t pair_dims[4]={batch,tokens,heads,pairs};
+    // The model tensor is contiguous [B,H,T,D]; descriptors expose the
+    // strided even/odd planes as logical [B,T,H,D/2].
+    const int64_t pair_strides[4]={
+      int64_t(heads)*tokens*head_dim,
+      head_dim,
+      int64_t(tokens)*head_dim,
+      2,
+    };
+    for(auto p:{&input_even,&input_odd,&output_even,&output_odd}) {
+      check(p->SetType(md::Tensor::Type::BFLOAT16));
+      check(p->SetNdInfo(4,pair_dims,pair_strides));
+    }
+    for(auto p:{&even_f32,&odd_f32,&product_a,&product_b,&result}) {
+      check(p->SetType(md::Tensor::Type::FLOAT));
+      check(p->SetNdInfo(4,pair_dims));
+    }
+    const int64_t table_dims[4]={1,tokens,1,pairs};
+    for(auto p:{&cos,&sin}) {
+      check(p->SetType(md::Tensor::Type::FLOAT));
+      check(p->SetNdInfo(4,table_dims));
+    }
+    check(cast.SetMode(md::Unary::Mode::CAST));
+    check(multiply.SetMode(md::Binary::Mode::MUL));
+    check(add.SetMode(md::Binary::Mode::ADD));
+    check(subtract.SetMode(md::Binary::Mode::SUB));
+
+    plane_bytes=size_t(batch)*tokens*heads*pairs*sizeof(float);
+    workspace=allocate_device(5*plane_bytes);
+    auto* base=static_cast<unsigned char*>(workspace.get());
+    check(even_f32.SetAddr(base));
+    check(odd_f32.SetAddr(base+plane_bytes));
+    check(product_a.SetAddr(base+2*plane_bytes));
+    check(product_b.SetAddr(base+3*plane_bytes));
+    check(result.SetAddr(base+4*plane_bytes));
+  }
+};
+
+// Convolution is used by Fast-WAM's VAE and video patch embedding.  muDNN's
+// recommended algorithm and scratch allocation are shape/stream resources;
+// constructing them inside stream capture triggers runtime error 900.  Cache
+// both on the warmup traversal, just like Matmul and attention above.
+struct ConvolutionOp {
+  md::Tensor input,weight,bias,output,add;
+  md::Convolution operation;
+  md::Convolution::Algorithm algorithm;
+  md::Convolution::FusedActivationDesc activation;
+  Scratch scratch;
+  bool has_bias;
+  ConvolutionOp(const int64_t* input_dims,const int64_t* weight_dims,
+                const int64_t* output_dims,int rank,const int* padding,
+                const int* stride,const int* dilation,int groups,bool use_bias,
+                md::Handle& handle,musaStream_t stream)
+      : scratch(stream),has_bias(use_bias) {
+    const int spatial=rank-2;
+    configure_bf16_tensor(input,input_dims,rank);
+    configure_bf16_tensor(weight,weight_dims,rank);
+    configure_bf16_tensor(output,output_dims,rank);
+    if(has_bias) {
+      const int64_t bias_dims[1]={weight_dims[0]};
+      configure_bf16_tensor(bias,bias_dims,1);
+    } else {
+      configure_empty_bf16_tensor(bias);
+    }
+    configure_empty_bf16_tensor(add);
+    check(operation.SetGroups(groups));
+    check(operation.SetNdInfo(spatial,padding,stride,dilation));
+    check(operation.SetComputeMode(md::Convolution::ComputeMode::TENSOR));
+    check(operation.GetRecommendForwardAlgorithm(handle,algorithm,output,input,weight));
+    check(activation.SetMode(md::Convolution::FusedActivationDesc::Mode::IDENTITY));
+  }
+};
+
 struct Stream {
   md::Handle handle;
-  std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
+  std::map<std::tuple<int,int,int,bool,bool>,std::unique_ptr<Matmul>> matmuls;
+  std::set<std::tuple<int,int,int>> unsupported_bias_shapes;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
   std::map<std::tuple<int,int,int,int,int,int,bool,bool>,std::unique_ptr<GeneralFlash>> general_flashes;
+  std::map<std::tuple<int,int,int,int,int,bool>,std::unique_ptr<MaskedAttention>> masked_attention;
+  std::map<std::tuple<int,int,double,bool>,std::unique_ptr<LayerNormOp>> layer_norms;
+  std::map<std::tuple<int,int,double>,std::unique_ptr<RmsNormOp>> rms_norms;
+  std::map<std::tuple<int,int,int,int>,std::unique_ptr<PairwiseRopeOp>> pairwise_ropes;
+  std::map<std::vector<int64_t>,std::unique_ptr<ConvolutionOp>> convolutions;
   Stream(int device,musaStream_t stream) : handle(device) {
     check(handle.SetStream(stream)); check(handle.SetAllowTF32(false));
   }
@@ -278,24 +521,29 @@ void record_failure(int status, const char* what) {
 }
 }
 
-extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
- int m,int n,int k,musaStream_t stream) {
+static int mudnn_bf16_gemm(const void* a,const void* w,void* y,const void* bias,
+ int m,int n,int k,musaStream_t stream,const void* residual=nullptr) {
  if(!a||!w||!y||m<=0||n<=0||k<=0) {
    record_failure(kStatusInvalidArgument, "muDNN BF16 GEMM");
    return kStatusInvalidArgument;
  }
  try {
-  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.matmuls.find(key);
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k,bias!=nullptr,residual!=nullptr); auto it=s.matmuls.find(key);
   if(it==s.matmuls.end()) {
     if(capturing(stream)) {
       record_failure(kStatusCaptureInProgress, "muDNN BF16 GEMM");
       return kStatusCaptureInProgress;
     }
-    it=s.matmuls.emplace(key,std::make_unique<Matmul>(m,n,k,stream)).first;
+    it=s.matmuls.emplace(key,std::make_unique<Matmul>(m,n,k,stream,bias!=nullptr,residual!=nullptr)).first;
   }
   auto& p=*it->second; check(p.a.SetAddr(const_cast<void*>(a)));
   check(p.w.SetAddr(const_cast<void*>(w))); check(p.y.SetAddr(y)); p.scratch.cursor=0;
-  const int status = int(p.operation.Run(s.handle,p.y,p.a,p.w,[&](size_t n){return p.scratch.get(n);}));
+  if(bias) check(p.bias.SetAddr(bias));
+  if(residual) check(p.side.SetAddr(const_cast<void*>(residual)));
+  auto scratch=[&](size_t bytes){return p.scratch.get(bytes);};
+  const int status=int(residual ? p.operation.RunWithBiasAdd(s.handle,p.y,p.a,p.w,p.side,p.bias,scratch)
+                       : bias ? p.operation.RunWithBiasAdd(s.handle,p.y,p.a,p.w,p.bias,scratch)
+                            : p.operation.Run(s.handle,p.y,p.a,p.w,scratch));
   if (status != 0) record_failure(status, "muDNN BF16 GEMM");
   return status;
  } catch(const StatusError& e) {
@@ -305,6 +553,36 @@ extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
    record_failure(kStatusUnknown, "muDNN BF16 GEMM");
    return kStatusUnknown;
  }
+}
+
+extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
+ int m,int n,int k,musaStream_t stream) {
+ return mudnn_bf16_gemm(a,w,y,nullptr,m,n,k,stream);
+}
+
+extern "C" int apxinf_musa_mudnn_bf16_gemm_bias_residual(const void* a,const void* w,void* y,
+ const void* bias,const void* residual,int m,int n,int k,musaStream_t stream) {
+ if(!bias||!residual) return kStatusInvalidArgument;
+ return mudnn_bf16_gemm(a,w,y,bias,m,n,k,stream,residual);
+}
+
+extern "C" int apxinf_musa_mudnn_try_bf16_gemm_bias(const void* a,const void* w,void* y,const void* bias,
+ int m,int n,int k,musaStream_t stream,bool* fused) {
+ if(!fused||!bias) return kStatusInvalidArgument;
+ *fused=false;
+ try {
+   auto& unsupported=state(stream).unsupported_bias_shapes;
+   auto shape=std::make_tuple(m,n,k);
+   if(unsupported.count(shape)) return 0;
+   int status=mudnn_bf16_gemm(a,w,y,bias,m,n,k,stream);
+   if((status==int(md::Status::NOT_SUPPORTED)||status==int(md::Status::ARCH_MISMATCH)) && !capturing(stream)) {
+     unsupported.insert(shape);
+     return 0;
+   }
+   *fused=status==0;
+   return status;
+ } catch(const StatusError& error) { return error.status; }
+ catch(...) { return kStatusUnknown; }
 }
 
 extern "C" int apxinf_musa_mudnn_fp8_gemm(const void* a,const void* w,void* y,
@@ -417,6 +695,305 @@ extern "C" int apxinf_musa_mudnn_fp8_gemm_bias(const void* a,const void* w,void*
  }
 }
 
+extern "C" int apxinf_musa_mudnn_convolution_bf16(
+ const void* input,const void* weight,const void* bias,void* output,
+ const int64_t* input_dims,const int64_t* weight_dims,const int64_t* output_dims,
+ int rank,const int* padding,const int* stride,const int* dilation,int groups,
+ musaStream_t stream) {
+ const int spatial=rank-2;
+ if(!input||!weight||!output||!input_dims||!weight_dims||!output_dims||
+    !padding||!stride||!dilation||(rank!=4&&rank!=5)||groups<=0) {
+   record_failure(kStatusInvalidArgument, "muDNN BF16 convolution");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   std::vector<int64_t> key;
+   key.reserve(size_t(rank)*3+size_t(spatial)*3+3);
+   key.push_back(rank); key.push_back(groups); key.push_back(bias?1:0);
+   key.insert(key.end(),input_dims,input_dims+rank);
+   key.insert(key.end(),weight_dims,weight_dims+rank);
+   key.insert(key.end(),output_dims,output_dims+rank);
+   for(int i=0;i<spatial;++i) key.push_back(padding[i]);
+   for(int i=0;i<spatial;++i) key.push_back(stride[i]);
+   for(int i=0;i<spatial;++i) key.push_back(dilation[i]);
+   auto it=s.convolutions.find(key);
+   if(it==s.convolutions.end()) {
+     if(capturing(stream)) {
+       record_failure(kStatusCaptureInProgress,"muDNN BF16 convolution");
+       return kStatusCaptureInProgress;
+     }
+     it=s.convolutions.emplace(key,std::make_unique<ConvolutionOp>(
+       input_dims,weight_dims,output_dims,rank,padding,stride,dilation,groups,
+       bias!=nullptr,s.handle,stream)).first;
+   }
+   auto& p=*it->second;
+   check(p.input.SetAddr(input)); check(p.weight.SetAddr(weight));
+   check(p.output.SetAddr(output));
+   if(p.has_bias) check(p.bias.SetAddr(bias));
+   p.scratch.cursor=0;
+   const int status=int(p.operation.RunFusion(
+     s.handle,p.output,p.input,p.weight,p.bias,p.add,p.activation,p.algorithm,
+     [&](size_t n){return p.scratch.get(n);}));
+   if(status!=0) record_failure(status,"muDNN BF16 convolution");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 convolution");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 convolution");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_interpolate_nearest_exact_bf16(
+ const void* input,void* output,const int64_t* input_dims,const int64_t* output_dims,
+ int rank,const float* scales,musaStream_t stream) {
+ if(!input||!output||!input_dims||!output_dims||!scales||rank<3||rank>5) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 nearest-exact interpolate");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   md::Tensor x,y;
+   configure_bf16_tensor(x,input_dims,rank);
+   configure_bf16_tensor(y,output_dims,rank);
+   check(x.SetAddr(input)); check(y.SetAddr(output));
+   md::Interpolate op;
+   check(op.SetMode(md::Interpolate::Mode::NEAREST_EXACT));
+   check(op.SetScaleInfo(rank-2,const_cast<float*>(scales)));
+   const int status=int(op.Run(s.handle,y,x));
+   if(status!=0) record_failure(status,"muDNN BF16 nearest-exact interpolate");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 nearest-exact interpolate");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 nearest-exact interpolate");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_unary_bf16(
+ const void* input,void* output,const int64_t* dims,int rank,int mode,
+ musaStream_t stream) {
+ if(!input||!output||!dims||rank<1||rank>5||mode<0||mode>1) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 unary");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   md::Tensor x,y;
+   configure_contiguous_bf16_tensor(x,dims,rank);
+   configure_contiguous_bf16_tensor(y,dims,rank);
+   check(x.SetAddr(input)); check(y.SetAddr(output));
+   md::Unary op;
+   check(op.SetMode(mode==0?md::Unary::Mode::GELU_TANH:md::Unary::Mode::SILU));
+   const int status=int(op.Run(s.handle,y,x));
+   if(status!=0) record_failure(status,"muDNN BF16 unary");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 unary");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 unary");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_binary_bf16(
+ const void* left,const int64_t* left_dims,int left_rank,
+ const void* right,const int64_t* right_dims,int right_rank,
+ void* output,const int64_t* output_dims,int output_rank,int mode,
+ musaStream_t stream) {
+ if(!left||!right||!output||!left_dims||!right_dims||!output_dims||
+    left_rank<1||left_rank>5||right_rank<1||right_rank>5||
+    output_rank<1||output_rank>5||mode<0||mode>3) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 binary");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   md::Tensor l,r,y;
+   configure_contiguous_bf16_tensor(l,left_dims,left_rank);
+   configure_contiguous_bf16_tensor(r,right_dims,right_rank);
+   configure_contiguous_bf16_tensor(y,output_dims,output_rank);
+   check(l.SetAddr(left)); check(r.SetAddr(right)); check(y.SetAddr(output));
+   md::Binary op;
+   const auto op_mode = mode == 0 ? md::Binary::Mode::ADD
+                      : mode == 1 ? md::Binary::Mode::MUL
+                      : mode == 2 ? md::Binary::Mode::MAX
+                                  : md::Binary::Mode::MIN;
+   check(op.SetMode(op_mode));
+   const int status=int(op.Run(s.handle,y,l,r));
+   if(status!=0) record_failure(status,"muDNN BF16 binary");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 binary");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 binary");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_layer_norm_bf16(
+ const void* input,const void* weight,const void* bias,void* output,
+ int rows,int cols,double eps,musaStream_t stream) {
+ if(!input||!output||rows<=0||cols<=0||!std::isfinite(eps)||eps<=0||
+    ((weight==nullptr)!=(bias==nullptr))) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 layer norm");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   const bool affine=weight!=nullptr;
+   auto key=std::make_tuple(rows,cols,eps,affine);
+   auto it=s.layer_norms.find(key);
+   if(it==s.layer_norms.end()) {
+     if(capturing(stream)) {
+       record_failure(kStatusCaptureInProgress,"muDNN BF16 layer norm");
+       return kStatusCaptureInProgress;
+     }
+     it=s.layer_norms.emplace(
+       key,std::make_unique<LayerNormOp>(rows,cols,eps,affine,stream)).first;
+   }
+   auto& p=*it->second;
+   check(p.input.SetAddr(input)); check(p.output.SetAddr(output));
+   if(affine) { check(p.weight.SetAddr(weight)); check(p.bias.SetAddr(bias)); }
+   p.scratch.cursor=0;
+   const int status=int(p.operation.Run(s.handle,p.output,p.mean,p.inv_var,p.input,
+     p.weight,p.bias,[&](size_t n){return p.scratch.get(n);}));
+   if(status!=0) record_failure(status,"muDNN BF16 layer norm");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 layer norm");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 layer norm");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_rms_norm_bf16(
+ const void* input,void* output,int rows,int cols,double eps,musaStream_t stream) {
+ if(!input||!output||rows<=0||cols<=0||!std::isfinite(eps)||eps<=0) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 RMS norm");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   auto key=std::make_tuple(rows,cols,eps);
+   auto it=s.rms_norms.find(key);
+   if(it==s.rms_norms.end()) {
+     if(capturing(stream)) {
+       record_failure(kStatusCaptureInProgress,"muDNN BF16 RMS norm");
+       return kStatusCaptureInProgress;
+     }
+     it=s.rms_norms.emplace(
+       key,std::make_unique<RmsNormOp>(rows,cols,eps,stream)).first;
+   }
+   auto& p=*it->second;
+   check(p.input.SetAddr(input)); check(p.output.SetAddr(output));
+   const int status=int(p.operation.Run(s.handle,p.output,p.inv_var,p.input,p.weight));
+   if(status!=0) record_failure(status,"muDNN BF16 RMS norm");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 RMS norm");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 RMS norm");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_pairwise_rope_bf16(
+ const void* input,const void* cos,const void* sin,void* output,
+ int batch,int tokens,int heads,int head_dim,musaStream_t stream) {
+ if(!input||!cos||!sin||!output||batch<=0||tokens<=0||heads<=0||
+    head_dim<=0||head_dim%2!=0) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 pairwise RoPE");
+   return kStatusInvalidArgument;
+ }
+ try {
+   auto& s=state(stream);
+   auto key=std::make_tuple(batch,tokens,heads,head_dim);
+   auto it=s.pairwise_ropes.find(key);
+   if(it==s.pairwise_ropes.end()) {
+     if(capturing(stream)) {
+       record_failure(kStatusCaptureInProgress,"muDNN BF16 pairwise RoPE");
+       return kStatusCaptureInProgress;
+     }
+     it=s.pairwise_ropes.emplace(
+       key,std::make_unique<PairwiseRopeOp>(batch,tokens,heads,head_dim,stream)).first;
+   }
+   auto& p=*it->second;
+   auto* input_bytes=static_cast<const unsigned char*>(input);
+   auto* output_bytes=static_cast<unsigned char*>(output);
+   check(p.input_even.SetAddr(input_bytes));
+   check(p.input_odd.SetAddr(input_bytes+sizeof(uint16_t)));
+   check(p.output_even.SetAddr(output_bytes));
+   check(p.output_odd.SetAddr(output_bytes+sizeof(uint16_t)));
+   check(p.cos.SetAddr(cos));
+   check(p.sin.SetAddr(sin));
+
+   check(p.cast.Run(s.handle,p.even_f32,p.input_even));
+   check(p.cast.Run(s.handle,p.odd_f32,p.input_odd));
+   check(p.multiply.Run(s.handle,p.product_a,p.even_f32,p.cos));
+   check(p.multiply.Run(s.handle,p.product_b,p.odd_f32,p.sin));
+   check(p.subtract.Run(s.handle,p.result,p.product_a,p.product_b));
+   check(p.cast.Run(s.handle,p.output_even,p.result));
+   check(p.multiply.Run(s.handle,p.product_a,p.even_f32,p.sin));
+   check(p.multiply.Run(s.handle,p.product_b,p.odd_f32,p.cos));
+   check(p.add.Run(s.handle,p.result,p.product_a,p.product_b));
+   const int status=int(p.cast.Run(s.handle,p.output_odd,p.result));
+   if(status!=0) record_failure(status,"muDNN BF16 pairwise RoPE");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 pairwise RoPE");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 pairwise RoPE");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_permute_bf16(
+ const void* input,void* output,const int64_t* input_dims,
+ const int64_t* permutation,int rank,musaStream_t stream) {
+ if(!input||!output||!input_dims||!permutation||rank<1||rank>8) {
+   record_failure(kStatusInvalidArgument,"muDNN BF16 permute");
+   return kStatusInvalidArgument;
+ }
+ try {
+   std::vector<int64_t> output_dims(rank);
+   std::vector<bool> seen(rank,false);
+   for(int i=0;i<rank;++i) {
+     if(input_dims[i]<=0||permutation[i]<0||permutation[i]>=rank||seen[permutation[i]])
+       throw StatusError{kStatusInvalidArgument};
+     seen[permutation[i]]=true;
+     output_dims[i]=input_dims[permutation[i]];
+   }
+   auto& s=state(stream);
+   md::Tensor x,y;
+   configure_contiguous_bf16_tensor(x,input_dims,rank);
+   configure_contiguous_bf16_tensor(y,output_dims.data(),rank);
+   check(x.SetAddr(input));
+   check(y.SetAddr(output));
+   check(md::Permute::ConfigDimStride(y,x,rank,permutation));
+   md::Permute op;
+   const int status=int(op.Run(s.handle,y,x));
+   if(status!=0) record_failure(status,"muDNN BF16 permute");
+   return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,"muDNN BF16 permute");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,"muDNN BF16 permute");
+   return kStatusUnknown;
+ }
+}
+
 extern "C" int apxinf_musa_mudnn_flash_bf16(const void* q,const void* k,const void* v,
  void* y,int batch,int heads,int tokens,int dim,musaStream_t stream) {
  if(!q||!k||!v||!y||batch<=0||heads<=0||tokens<=0||dim<=0) {
@@ -485,6 +1062,45 @@ extern "C" int apxinf_musa_mudnn_general_flash_bf16(
  }
 }
 
+extern "C" int apxinf_musa_mudnn_masked_attention_bf16(
+ const void* q,const void* k,const void* v,const void* mask,void* y,
+ int batch,int heads,int query_tokens,int key_tokens,int dim,bool flash,musaStream_t stream) {
+ const char* label=flash ? "muDNN masked flash attention" : "muDNN masked math attention";
+ if(!q||!k||!v||!mask||!y||batch<=0||heads<=0||query_tokens<=0||
+    key_tokens<=0||dim<=0) {
+   record_failure(kStatusInvalidArgument,label);
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream);
+  auto key=std::make_tuple(batch,heads,query_tokens,key_tokens,dim,flash);
+  auto it=s.masked_attention.find(key);
+  if(it==s.masked_attention.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress,label);
+      return kStatusCaptureInProgress;
+    }
+    it=s.masked_attention.emplace(key,std::make_unique<MaskedAttention>(
+      batch,heads,query_tokens,key_tokens,dim,flash,stream)).first;
+  }
+  auto& p=*it->second;
+  check(p.q.SetAddr(const_cast<void*>(q))); check(p.k.SetAddr(const_cast<void*>(k)));
+  check(p.v.SetAddr(const_cast<void*>(v))); check(p.mask.SetAddr(const_cast<void*>(mask)));
+  check(p.y.SetAddr(y)); p.scratch.cursor=0;
+  auto scratch=[&](size_t bytes){return p.scratch.get(bytes);};
+  const int status=int(flash ? p.operation.RunFlash(s.handle,p.y,p.aux,p.q,p.k,p.v,p.mask,p.dropout,scratch)
+                             : p.operation.RunMath(s.handle,p.y,p.aux,p.q,p.k,p.v,p.mask,p.dropout,scratch));
+  if(status!=0) record_failure(status,label);
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status,label);
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown,label);
+   return kStatusUnknown;
+ }
+}
+
 extern "C" int apxinf_musa_mudnn_packed_qkv_flash_bf16(
  const void* qkv,void* y,int batch,int heads,int tokens,int dim,musaStream_t stream) {
  if(!qkv||!y||batch<=0||heads<=0||tokens<=0||dim<=0) {
@@ -528,6 +1144,7 @@ extern "C" int apxinf_musa_mudnn_packed_qkv_flash_bf16(
 extern "C" const char* apxinf_musa_mudnn_last_error(void) {
   return apxinf_adapters::error_buffer();
 }
+
 
 extern "C" void apxinf_musa_mudnn_release_stream(musaStream_t stream) {
  for(auto it=streams.begin();it!=streams.end();) {
