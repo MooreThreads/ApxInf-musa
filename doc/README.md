@@ -16,7 +16,7 @@ model-specific examples and historical evidence link back to it.
 | A required safe device operation is missing | [Adding New Kernels](adding-new-kernels.md) |
 | Designing the native MLX backend or migrating a qualified Mac model | [MLX Backend](mlx-backend.md) — ownership, supported selections and execution contracts |
 | Running PI0.5 on AMD (HIP), comparing it with CUDA, or extending it | [PI0.5 on HIP](hip-pi05.md) — layout, entry points, validation and status |
-| Building, tuning or measuring the Moore Threads backend | [MUSA Backend](musa-backend.md) — build, generations, INT8 routes, capture, tactics database and the accuracy gate |
+| Building, tuning or measuring the Moore Threads backend | [MUSA Backend](musa-backend.md) — build, M1000/S5000 generations, BF16/INT8/FP8, GR00T N1.7, capture, tactics database, performance and the accuracy gate |
 | Adding or reviewing TileLang GEMM definitions and their build/runtime contract | [TileLang Kernels](tilelang-kernels.md) — definitions, generation, inventory, dispatch and validation |
 | Profiling PI0.5 on MUSA with msys | [Profiling PI0.5 on MUSA](pi05-mttx.md) — markers, recordings and the two known reading defects |
 
