@@ -42,10 +42,15 @@ pub struct Pi0FastVlaRuntime {
     backend: Arc<MusaContext>,
     config: Arc<Pi0FastConfig>,
     runtime: Arc<Pi0FastBf16Runtime>,
-    /// Implicit fixed-shape plan for `stop_token`-free calls. An explicit
-    /// `prepare` hands the caller a plan of its own instead.
-    prepared: RefCell<Option<(InferenceSpec, Pi0FastPreparedInference)>>,
+    /// Implicit fixed-shape plans for `stop_token`-free calls, most recently
+    /// used first. A plan's shapes include the prompt length, so one plan
+    /// serves one length; a few are kept so alternating prompts do not rebuild
+    /// on every call.
+    prepared: RefCell<Vec<(InferenceSpec, Pi0FastPreparedInference)>>,
 }
+
+/// How many prompt lengths keep an implicit plan alive.
+const IMPLICIT_PLAN_CAPACITY: usize = 3;
 
 impl Pi0FastVlaRuntime {
     fn patch_shape(&self) -> [usize; 2] {
@@ -134,26 +139,32 @@ impl Pi0FastVlaRuntime {
 
     /// Run the fixed-shape plan for this observation, building it on first use.
     ///
-    /// The decode loop only reports host-side stop tokens when asked to, so a
-    /// call without one cannot use the prepared graph; it keeps the eager
-    /// runtime path and its per-step readback.
+    /// A request that carries a `stop_token` takes the eager runtime path
+    /// instead: the loop then reads one id per step and ends at the terminator,
+    /// which skips most of the 256-step budget on real prompts. The plan has no
+    /// such branch — replaying it always decodes the whole budget — so routing
+    /// a stop-token request through it would trade ~90% more decode steps for
+    /// the per-step readback it saves.
     fn run_prepared(&self, observation: &Observation) -> Result<Vec<u32>> {
         observation.validate()?;
         let spec = observation.inference_spec();
         let mut cache = self.prepared.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|(prepared_spec, _)| *prepared_spec != spec)
-        {
-            *cache = None;
-            let plan = prepared::build(&self.runtime, &spec, ExecutionPolicy::PreferGraph)?;
-            *cache = Some((spec, plan));
+        let index = match cache.iter().position(|(cached, _)| *cached == spec) {
+            Some(index) => index,
+            None => {
+                let plan = prepared::build(&self.runtime, &spec, ExecutionPolicy::PreferGraph)?;
+                if cache.len() >= IMPLICIT_PLAN_CAPACITY {
+                    cache.pop();
+                }
+                cache.insert(0, (spec, plan));
+                0
+            }
+        };
+        if index != 0 {
+            let entry = cache.remove(index);
+            cache.insert(0, entry);
         }
-        cache
-            .as_ref()
-            .expect("the implicit plan is built above")
-            .1
-            .run_tokens(observation)
+        cache[0].1.run_tokens(observation)
     }
 
     fn token_tensor(&self, tokens: &[u32]) -> Result<Tensor> {
@@ -222,7 +233,7 @@ impl VlaRuntime for Pi0FastVlaRuntime {
     }
 
     fn execution_mode(&self) -> &'static str {
-        match self.prepared.borrow().as_ref().map(|(_, plan)| plan.status()) {
+        match self.prepared.borrow().first().map(|(_, plan)| plan.status()) {
             None => "unprepared",
             Some(PreparationStatus::Ready {
                 mode: ExecutionMode::Graph,
@@ -239,7 +250,7 @@ impl VlaRuntime for Pi0FastVlaRuntime {
 
     fn clear_prepared(&self) -> Result<()> {
         self.backend.synchronize()?;
-        drop(self.prepared.borrow_mut().take());
+        self.prepared.borrow_mut().clear();
         Ok(())
     }
 }
@@ -346,6 +357,6 @@ pub fn load(
         backend: context,
         config,
         runtime,
-        prepared: RefCell::new(None),
+        prepared: RefCell::new(Vec::new()),
     })))
 }
