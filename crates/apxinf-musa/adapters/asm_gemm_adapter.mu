@@ -330,8 +330,11 @@ extern "C" int apxinf_musa_asm_gemm_plan_w4(
 
   const int grid_m = ceil_div(m, info->tile_m);
   const int grid_n = ceil_div(n, info->tile_n);
+  // Only the fused gate/up image maps blockIdx.x to the M tile.
+  const bool m_first = plan_kernel == KernelId::Mp22Bf16Nn128_128x128W4a16;
   auto status = muLaunchKernel(
-      function, grid_n, grid_m, 1, info->threads, 1, 1, 0,
+      function, m_first ? grid_m : grid_n, m_first ? grid_n : grid_m, 1,
+      info->threads, 1, 1, 0,
       reinterpret_cast<MUstream>(stream), args, nullptr);
   if (status != MUSA_SUCCESS) {
     set_error("ASM W4 GEMM plan launch failed");
