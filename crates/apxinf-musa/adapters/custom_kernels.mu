@@ -1101,15 +1101,6 @@ extern "C" musaError_t apxinf_musa_adaptive_layer_norm_bf16_e4m3_dual(
               static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
       return musaGetLastError();
     }
-    if (cols == 1536) {
-      adaptive_layer_norm_bf16_e4m3_dual_block_t_kernel<384, 1>
-          <<<rows, 384, 0, stream>>>(
-              static_cast<const __mt_bfloat16*>(input),
-              static_cast<const __mt_bfloat16*>(modulation),
-              static_cast<__mt_bfloat16*>(normalized),
-              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
-      return musaGetLastError();
-    }
     if (cols == 2048) {
       adaptive_layer_norm_bf16_e4m3_dual_block_t_kernel<128, 4>
           <<<rows, 128, 0, stream>>>(

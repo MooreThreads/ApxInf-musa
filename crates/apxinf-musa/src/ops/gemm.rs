@@ -249,6 +249,14 @@ pub fn gemm(ctx: &MusaContext, args: GemmArgs<'_>) -> Result<()> {
 /// deferred until a profile shows the extra pass matters.
 pub fn gemm_bias_gelu(ctx: &MusaContext, args: GemmBiasGeluArgs<'_>) -> Result<()> {
     let output = require_scaled_output(args.gemm.out, args.gemm.output_scale, "gemm_bias_gelu")?;
+    let cols = args.gemm.out.shape().dims().get(1).copied().unwrap_or(0);
+    let fused = activation::bias_gelu_e4m3_supported(cols);
+    let temporaries = if matches!(output, ScaledOutput::E4m3(_)) && !fused {
+        2
+    } else {
+        1
+    };
+    admit_gemm_epilogue(&args.gemm, "gemm_bias_gelu", temporaries)?;
     let mut scratch = ctx.allocate_output(args.gemm.out.shape().clone(), DType::BF16)?;
     gemm_into_scratch(ctx, &args.gemm, &mut scratch)?;
     match output {
@@ -256,8 +264,7 @@ pub fn gemm_bias_gelu(ctx: &MusaContext, args: GemmBiasGeluArgs<'_>) -> Result<(
             activation::bias_gelu_bf16_into(ctx, &scratch, Some(args.bias), args.gemm.out)
         }
         ScaledOutput::E4m3(scale) => {
-            let cols = args.gemm.out.shape().dims().get(1).copied().unwrap_or(0);
-            if activation::bias_gelu_e4m3_supported(cols) {
+            if fused {
                 activation::bias_gelu_bf16_e4m3_into(
                     ctx,
                     &scratch,
@@ -305,6 +312,7 @@ pub fn gemm_bias_residual(ctx: &MusaContext, args: GemmBiasResidualArgs<'_>) -> 
             );
         }
     }
+    admit_gemm_epilogue(&args.gemm, "gemm_bias_residual", 1)?;
     let mut scratch = ctx.allocate_output(args.gemm.out.shape().clone(), DType::BF16)?;
     gemm_into_scratch(ctx, &args.gemm, &mut scratch)?;
     super::norm::bias_residual(
@@ -464,6 +472,20 @@ fn gemm_into_scratch(ctx: &MusaContext, args: &GemmArgs<'_>, scratch: &mut Tenso
     scratch_args.output_scale = 1.0;
     scratch_args.policy = args.policy.clone();
     gemm(ctx, scratch_args)
+}
+
+fn admit_gemm_epilogue(args: &GemmArgs<'_>, operation: &str, temporaries: usize) -> Result<()> {
+    let output_bytes = args.out.shape().numel() * DType::BF16.size_in_bytes();
+    let activation_bytes = if matches!(
+        args.quantization,
+        GemmQuantization::Fp8Bf16Activation { .. }
+    ) {
+        args.a.shape().numel()
+    } else {
+        0
+    };
+    args.policy.admit(operation, temporaries * output_bytes + activation_bytes)?;
+    Ok(())
 }
 
 fn require_plain(args: &GemmArgs<'_>, operation: &str) -> Result<()> {

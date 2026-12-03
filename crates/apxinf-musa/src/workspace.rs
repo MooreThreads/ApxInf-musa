@@ -353,6 +353,7 @@ fn exhaustion_error(need: usize, capacity: usize) -> Error {
 
 struct ExecutionSessionInner {
     workspace: GraphWorkspace,
+    pooled_stream: Cell<Option<*mut std::ffi::c_void>>,
     /// GEMM and attention shapes the prepare traversal touched, in first-use
     /// order. A `run` traversal must stay inside this set; see [`note_shape`].
     ///
@@ -361,6 +362,24 @@ struct ExecutionSessionInner {
     /// assert), and a traversal touches tens of shapes, so the linear scan
     /// costs nothing next to the hash it replaces.
     prepared_shapes: RefCell<Vec<OperationShape>>,
+}
+
+impl ExecutionSessionInner {
+    fn allocate(&self, bytes: usize, ctx: &MusaContext) -> Result<MusaBuffer> {
+        if self.workspace.pooling() {
+            let stream = ctx.stream().handle();
+            match self.pooled_stream.get() {
+                Some(bound) if bound != stream => {
+                    return Err(Error::Other(
+                        "pooled MUSA workspace requires one stream per traversal".into(),
+                    ));
+                }
+                Some(_) => {}
+                None => self.pooled_stream.set(Some(stream)),
+            }
+        }
+        self.workspace.allocate(bytes, ctx.device_id())
+    }
 }
 
 /// Owns the arena and the prepared shape set for one eager/capture/replay
@@ -378,6 +397,7 @@ impl ExecutionSession {
         Self {
             inner: Rc::new(ExecutionSessionInner {
                 workspace,
+                pooled_stream: Cell::new(None),
                 prepared_shapes: RefCell::new(Vec::new()),
             }),
         }
@@ -492,6 +512,7 @@ fn with_session_phase<T>(
         // bottom of an arena it is already part-way through — two live outputs
         // aliasing one range, and nothing to say so.
         session.inner.workspace.reset()?;
+        session.inner.pooled_stream.set(None);
         if prepare {
             session.inner.prepared_shapes.borrow_mut().clear();
         }
@@ -645,9 +666,7 @@ pub(crate) fn output_buffer(ctx: &MusaContext, bytes: usize) -> Result<MusaBuffe
                 }
             }
         } else {
-            unsafe { &*inner }
-                .workspace
-                .allocate(bytes, ctx.device_id())
+            unsafe { &*inner }.allocate(bytes, ctx)
         }
     })
 }
@@ -663,9 +682,7 @@ pub(crate) fn output_buffer_zeroed(ctx: &MusaContext, bytes: usize) -> Result<Mu
         if inner.is_null() {
             MusaBuffer::alloc_zeros_async(bytes, ctx.device_id(), ctx.stream()).map_err(musa_error)
         } else {
-            let buffer = unsafe { &*inner }
-                .workspace
-                .allocate(bytes, ctx.device_id())?;
+            let buffer = unsafe { &*inner }.allocate(bytes, ctx)?;
             buffer
                 .memset_async(0, bytes, ctx.stream())
                 .map_err(musa_error)?;
@@ -678,6 +695,21 @@ pub(crate) fn output_buffer_zeroed(ctx: &MusaContext, bytes: usize) -> Result<Mu
 mod tests {
     use super::*;
     use apxinf_core::DType;
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn a_pooled_traversal_rejects_allocations_on_another_stream() -> Result<()> {
+        let first = MusaContext::new(0)?;
+        let second = MusaContext::new(0)?;
+        let session = ExecutionSession::new(GraphWorkspace::new_with_allocator(1024, 0, true)?);
+        session.prepare(|| {
+            drop(output_buffer(&first, 256)?);
+            assert!(output_buffer(&second, 256).is_err());
+            assert!(output_buffer_zeroed(&second, 256).is_err());
+            drop(output_buffer(&first, 256)?);
+            Ok(())
+        })
+    }
 
     /// A refused nested traversal must not touch the arena the outer one is
     /// still allocating from.

@@ -1,23 +1,23 @@
 {
   "device_name": "M1000",
   "mp": 22,
-  "kernel_build_id": "musa-kb3-51b5c5c11d0ff444a8de886f8e416e84",
+  "kernel_build_id": "musa-kb3-08b62076af8fcc34c975e45e39b81a6b",
   "library_versions": {
     "musa": 50100,
     "mublas_lt": 101200,
     "binaries": {
-      "libmublas.so.1.12.0": "file-v1:229371464:1779860962000000000",
-      "libmublasLt.so.1.12.0": "file-v1:9107952:1779860961000000000",
-      "libmudnn_base.so": "file-v1:201568:1779860981000000000",
-      "libmudnn_ops.so": "file-v1:319954000:1779860983000000000",
-      "libmudnn_tensor.so": "file-v1:247011328:1779860981000000000",
-      "libmudnn_tensor_binary.so": "file-v1:478864152:1779860982000000000",
-      "libmudnn_tensor_reduce.so": "file-v1:964766976:1779860982000000000",
-      "libmudnn_tensor_unary.so": "file-v1:263936976:1779860981000000000",
-      "libmudnn_xmma.so": "file-v1:639126296:1779860982000000000",
-      "libmudnncxx.so.3.3.0.0": "file-v1:788880:1779860980000000000",
-      "libmusa.so.5.1.0": "file-v1:14360824:1779455657000000000",
-      "libmusart.so.5.1.0": "file-v1:1182392:1779860964000000000"
+      "libmublas.so.1.12.0": "file-v1:229407960:1776964905000000000",
+      "libmublasLt.so.1.12.0": "file-v1:9207160:1776964905000000000",
+      "libmudnn_base.so": "file-v1:329912:1776964921000000000",
+      "libmudnn_ops.so": "file-v1:318509480:1776964921000000000",
+      "libmudnn_tensor.so": "file-v1:245960024:1776964921000000000",
+      "libmudnn_tensor_binary.so": "file-v1:464900528:1776964921000000000",
+      "libmudnn_tensor_reduce.so": "file-v1:976691800:1776964921000000000",
+      "libmudnn_tensor_unary.so": "file-v1:267473192:1776964921000000000",
+      "libmudnn_xmma.so": "file-v1:623656304:1776964921000000000",
+      "libmudnncxx.so.3.3.0.0": "file-v1:722904:1776964920000000000",
+      "libmusa.so.5.1.0": "file-v1:14360824:1776949056000000000",
+      "libmusart.so.5.1.0": "file-v1:1378536:1776964905000000000"
     }
   },
   "records": [

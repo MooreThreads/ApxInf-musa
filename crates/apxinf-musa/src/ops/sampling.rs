@@ -14,7 +14,6 @@ pub fn greedy_argmax(ctx: &MusaContext, logits: &Tensor) -> Result<u32> {
         DType::BF16 => 0,
         DType::F16 => 1,
         DType::F32 => 2,
-        DType::I32 => 3,
         _ => return Err(Error::Other("unsupported logits dtype".into())),
     };
     #[cfg(apxinf_musa_available)]
