@@ -217,9 +217,7 @@ mod tests {
 
     /// Pins the capability π0-FAST's prepared plan relies on: on MUSA 5.2 the
     /// muBLAS FP32 path can be stream-captured, and a replay reproduces the
-    /// direct product. (5.1 rejected this capture with `MUSA error 901`, which
-    /// is why an earlier revision ran the projection eagerly; the split is
-    /// gone now.)
+    /// direct product. (5.1 rejected this capture with `MUSA error 901`.)
     #[test]
     #[ignore = "needs a MUSA device"]
     fn fp32_gemm_is_stream_capturable() {
