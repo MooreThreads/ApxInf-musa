@@ -62,6 +62,66 @@ pub fn gemm_bf16_into_with(
     output: &mut Tensor,
     tactic: TacticDispatch,
 ) -> Result<()> {
+    project(ctx, activation, weight, output, tactic, None).map(|_| ())
+}
+
+pub fn gemm_bf16_bias(
+    ctx: &MusaContext,
+    activation: &Tensor,
+    weight: &Tensor,
+    bias: &Tensor,
+) -> Result<Tensor> {
+    let (rows, _, cols) = require_contraction(ctx, activation, weight, "gemm_bias")?;
+    super::super::contracts::require_vector_bf16(ctx, bias, cols, "gemm_bias", "bias")?;
+    let output = ctx.allocate_output(
+        apxinf_core::Shape::new(vec![rows, cols]),
+        apxinf_core::DType::BF16,
+    )?;
+    if project(
+        ctx,
+        activation,
+        weight,
+        &output,
+        TacticDispatch::AllowFallback,
+        Some(bias),
+    )? {
+        Ok(output)
+    } else {
+        crate::ops::tensor::binary_bf16(ctx, &output, bias, crate::ops::tensor::BinaryOp::Add)
+    }
+}
+
+pub fn mudnn_bf16_bias_residual(
+    ctx: &MusaContext, activation: &Tensor, weight: &Tensor, bias: &Tensor, residual: &Tensor,
+) -> Result<Tensor> {
+    let name = "gemm_bias_residual";
+    let (rows, inner, cols) = require_contraction(ctx, activation, weight, name)?;
+    super::super::contracts::require_vector_bf16(ctx, bias, cols, name, "bias")?;
+    require_output_matrix(ctx, residual, rows, cols, name, "residual")?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let output = ctx.allocate_output(residual.shape().clone(), residual.dtype())?;
+        let status = unsafe { ffi::custom::apxinf_musa_mudnn_bf16_gemm_bias_residual(
+            tensor_ptr(activation)?, tensor_ptr(weight)?, tensor_ptr(&output)?, tensor_ptr(bias)?,
+            tensor_ptr(residual)?, checked_i32(name, "rows", rows)?, checked_i32(name, "cols", cols)?,
+            checked_i32(name, "inner", inner)?, ctx.stream().handle(),
+        ) };
+        ffi::custom::check_mudnn(status, || format!("{name} [{rows},{inner},{cols}]"))
+            .map_err(musa_error)?;
+        Ok(output)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    { let _ = inner; Err(native_unavailable(name)) }
+}
+
+fn project(
+    ctx: &MusaContext,
+    activation: &Tensor,
+    weight: &Tensor,
+    output: &Tensor,
+    tactic: TacticDispatch,
+    bias: Option<&Tensor>,
+) -> Result<bool> {
     let (rows, inner, cols) = require_contraction(ctx, activation, weight, "gemm")?;
     // Calibration observes the operands the GEMM actually consumes, so the
     // notification happens before the computation, as on CUDA.
@@ -72,7 +132,9 @@ pub fn gemm_bf16_into_with(
         n: cols,
         k: inner,
     })?;
-    launch(ctx, activation, weight, output, rows, inner, cols, tactic)
+    launch(
+        ctx, activation, weight, output, rows, inner, cols, tactic, bias,
+    )
 }
 
 fn require_contraction(
@@ -125,7 +187,8 @@ fn launch(
     inner: usize,
     cols: usize,
     tactic: TacticDispatch,
-) -> Result<()> {
+    bias: Option<&Tensor>,
+) -> Result<bool> {
     let assembly = if super::in_decode_scope() {
         super::assembly::launch(ctx, activation, weight, output, rows, cols, inner)?
     } else if super::assembly::launch_exact(ctx, activation, weight, output, rows, cols, inner)? {
@@ -134,7 +197,7 @@ fn launch(
         super::assembly::launch_encode(ctx, activation, weight, output, rows, cols, inner)?
     };
     if assembly {
-        return Ok(());
+        return Ok(false);
     }
     let tuning = ctx.tuning();
     let decision = choose_bf16(
@@ -175,7 +238,31 @@ fn launch(
             crate::tuning::Bf16Provider::Mublas
         }
     };
-    dispatch(ctx, activation, weight, output, rows, cols, inner, provider)
+    if let Some(bias) = bias.filter(|_| provider == crate::tuning::Bf16Provider::Mudnn) {
+        let mut fused = false;
+        let status = unsafe {
+            ffi::custom::apxinf_musa_mudnn_try_bf16_gemm_bias(
+                tensor_ptr(activation)?,
+                tensor_ptr(weight)?,
+                tensor_ptr(output)?,
+                tensor_ptr(bias)?,
+                checked_i32("gemm_bias", "rows", rows)?,
+                checked_i32("gemm_bias", "cols", cols)?,
+                checked_i32("gemm_bias", "inner", inner)?,
+                ctx.stream().handle(),
+                &mut fused,
+            )
+        };
+        ffi::custom::check_mudnn(status, || {
+            format!("muDNN BF16 GEMM+bias {rows}x{inner}x{cols}")
+        })
+        .map_err(musa_error)?;
+        if fused {
+            return Ok(true);
+        }
+    }
+    dispatch(ctx, activation, weight, output, rows, cols, inner, provider)?;
+    Ok(false)
 }
 
 #[cfg(apxinf_musa_available)]
@@ -351,7 +438,8 @@ fn launch(
     _inner: usize,
     _cols: usize,
     _tactic: TacticDispatch,
-) -> Result<()> {
+    _bias: Option<&Tensor>,
+) -> Result<bool> {
     Err(native_unavailable("gemm::bf16"))
 }
 

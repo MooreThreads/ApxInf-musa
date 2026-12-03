@@ -19,3 +19,13 @@ pub fn reserve_prefix(ctx: &MusaContext, prefix: &Tensor, total_rows: usize) -> 
 pub fn concat_rows(ctx: &MusaContext, first: &Tensor, second: &Tensor) -> Result<Tensor> {
     elementwise::concat_rows_bf16(ctx, first, second)
 }
+
+/// Return a zero-copy view over contiguous matrix rows.
+pub fn contiguous_rows(
+    ctx: &MusaContext,
+    input: &Tensor,
+    first_row: usize,
+    row_count: usize,
+) -> Result<Tensor> {
+    elementwise::contiguous_rows(ctx, input, first_row, row_count)
+}

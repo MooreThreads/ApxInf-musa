@@ -14,6 +14,15 @@ use std::ffi::c_void;
 use super::musa::musaError_t;
 
 extern "C" {
+    pub fn apxinf_musa_qkv_post_bf16(query: *const c_void, key: *const c_void, value: *const c_void,
+        query_weight: *const c_void, key_weight: *const c_void, cosine: *const c_void, sine: *const c_void,
+        query_out: *mut c_void, key_out: *mut c_void, value_out: *mut c_void, tokens: i32, width: i32,
+        stride: i32, pairs: i32, eps: f32, prefix: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_kv_prefix_bf16(key: *const c_void, value: *const c_void, key_out: *mut c_void,
+        value_out: *mut c_void, heads: i32, prefix: i32, total: i32, depth: i32, stream: *mut c_void) -> musaError_t;
+    pub fn apxinf_musa_block_epilogue(mode: i32, input: *const c_void, aux: *const c_void,
+        third: *const c_void, fourth: *const c_void, output: *mut c_void, rows: i32,
+        cols: i32, aux_extent: i32, eps: f32, stream: *mut c_void) -> musaError_t;
     #[cfg(apxinf_musa_mutlass_fmha)]
     pub fn apxinf_musa_mp31_attention_prepare() -> musaError_t;
     #[cfg(apxinf_musa_mutlass_fmha)]
@@ -158,6 +167,21 @@ extern "C" {
         k: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn apxinf_musa_mudnn_bf16_gemm_bias_residual(
+        a: *const c_void, w: *const c_void, y: *mut c_void, bias: *const c_void,
+        residual: *const c_void, m: i32, n: i32, k: i32, stream: *mut c_void,
+    ) -> i32;
+    pub fn apxinf_musa_mudnn_try_bf16_gemm_bias(
+        a: *const c_void,
+        w: *const c_void,
+        y: *mut c_void,
+        bias: *const c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+        fused: *mut bool,
+    ) -> i32;
     /// muDNN FP8 GEMM: E4M3 x E4M3 with a BF16 result and one f32 `alpha`.
     ///
     /// The same status convention as the BF16 entry point. `libmudnn_xmma`
@@ -200,6 +224,98 @@ extern "C" {
         alpha: f32,
         stream: *mut c_void,
     ) -> i32;
+    /// Contiguous NCHW/NCDHW BF16 convolution, optionally with a channel bias.
+    /// Shapes and convolution attributes are passed as signed 64/32-bit arrays
+    /// so the adapter can construct exact muDNN tensor descriptors.
+    pub fn apxinf_musa_mudnn_convolution_bf16(
+        input: *const c_void,
+        weight: *const c_void,
+        bias: *const c_void,
+        output: *mut c_void,
+        input_dims: *const i64,
+        weight_dims: *const i64,
+        output_dims: *const i64,
+        rank: i32,
+        padding: *const i32,
+        stride: *const i32,
+        dilation: *const i32,
+        groups: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Contiguous NCW/NCHW/NCDHW BF16 nearest-exact interpolation.
+    pub fn apxinf_musa_mudnn_interpolate_nearest_exact_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        input_dims: *const i64,
+        output_dims: *const i64,
+        rank: i32,
+        scales: *const f32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Contiguous BF16 unary activation. `mode` is the adapter-owned enum.
+    pub fn apxinf_musa_mudnn_unary_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        dims: *const i64,
+        rank: i32,
+        mode: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Contiguous BF16 binary arithmetic with NumPy broadcasting.
+    pub fn apxinf_musa_mudnn_binary_bf16(
+        left: *const c_void,
+        left_dims: *const i64,
+        left_rank: i32,
+        right: *const c_void,
+        right_dims: *const i64,
+        right_rank: i32,
+        output: *mut c_void,
+        output_dims: *const i64,
+        output_rank: i32,
+        mode: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Last-axis BF16 LayerNorm over a flattened `[rows, cols]` view.
+    pub fn apxinf_musa_mudnn_layer_norm_bf16(
+        input: *const c_void,
+        weight: *const c_void,
+        bias: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        cols: i32,
+        eps: f64,
+        stream: *mut c_void,
+    ) -> i32;
+    /// Last-axis unit-weight BF16 RMSNorm over `[rows, cols]`.
+    pub fn apxinf_musa_mudnn_rms_norm_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        cols: i32,
+        eps: f64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn apxinf_musa_mudnn_pairwise_rope_bf16(
+        input: *const c_void,
+        cos: *const c_void,
+        sin: *const c_void,
+        output: *mut c_void,
+        batch: i32,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn apxinf_musa_mudnn_permute_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        input_dims: *const i64,
+        permutation: *const i64,
+        rank: i32,
+        stream: *mut c_void,
+    ) -> i32;
     /// muDNN flash attention. Same status convention as the GEMM above.
     pub fn apxinf_musa_mudnn_flash_bf16(
         q: *const c_void,
@@ -225,6 +341,22 @@ extern "C" {
         key_tokens: i32,
         dim: i32,
         causal: bool,
+        stream: *mut c_void,
+    ) -> i32;
+    /// muDNN SDPA with a contiguous boolean mask `[Tq,Tk]`. Q/K/V and
+    /// output are physically contiguous `[B,H,T,D]` BF16 tensors.
+    pub fn apxinf_musa_mudnn_masked_attention_bf16(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        mask: *const c_void,
+        y: *mut c_void,
+        batch: i32,
+        heads: i32,
+        query_tokens: i32,
+        key_tokens: i32,
+        dim: i32,
+        flash: bool,
         stream: *mut c_void,
     ) -> i32;
     /// Noncausal BF16 flash attention over a physical `[B,T,3,H,D]` QKV

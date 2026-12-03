@@ -27,6 +27,9 @@
 //! imports and reports shape contracts, but model loading errors.
 //!
 
+#[cfg(feature = "musa")]
+mod fastwam;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1121,6 +1124,7 @@ impl ModelRunner {
     #[staticmethod]
     #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
     fn load(
+        py: Python<'_>,
         model: &str,
         path: PathBuf,
         device: &str,
@@ -1138,7 +1142,7 @@ impl ModelRunner {
         model_variant: Option<String>,
         weight_layout_budget_bytes: Option<usize>,
         execution: Option<&str>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<PyObject> {
         let device = parse_device(device)?;
         // Only explicit PI0.5 overrides bypass AutoModel's config loading.
         let needs_pi05_config = config_json.is_some()
@@ -1146,6 +1150,11 @@ impl ModelRunner {
             || num_views.is_some()
             || num_flow_steps.is_some()
             || flow_start_time.is_some();
+        if model == "fastwam" && needs_pi05_config {
+            return Err(PyValueError::new_err(
+                "Fast-WAM uses a fixed profile: select model_variant, not config_json or PI0.5 overrides",
+            ));
+        }
         let config = if needs_pi05_config {
             let mut config = match config_json {
                 Some(raw) => Pi05Config::from_json_str(raw).map_err(runtime_err)?,
@@ -1192,18 +1201,24 @@ impl ModelRunner {
             execution_policy: execution.map(parse_execution_policy).transpose()?,
             ..LoadOptions::default()
         };
+        if model == "fastwam" {
+            #[cfg(feature = "musa")]
+            return fastwam::load(py, &path, device, &options);
+            #[cfg(not(feature = "musa"))]
+            return Err(PyValueError::new_err("Fast-WAM requires the MUSA wheel"));
+        }
         let loaded = AutoModel::load_model(device, &path, &options).map_err(runtime_err)?;
         let vla = loaded.vla().map_err(runtime_err)?;
         let contract = vla.contract();
         let action_tokens = vla.action_token_shape();
-        Ok(Self {
+        Ok(Py::new(py, Self {
             model: loaded,
             contract,
             action_tokens,
             device,
             sampling_seed: Cell::new(sampling_seed),
             sampling_draw: Cell::new(0),
-        })
+        })?.into_py(py))
     }
 
     /// Build a **checkpoint-free** pi05 model with deterministic random weights.
@@ -1962,6 +1977,8 @@ fn apxinf_py(module: &Bound<'_, PyModule>) -> PyResult<()> {
         apxinf_model::qwen_drive::FIXED_SCENE_TOKENS,
     )?;
     module.add_class::<ModelRunner>()?;
+    #[cfg(feature = "musa")]
+    module.add_class::<fastwam::FastWamRunner>()?;
     module.add_class::<DecisionRunner>()?;
     module.add_class::<PackedRgbU8>()?;
     module.add_class::<HfTokenizer>()?;

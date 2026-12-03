@@ -23,10 +23,14 @@ mod norm;
 mod pointwise;
 mod quantization;
 mod rope;
+pub mod spatial;
+pub mod tensor;
 pub mod w8a8;
 
+pub use attention::{masked_flash_attention_bf16, masked_math_attention_bf16};
+pub use crate::kernels::gemm::{gemm_bf16_bias, mudnn_bf16_bias_residual};
 pub use attention::{attention, prepare_attention, AttentionArgs, AttentionMask, AttentionPolicy};
-pub use cache::{concat_rows, reserve_prefix};
+pub use cache::{concat_rows, contiguous_rows, reserve_prefix};
 pub use gather::{gather, GatherArgs, GatherSemantic, PatchGeometry as GatherPatchGeometry};
 pub use gemm::{
     gemm, gemm_ada_gate_residual_rms_norm, gemm_bias_gelu, gemm_bias_residual, gemm_fp8_qkv_rope,
@@ -43,7 +47,6 @@ pub use norm::{
 pub use pointwise::{pointwise, PointwiseActivation, PointwiseArgs, PointwiseSemantic};
 pub use quantization::{quantization, QuantizationArgs, QuantizationSemantic};
 pub use rope::{rope, RopeArgs, RopeSemantic};
-
 pub use crate::workspace::{ExecutionSession, GraphWorkspace};
 
 use apxinf_core::{DType, Error, Result, Tensor};
