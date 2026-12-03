@@ -330,4 +330,3 @@ def run_engine(arch, engine, inputs, patch, rec=None):
     finally:
         arch.forward = old
     return result, total
-

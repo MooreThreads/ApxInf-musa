@@ -80,7 +80,7 @@ dimension; three values are not a valid substitute for an 80D checkpoint):
  "provenance":{"task":"unknown","episode":"unknown","frame":"unknown"}}
 ```
 
-Keep the checkpoint directory's original `config.yaml`. Pass the desired inference
+Stage the checkpoint configuration without changing model dimensions or normalization semantics. If its `model_paths` refer to another machine, retain the original and remap only those resource locations in a staging copy. The loader may need base model/tokenizer assets to instantiate the architecture even when checkpoint tensors overwrite the parameters. Pass the desired inference
 configuration separately with `--config`; both are hashed. A configured normalizer
 requires the matching `normalization_stats.npy`. For intentionally raw numerical
 validation only, explicitly pass `--allow-raw-actions` when no normalizer is active.
@@ -203,3 +203,9 @@ Both CLI `--help` paths work without importing torch. The resource tests exercis
 identity mismatch, corruption, absent normalization metadata, shape/dtype contract
 and path traversal. The semantic tests verify cache decisions, warmup selection,
 statistics and Graph environment handling against the reference implementation.
+
+The tested full checkpoint contains 2089 BF16 tensors, including the text encoder
+and VAE. The manifest hashes the full checkpoint, not just the native body.
+Tokenizer assets are not separately fingerprinted in this first interface; the
+fixed input and realized context are bound and checked. Do not infer support for
+arbitrary tokenizer changes or prompts from the single-fixture acceptance.
