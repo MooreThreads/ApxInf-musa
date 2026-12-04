@@ -291,6 +291,7 @@ renamed as part of unrelated work.
 
 | Family / contract | Current organization and limits |
 | --- | --- |
+| SLA / `VlaRuntime`, MUSA | Independent `musa_sla/`, BF16-default computation with optional calibrated MLP-only W8A8 linear weights and family-owned preparation. Standard non-Memory SLA checkpoints; eager and whole-model graph execution, pooled workspace ladder, `SlaPolicy` / `AutoPolicy`. See [SLA](sla.md) for the accepted checkpoint, precision and observation contract. |
 | PI0.5 / `VlaRuntime` | `model/`, `model_runner/`, `weights/`; explicit preparation policy/status, stale-plan checks and retained-resource tests; `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic` |
 | PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto` (BF16 on mp_22; `fp8_static` on mp_31 when a calibration profile or `uniform:<scale>` is supplied), `bf16`, `fp8_static`, `int8_dynamic` or `int8_dynamic_no_encode`; eager and captured execution, a prepared-shape ledger, a load-time tactic database and the vendor muDNN FP8 route. See [MUSA backend](musa-backend.md). |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |

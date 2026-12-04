@@ -66,6 +66,7 @@ from .policies import (
     ComposablePolicy,
     Gr00tPolicy,
     Pi05Policy,
+    SlaPolicy,
     Pi0FastPolicy,
     Policy,
     WallossPolicy,
@@ -88,6 +89,7 @@ __all__ = [
     "ComposablePolicy",
     # L2 policies
     "Pi05Policy",
+    "SlaPolicy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
     "WallossPolicy",

@@ -270,6 +270,10 @@ Complete these steps in the new family's own code and the existing registries:
    For Metal, the current `mlx` feature registers `metal_qwen3` and
    `metal_minicpm5`; `AutoModel` resolves the Metal prefix. MiniCPM5 must be
    explicitly named because its official checkpoint identifies as `llama`.
+   A native family that owns its concrete context can use
+   `registry::NativeModelFactory` / `register_native` (SLA on MUSA). `AutoModel`
+   resolves that factory before constructing a portable backend; do not supply
+   a dummy CPU backend to satisfy the portable factory signature.
 2. For LLM/VLM, return `LoadedModel::text(Box<dyn LlmTrait>)` and exercise shared
    generation. For VLA, implement `VlaRuntime` on the family runner and return
    `LoadedModel::Vla(Box::new(runner))`. Required methods include `contract`,
