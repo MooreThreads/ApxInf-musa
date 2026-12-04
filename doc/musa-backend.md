@@ -34,9 +34,10 @@ guessed activation scale. A prepared plan records two graphs: the **prefix**
 recorded once and replayed at every depth, because no launch argument changes
 with the depth: the RoPE row is read from a device counter the recorded step
 advances itself, and the attention kernel reads the valid KV length from a
-device word and masks the rows past it. The KV caches are allocated to the
-longest sequence up front, so that length is the only thing that separates a
-valid row from an unwritten one. The argmax-to-embedding feedback stays on
+device word, stops its KV loop at that row and scores only the partial
+64-row tile at the end against it. The KV caches are allocated to the longest
+sequence up front, so that length is the only thing that separates a valid row
+from an unwritten one. The argmax-to-embedding feedback stays on
 device, so the host transfer in the captured path is the public token output —
 plus one 4-byte read per replayed step when the request carries a `stop_token`,
 which is how the stream ends at the terminator without decoding the rest of the
@@ -56,11 +57,16 @@ emits the FAST terminator, so the stop rows use the stream's own ids:
 | `stop_token` on the 8th id, p50 of 20 | 0.754 s | not offered | 0.75 s |
 | whole 256-id budget, p50 of 5 | 13.79 s | 13.65 s | — |
 
-The two graph plans cost the same per step (about 53 ms): the recorded step
-always runs the attention over the full cache and masks, where the eager loop
-narrows the cache first. What the single-step plan changes is that a request
-with a `stop_token` now replays a graph and returns after as many steps as the
-stream is long, instead of running eager.
+The two graph plans cost the same per step (about 53 ms), and neither reads the
+whole cache: the attention loop stops at the valid KV length, so a step at
+depth `d` costs `ceil(d / 64)` tiles of 64 rows. On the M1000 that is 31 µs of
+attention per call at one valid row and 217 µs at the 808-row capacity, and the
+device-length form matches the host-length one within 0.1 µs at every length
+measured. The recorded step therefore does the eager loop's work, with the
+cache handed over whole instead of narrowed on the host first. What the
+single-step plan changes is that a request with a `stop_token` now replays a
+graph and returns after as many steps as the stream is long, instead of running
+eager.
 
 The recorded prefix covers patchification and the FP32 SigLIP patch GEMM too.
 MUSA 5.1 rejected stream capture of muBLAS's FP32
