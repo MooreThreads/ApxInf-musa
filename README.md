@@ -255,3 +255,24 @@ for hybrid OpenWAM validation. Resource preparation, checkpoint identity checks,
 reference generation and benchmark commands are documented in
 [OpenWAM hybrid inference](doc/openwam-hybrid.md). This is a fixed-condition
 benchmark integration, not a replacement for the official robot policy server.
+
+## OpenWAM fixed-shape BF16 hybrid core (experimental)
+
+This repository includes an experimental MUSA hybrid inference path for OpenWAM.
+It replaces the fixed-shape 30-layer joint video/action transformer body with a
+MUSA-native core while keeping OpenWAM responsible for input preparation, output
+heads, diffusion scheduling, and optional VAE decoding. A thin C ABI connects the
+native body to the official PyTorch pipeline.
+
+The validated contract is BF16, batch size 1, 30 layers, 1080 video tokens, 32
+action tokens, 513 context tokens, and the 384×320 / 33-frame fixture. The current
+acceptance uses a local step-100 numerical checkpoint without an active normalizer;
+raw actions are not executable robot commands. Model weights, fixtures, and MUSA
+SDK binaries are not committed.
+
+Resource preparation, checkpoint/layout/hash validation, an independent PyTorch
+gold path, build commands, benchmark commands, measured boundaries, and known
+limitations are documented in [OpenWAM hybrid inference](doc/openwam-hybrid.md).
+This integration does not replace the official OpenWAM policy server and does not
+claim arbitrary dynamic prompts, video-pixel equivalence, closed-loop task success,
+or RTX 5090-equivalent performance.
