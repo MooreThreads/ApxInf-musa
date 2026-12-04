@@ -220,6 +220,12 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("asm_bf16bf16gemm_nt_tc_256_256x64_epilogue", "kMp22Bf16Nt256_256x64"),
     ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kMp22Bf16Nt512_256x256"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kMp22Bf16Nn128_128x128"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x128_w4a16_epilogue", "kMp22Bf16Nn128_128x128W4A16"),
+    ("gate_body", "kgate_body"),
+    ("gate_tail64", "kgate_tail64"),
+    ("gate_tail32", "kgate_tail32"),
+    ("asm_bf16bf16gemm_nn_tc_256_256x128_w4a16_down_epilogue", "kMp22Bf16Nn256_256x128W4A16Down"),
+    ("asm_bf16bf16gemm_nn_tc_128_32x128_w4a16_down_epilogue", "kMp22Bf16Nn128_32x128W4A16Down"),
     ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kMp22Bf16Nn128_128x64"),
     ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kMp22Bf16Nn128_32x128"),
     ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kMp22Bf16Nn256_256x128"),
@@ -229,6 +235,8 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("asm_bf16bf16gemm_nn_tc_256_128x256_epilogue_wide_mfast", "kMp22Bf16Nn256_128x256WideMFast"),
     ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_normal_mfast", "kMp22Bf16Nn128_128x128NormalMFast"),
     ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", "kMp22Bf16Nn256_256x128WideNFast"),
+    ("asm_bf16bf16gemm_nt_tc_64_32x64_epilogue", "kMp22Bf16Nt64_32x64"),
+    ("asm_bf16bf16gemm_nn_tc_64_32x64_epilogue", "kMp22Bf16Nn64_32x64"),
 ];
 
 /// The MP22 INT8 (w8a8) GEMM tiles, and the C symbol each becomes.

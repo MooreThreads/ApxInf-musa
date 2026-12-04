@@ -313,7 +313,10 @@ impl Pi05Config {
 
     /// W4 uses no activation quantization or global dequantization scratch.
     pub fn graph_workspace_bytes_w4a16(&self, token_count: usize) -> Result<usize> {
-        self.graph_workspace_bytes(token_count)?.checked_add(256 * 1024 * 1024)
+        // The ping-pong decode keeps two 128 MiB scratch slots, which is paid
+        // for out of this headroom so the resident footprint does not grow.
+        let headroom_mb = if std::env::var("APXINF_W4_PIPE").as_deref() == Ok("1") { 128 } else { 256 };
+        self.graph_workspace_bytes(token_count)?.checked_add(headroom_mb * 1024 * 1024)
             .ok_or_else(|| Error::Other("W4 workspace overflow".into()))
     }
 

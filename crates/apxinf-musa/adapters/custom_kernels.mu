@@ -2256,6 +2256,76 @@ w4_decode_kn_vec(const unsigned char* __restrict__ B, const ScaleT* __restrict__
   }
 }
 
+// K-major expand decode: the packed weight already holds two consecutive n per
+// byte (`[k][n/2]`), so the `[k][n]` scratch is written straight out with no
+// shared-memory transpose. One thread covers NW consecutive n for 16 consecutive
+// k, which fetches the shared scale slice once instead of once per k row (the
+// n-major kernel's 16x amplification). Arithmetic is the same single
+// `(float)q * (float)scale` rounding, so the scratch is bit-identical.
+template<int TN, int TK, int NT, int NW>
+__global__ void __launch_bounds__(NT, 1)
+w4_decode_expand_km(const unsigned char* __restrict__ B, const __mt_bfloat16* __restrict__ S,
+                    __mt_bfloat16* __restrict__ W, int n, int k) {
+  constexpr int CH = TN / NW;   // n slices per k group
+  constexpr int KG = TK / 16;   // 16-k groups per block
+  const int nBase = (int)blockIdx.x * TN;
+  const int kBase = (int)blockIdx.y * TK;
+  for (int u = (int)threadIdx.x; u < CH * KG; u += NT) {
+    const int cn = u % CH;
+    const int kg = u / CH;
+    const int nn = nBase + cn * NW;
+    const int kk0 = kBase + kg * 16;
+    if (kk0 >= k || nn >= n) continue;
+    if (nn + NW <= n && kk0 + 16 <= k) {
+      float s[NW];
+      #pragma unroll
+      for (int i = 0; i < NW; ++i) s[i] = (float)S[(size_t)(kk0 >> 4) * n + nn + i];
+      unsigned int words[NW / 2];
+      #pragma unroll
+      for (int kk = kk0; kk < kk0 + 16; ++kk) {
+        #pragma unroll
+        for (int c = 0; c < NW / 8; ++c) {
+          const unsigned int b = *(const unsigned int*)(B + (size_t)kk * (n >> 1) + ((nn + c * 8) >> 1));
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            int q0 = (int)((b >> (8 * j)) & 15), q1 = (int)((b >> (8 * j + 4)) & 15);
+            q0 = q0 >= 8 ? q0 - 16 : q0;
+            q1 = q1 >= 8 ? q1 - 16 : q1;
+            const unsigned int lo = (unsigned int)__bfloat16_as_ushort((__mt_bfloat16)((float)q0 * s[c * 8 + 2 * j]));
+            const unsigned int hi = (unsigned int)__bfloat16_as_ushort((__mt_bfloat16)((float)q1 * s[c * 8 + 2 * j + 1]));
+            words[c * 4 + j] = lo | (hi << 16);
+          }
+        }
+        #pragma unroll
+        for (int c = 0; c < NW / 8; ++c)
+          #pragma unroll
+          for (int j = 0; j < 4; ++j)
+            ((unsigned int*)(W + (size_t)kk * n + nn))[c * 4 + j] = words[c * 4 + j];
+      }
+    } else {
+      for (int kk = kk0; kk < kk0 + 16 && kk < k; ++kk)
+        for (int i = 0; i < NW; ++i) {
+          const int nn1 = nn + i;
+          if (nn1 >= n) break;
+          const unsigned int b = *(const unsigned int*)(B + (size_t)kk * (n >> 1) + (nn1 >> 1));
+          const int sh = (nn1 & 1) ? 4 : 0;
+          int q = (int)((b >> sh) & 15);
+          q = q >= 8 ? q - 16 : q;
+          const float sc = (float)S[(size_t)(kk >> 4) * n + nn1];
+          W[(size_t)kk * n + nn1] = (__mt_bfloat16)((float)q * sc);
+        }
+    }
+  }
+}
+
+extern "C" musaError_t apxinf_musa_w4_decode_expand(const void* packed, const void* scales, void* scratch, int n, int k, musaStream_t stream) {
+  if (!packed || !scales || !scratch || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 16) != 0) return musaErrorInvalidValue;
+  constexpr int TN = 256, TK = 64, NT = 128, NW = 8;
+  w4_decode_expand_km<TN, TK, NT, NW><<<dim3((n + TN - 1) / TN, (k + TK - 1) / TK), NT, 0, stream>>>(
+      (const unsigned char*)packed, (const __mt_bfloat16*)scales, (__mt_bfloat16*)scratch, n, k);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_w4_decode_kn(const void* packed, const void* scales, void* scratch, int n, int k, musaStream_t stream) {
   if (!packed || !scales || !scratch || n <= 0 || k <= 0 || (k % 16) != 0) return musaErrorInvalidValue;
   if ((n==32768 && k==2048) || (n==2048 && k==16384) || (n==3456 && k==1152) || (n==1152 && k==1152) || (n==4304 && k==1152) || (n==1152 && k==4304)) {

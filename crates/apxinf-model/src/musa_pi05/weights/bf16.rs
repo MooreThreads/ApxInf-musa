@@ -55,6 +55,50 @@ mod linear {
                 bias,
             })
         }
+        /// Pad one weight axis with zeros up to `padded` so a projection can use
+        /// the assembly GEMM tiles (whose K must be a multiple of 32). Vision MLP
+        /// width is 4304 -> 4320; the extra reduction terms are exactly zero
+        /// because the added fc1 outputs are gelu(0) = 0 and the added fc2 rows
+        /// are zero, so the projection result is unchanged.
+        pub fn from_host_padded(
+            linear: &LinearWeights,
+            pad_rows: bool,
+            padded: usize,
+            context: &Context,
+        ) -> Result<Self> {
+            let dims = linear.weight.shape().dims().to_vec();
+            if dims.len() != 2 {
+                return Err(Error::Other(format!("expected 2D pad weight, got {dims:?}")));
+            }
+            let (rows, cols) = (dims[0], dims[1]);
+            let (out_rows, out_cols) = if pad_rows { (padded, cols) } else { (rows, padded) };
+            if (pad_rows && padded < rows) || (!pad_rows && padded < cols) {
+                return Err(Error::Other("pad width must not shrink the weight".into()));
+            }
+            let source = linear.weight.to_f32_vec()?;
+            let mut values = vec![0.0f32; out_rows * out_cols];
+            for row in 0..rows {
+                values[row * out_cols..row * out_cols + cols]
+                    .copy_from_slice(&source[row * cols..(row + 1) * cols]);
+            }
+            let weight =
+                bf16_to_device(&Tensor::from_f32(vec![out_rows, out_cols], &values)?, context)?;
+            let bias = match linear.bias.as_ref() {
+                Some(bias) => {
+                    let mut values = bias.to_f32_vec()?;
+                    let want = if pad_rows { cols } else { out_cols };
+                    if values.len() < want {
+                        values.resize(want, 0.0);
+                    }
+                    Some(bf16_to_device(
+                        &Tensor::from_f32(vec![values.len()], &values)?,
+                        context,
+                    )?)
+                }
+                None => None,
+            };
+            Ok(Self { weight, bias })
+        }
     }
 
     fn to_bf16_host(tensor: &Tensor) -> Result<Tensor> {
@@ -276,8 +320,10 @@ impl Bf16DeviceVisionBlock {
             )?,
             output: Bf16LinearWeights::from_host(&weights.output, backend)?,
             norm2: Bf16DeviceLayerNorm::from_host(&weights.norm2, backend)?,
-            fc1: Bf16LinearWeights::from_host(&weights.fc1, backend)?,
-            fc2: Bf16LinearWeights::from_host(&weights.fc2, backend)?,
+            // Vision MLP width 4304 -> 4320: the projection K must be a
+            // multiple of 32 to use the assembly tiles instead of muBLAS.
+            fc1: Bf16LinearWeights::from_host_padded(&weights.fc1, false, 4320, backend)?,
+            fc2: Bf16LinearWeights::from_host_padded(&weights.fc2, true, 4320, backend)?,
         })
     }
 }

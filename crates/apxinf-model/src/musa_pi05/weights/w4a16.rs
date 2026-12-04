@@ -122,8 +122,12 @@ impl W4DeviceVisionBlock {
             )?,
             output: W4LinearWeights::from_host(&weights.output, backend)?,
             norm2: Bf16DeviceLayerNorm::from_host(&weights.norm2, backend)?,
-            fc1: W4LinearWeights::from_host(&weights.fc1, backend)?,
-            fc2: W4LinearWeights::from_host(&weights.fc2, backend)?,
+            // Vision MLP width 4304 -> 4320 so the fc2 reduction is a
+            // multiple of 32 and the assembly tiles take it. fc1's padded
+            // output channels stay zero (gelu(0) = 0) and fc2's padded rows
+            // are zero, so the projection is unchanged.
+            fc1: W4LinearWeights::from_host_padded(&weights.fc1, false, 4320, backend)?,
+            fc2: W4LinearWeights::from_host_padded(&weights.fc2, true, 4320, backend)?,
         })
     }
 }
@@ -152,6 +156,20 @@ impl W4DeviceLanguageLayer {
 }
 
 
+/// On-device layout of a packed W4 weight tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum W4Layout {
+    /// `[n][k/2]` bytes with two consecutive k per byte, plus an `[n][groups]`
+    /// scale table. Consumed by the decode kernel.
+    NMajor,
+    /// Fused G16: down uses `[k][n/2]`; gate/up uses `[n/128][k][64]`.
+    /// Both use a shifted `[groups][n]` BF16 scale plane.
+    KMajorFused,
+    /// Plain `[k][n/2]` nibble layout in the unshifted
+    /// scale domain, consumed by the expanding decode kernel.
+    KMajorDecode,
+}
+
 pub struct W4LinearWeights {
     pub packed: backend::DeviceBuffer,
     pub scales: Tensor,
@@ -160,25 +178,98 @@ pub struct W4LinearWeights {
     pub n: usize,
     pub group_size: usize,
     pub clip_ratio: f32,
+    pub layout: W4Layout,
 }
 impl W4LinearWeights {
     pub fn from_host(linear: &LinearWeights, ctx: &Context) -> Result<Self> { Self::from_host_policy(linear, ctx, 16, 0.98) }
+    /// Quantise a linear whose weight axis is zero-padded to `padded`.
+    ///
+    /// `pad_rows` extends K (the reduction axis) and `!pad_rows` extends N (the
+    /// output axis). Vision MLP width is 4304 -> 4320; the extra terms are
+    /// exactly zero because the added fc1 outputs are gelu(0) = 0 and the added
+    /// fc2 rows are zero.
+    pub fn from_host_padded(
+        linear: &LinearWeights,
+        pad_rows: bool,
+        padded: usize,
+        ctx: &Context,
+    ) -> Result<Self> {
+        let dims = linear.weight.shape().dims().to_vec();
+        if dims.len() != 2 {
+            return Err(apxinf_core::Error::Other(format!("expected 2D pad weight, got {dims:?}")));
+        }
+        let (rows, cols) = (dims[0], dims[1]);
+        let (out_rows, out_cols) = if pad_rows { (padded, cols) } else { (rows, padded) };
+        if (pad_rows && padded < rows) || (!pad_rows && padded < cols) {
+            return Err(apxinf_core::Error::Other("pad width must not shrink the weight".into()));
+        }
+        let source = linear.weight.to_f32_vec()?;
+        let mut values = vec![0.0f32; out_rows * out_cols];
+        for row in 0..rows {
+            values[row * out_cols..row * out_cols + cols]
+                .copy_from_slice(&source[row * cols..(row + 1) * cols]);
+        }
+        let weight = Tensor::from_f32(vec![out_rows, out_cols], &values)?;
+        let bias = match linear.bias.as_ref() {
+            Some(bias) => {
+                let mut values = bias.to_f32_vec()?;
+                let want = if pad_rows { cols } else { out_cols };
+                if values.len() < want {
+                    values.resize(want, 0.0);
+                }
+                Some(Tensor::from_f32(vec![values.len()], &values)?)
+            }
+            None => None,
+        };
+        Self::from_host(&LinearWeights { weight, bias }, ctx)
+    }
     pub fn from_host_policy(linear: &LinearWeights, ctx: &Context, group_size: usize, clip_ratio: f32) -> Result<Self> { Self::from_host_parts_policy(&[linear], ctx, group_size, clip_ratio) }
     pub fn from_host_parts(parts: &[&LinearWeights], ctx: &Context) -> Result<Self> { Self::from_host_parts_policy(parts, ctx, 16, 0.98) }
     pub fn from_host_parts_policy(parts: &[&LinearWeights], ctx: &Context, group_size: usize, clip_ratio: f32) -> Result<Self> {
         let weight=super::packing::concat_host_2d(&parts.iter().map(|p| &p.weight).collect::<Vec<_>>())?;
         let dims=weight.shape().dims();
         let (k,n)=(dims[0],dims[1]);
-        let (bytes,scales)=pack_w4(&weight.to_f32_vec()?,k,n,group_size,clip_ratio)?;
+        let groups=k.div_ceil(group_size);
+        let (bytes,table)=pack_w4(&weight.to_f32_vec()?,k,n,group_size,clip_ratio)?;
+        // The fused ASM GEMM consumes K-major nibbles (gate/up in N slabs) with a `[groups][n]`
+        // plane, so repack on the host and drop the `[n][k/2]` copy instead of
+        // holding both: device residency stays identical to the two-stage path.
+        let fused = std::env::var_os("APXINF_W4_FUSED").is_some()
+            && group_size == 16 && matches!((n, k), (32768, 2048) | (2048, 16384));
+        // The two-stage decoder expands k-major nibbles straight into its
+        // `[k][n]` scratch (no shared-memory transpose, one scale fetch per 16
+        // k). Its scales stay in the same domain as the weight's, unlike the
+        // fused GEMM's 1/16 shift.
+        let kmajor=!fused && group_size==16 && n%8==0 && k%16==0;
+        let (bytes,scales,layout,scale_shape)=if fused {
+            let (kn,plane)=pack_w4_kn(&bytes,&table,k,n,group_size)?;
+            // Each gate/up CTA streams one contiguous 128-column weight slab.
+            let kn = if (n, k) == (32768, 2048) {
+                let mut slabs = vec![0; kn.len()];
+                for (tile, slab) in slabs.chunks_exact_mut(k * 64).enumerate() {
+                    for (row, out) in slab.chunks_exact_mut(64).enumerate() {
+                        let start = row * (n / 2) + tile * 64;
+                        out.copy_from_slice(&kn[start..start + 64]);
+                    }
+                }
+                slabs
+            } else { kn };
+            (kn,plane,W4Layout::KMajorFused,vec![groups,n])
+        } else if kmajor {
+            let (kn,plane)=pack_w4_kn_plain(&bytes,&table,k,n,group_size)?;
+            (kn,plane,W4Layout::KMajorDecode,vec![groups,n])
+        } else {
+            (bytes,table,W4Layout::NMajor,vec![n,groups])
+        };
         let packed=backend::DeviceBuffer::alloc_on(ctx,bytes.len()).map_err(apxinf_core::Error::Other)?;
         packed.copy_from_host(&bytes).map_err(apxinf_core::Error::Other)?;
-        let scales=backend::to_device(ctx,&Tensor::from_bf16(vec![n,k.div_ceil(group_size)],&scales)?)?;
+        let scales=backend::to_device(ctx,&Tensor::from_bf16(scale_shape,&scales)?)?;
         let bias=if parts.iter().all(|p| p.bias.is_none()) { None } else {
             let mut v=Vec::new();
             for p in parts { v.extend(p.bias.as_ref().ok_or_else(|| apxinf_core::Error::Other("mixed W4 bias presence".into()))?.to_f32_vec()?.into_iter().map(half::bf16::from_f32)); }
             Some(backend::to_device(ctx,&Tensor::from_bf16(vec![v.len()],&v)?)?)
         };
-        Ok(Self { packed,scales,bias,k,n,group_size,clip_ratio })
+        Ok(Self { packed,scales,bias,k,n,group_size,clip_ratio,layout })
     }
 }
 
@@ -205,6 +296,108 @@ fn pack_w4(values: &[f32], k: usize, n: usize, group_size: usize, clip_ratio: f3
         }
     }}
     Ok((packed,scales))
+}
+
+/// Transpose packed int4 `[n][k/2]` into `[k][n/2]` (two consecutive n per
+/// byte) and turn the `[n][groups]` scale table into a `[groups][n]` plane
+/// premultiplied by `1/16`, which is what the fused assembly GEMM reads.
+fn pack_w4_kn(
+    packed: &[u8],
+    scales: &[half::bf16],
+    k: usize,
+    n: usize,
+    group_size: usize,
+) -> Result<(Vec<u8>, Vec<half::bf16>)> {
+    pack_w4_kn_impl(packed, scales, k, n, group_size, 0.0625)
+}
+
+/// K-major packing with the scales left unscaled, for the decode kernel.
+fn pack_w4_kn_plain(
+    packed: &[u8],
+    scales: &[half::bf16],
+    k: usize,
+    n: usize,
+    group_size: usize,
+) -> Result<(Vec<u8>, Vec<half::bf16>)> {
+    pack_w4_kn_impl(packed, scales, k, n, group_size, 1.0)
+}
+
+fn pack_w4_kn_impl(
+    packed: &[u8],
+    scales: &[half::bf16],
+    k: usize,
+    n: usize,
+    group_size: usize,
+    scale_mul: f32,
+) -> Result<(Vec<u8>, Vec<half::bf16>)> {
+    use apxinf_core::Error;
+    if k == 0 || n == 0 || n % 2 != 0 || group_size != 16 {
+        return Err(Error::Other("W4 KN layout requires even n and 16-wide groups".into()));
+    }
+    let groups = k.div_ceil(group_size);
+    let kp = groups * group_size;
+    if packed.len() != n * kp / 2 || scales.len() != n * groups {
+        return Err(Error::Other("W4 KN layout input size mismatch".into()));
+    }
+    // Tile transpose so both the source rows and the destination rows are
+    // touched in 16-byte runs instead of one scattered nibble at a time.
+    const TI: usize = 32; // k per tile
+    const TJ: usize = 32; // n per tile
+    let half = kp / 2;
+    let mut kn = vec![0u8; kp * (n / 2)];
+    for j0 in (0..n).step_by(TJ) {
+        for i0 in (0..kp).step_by(TI) {
+            let mut tile = [[0u8; TJ / 2]; TI];
+            for jj in 0..TJ {
+                let j = j0 + jj;
+                if j >= n { break; }
+                for ii in 0..TI.min(kp - i0) {
+                    let q = (packed[j * half + (i0 + ii) / 2] >> (((i0 + ii) % 2) * 4)) & 0xf;
+                    tile[ii][jj / 2] |= q << ((jj % 2) * 4);
+                }
+            }
+            let width = TJ.min(n - j0) / 2;
+            for ii in 0..TI.min(kp - i0) {
+                let dst = (i0 + ii) * (n / 2) + j0 / 2;
+                kn[dst..dst + width].copy_from_slice(&tile[ii][..width]);
+            }
+        }
+    }
+    // Dividing by 16 is an exact exponent shift, so the kernel can fold the
+    // group dequantization into its int4 expansion without losing precision.
+    let mut plane = vec![half::bf16::ONE; groups * n];
+    for g in 0..groups {
+        for j in 0..n {
+            plane[g * n + j] = half::bf16::from_f32(scales[j * groups + g].to_f32() * scale_mul);
+        }
+    }
+    Ok((kn, plane))
+}
+
+#[cfg(test)]
+mod kn_layout_tests {
+    use super::*;
+
+    #[test]
+    fn kn_layout_preserves_nibbles_and_scales() {
+        let (k, n, gs) = (64usize, 8usize, 16usize);
+        let values: Vec<f32> = (0..k * n).map(|i| ((i * 37 % 101) as f32) / 50. - 1.).collect();
+        let (packed, scales) = pack_w4(&values, k, n, gs, 0.98).unwrap();
+        let (kn, plane) = pack_w4_kn(&packed, &scales, k, n, gs).unwrap();
+        assert_eq!(kn.len(), packed.len());
+        assert_eq!(plane.len(), scales.len());
+        let groups = k / gs;
+        for j in 0..n {
+            for i in 0..k {
+                let qn = (packed[j * (k / 2) + i / 2] >> ((i % 2) * 4)) & 0xf;
+                let qk = (kn[i * (n / 2) + j / 2] >> ((j % 2) * 4)) & 0xf;
+                assert_eq!(qn, qk, "nibble mismatch at k={i} n={j}");
+                let sn = scales[j * groups + i / gs].to_f32();
+                let sk = plane[(i / gs) * n + j].to_f32() * 16.;
+                assert!((sn - sk).abs() <= sn.abs() * 2e-3 + 1e-8, "scale mismatch at k={i} n={j}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

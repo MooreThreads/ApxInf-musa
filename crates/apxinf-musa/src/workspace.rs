@@ -50,6 +50,9 @@ pub struct GraphWorkspace {
     offset: Cell<usize>,
     fp8_emulation: Option<Fp8EmulationWorkspace>,
     w4_scratch: Option<(MusaBuffer, (u64, u64))>,
+    /// How many decode slots the scratch holds: two while the ping-pong
+    /// pipeline is on, one otherwise.
+    w4_slots: usize,
 }
 
 struct Fp8EmulationWorkspace {
@@ -69,6 +72,7 @@ impl GraphWorkspace {
             offset: Cell::new(0),
             fp8_emulation: None,
             w4_scratch: None,
+            w4_slots: 1,
         })
     }
 
@@ -157,8 +161,15 @@ impl ExecutionSession {
     /// Explicit diagnostic allocation, separate from the traversal bump arena.
     pub fn with_w4_capacity(capacity_bytes: usize, ctx: &MusaContext) -> Result<Self> {
         if is_capturing() { return Err(Error::Other("W4 scratch allocation during capture refused".into())); }
+        // Two slots cost nothing extra: the 128 MiB they add comes out of the
+        // arena headroom that `graph_workspace_bytes_w4a16` reserves.
+        let slots = if w4_pipeline_enabled() { 2 } else { 1 };
         let mut workspace = GraphWorkspace::new(capacity_bytes, ctx.device_id())?;
-        workspace.w4_scratch = Some((MusaBuffer::alloc(W4_SCRATCH_LIMIT,ctx.device_id()).map_err(musa_error)?,ctx.scratch_identity()));
+        workspace.w4_scratch = Some((
+            MusaBuffer::alloc(slots * W4_SCRATCH_LIMIT, ctx.device_id()).map_err(musa_error)?,
+            ctx.scratch_identity(),
+        ));
+        workspace.w4_slots = slots;
         Ok(Self::new(workspace))
     }
 
@@ -809,6 +820,39 @@ mod w4_real_scratch_tests {
         ctx.replace_stream().unwrap();
         assert!(session.w4_buffer(&ctx, 2048, 16384).is_err());
     }
+}
+
+/// Ping-pong decode: the second stream decodes the next weight of the
+/// traversal while the current GEMM runs.
+pub(crate) fn w4_pipeline_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("APXINF_W4_PIPE").as_deref() == Ok("1"))
+}
+
+/// How many decode slots the prepared session carved out (0 without a session).
+pub(crate) fn w4_scratch_slots() -> usize {
+    ACTIVE_SESSION.with(|active| {
+        let inner = active.get();
+        if inner.is_null() { return 0; }
+        unsafe { &*inner }.workspace.w4_slots
+    })
+}
+
+/// The decode scratch for one slot of the ping-pong pair.
+pub(crate) fn w4_session_buffer_slot(ctx: &MusaContext,n: usize,k: usize,slot: usize) -> Result<MusaBuffer> {
+    ACTIVE_SESSION.with(|active| {
+        let inner=active.get();
+        if inner.is_null() { return Err(Error::Other("W4 native pair requires prepared session scratch".into())); }
+        let workspace=&unsafe { &*inner }.workspace;
+        let (storage,identity)=workspace.w4_scratch.as_ref().ok_or_else(||Error::Other("W4 scratch was not allocated before capture".into()))?;
+        check_w4_binding(Some(*identity),ctx.scratch_identity())?;
+        if storage.device()!=ctx.device_id() { return Err(Error::Other("W4 scratch device mismatch".into())); }
+        if slot>=workspace.w4_slots { return Err(Error::Other("W4 scratch slot out of range".into())); }
+        let bytes=w4_scratch_bytes(n,k)?;
+        let offset=slot*W4_SCRATCH_LIMIT;
+        if offset+bytes>storage.len() { return Err(Error::Other("W4 scratch slot out of range".into())); }
+        storage.view(offset,bytes).map_err(musa_error)
+    })
 }
 
 pub(crate) fn w4_session_buffer(ctx: &MusaContext,n: usize,k: usize) -> Result<MusaBuffer> {
