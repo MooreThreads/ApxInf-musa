@@ -231,31 +231,6 @@ statistics were lost upstream, so download OpenPI's LIBERO `norm_stats.json`
 and pass it with `--norm-stats`. FP8 evaluation uses `--precision fp8_static
 --calibration <profile>`. No MUSA LIBERO success-rate result is published here.
 
-## Documentation
-
-MUSA-specific authorities:
-
-- [MUSA backend](doc/musa-backend.md) — build, generations, BF16/INT8/FP8 routes, capture, tactics and performance.
-- [GR00T N1.7](doc/gr00t-n1.7.md) — model scope, MUSA runner, FP8 calibration and benchmark.
-- [PI0.5 FP8 calibration](doc/pi05-fp8-calibration.md) — calibration JSON, observation sampling and loading.
-- [TileLang kernels](doc/tilelang-kernels.md) — definitions, generation, inventory and dispatch.
-- [MUSA profiling with MTTX](doc/pi05-mttx.md) — markers, `msys` capture and known reading defects.
-- [apxinf-musa status](crates/apxinf-musa/README.md) — backend status summary.
-- [Tuning databases](configs/tuning/README.md) — layout, binding and autotune.
-
-## License
-
-Apache 2.0. Vendored third-party components retain their own licenses; see
-`LICENSE` and `NOTICE`.
-
-### OpenWAM hybrid core (experimental)
-
-A fixed-shape BF16 joint video/action transformer core and thin C ABI are available
-for hybrid OpenWAM validation. Resource preparation, checkpoint identity checks,
-reference generation and benchmark commands are documented in
-[OpenWAM hybrid inference](doc/openwam-hybrid.md). This is a fixed-condition
-benchmark integration, not a replacement for the official robot policy server.
-
 ## OpenWAM fixed-shape BF16 hybrid core (experimental)
 
 This repository includes an experimental MUSA hybrid inference path for OpenWAM.
@@ -276,3 +251,20 @@ limitations are documented in [OpenWAM hybrid inference](doc/openwam-hybrid.md).
 This integration does not replace the official OpenWAM policy server and does not
 claim arbitrary dynamic prompts, video-pixel equivalence, closed-loop task success,
 or RTX 5090-equivalent performance.
+
+## Documentation
+
+MUSA-specific authorities:
+
+- [MUSA backend](doc/musa-backend.md) — build, generations, BF16/INT8/FP8 routes, capture, tactics and performance.
+- [GR00T N1.7](doc/gr00t-n1.7.md) — model scope, MUSA runner, FP8 calibration and benchmark.
+- [PI0.5 FP8 calibration](doc/pi05-fp8-calibration.md) — calibration JSON, observation sampling and loading.
+- [TileLang kernels](doc/tilelang-kernels.md) — definitions, generation, inventory and dispatch.
+- [MUSA profiling with MTTX](doc/pi05-mttx.md) — markers, `msys` capture and known reading defects.
+- [apxinf-musa status](crates/apxinf-musa/README.md) — backend status summary.
+- [Tuning databases](configs/tuning/README.md) — layout, binding and autotune.
+
+## License
+
+Apache 2.0. Vendored third-party components retain their own licenses; see
+`LICENSE` and `NOTICE`.
