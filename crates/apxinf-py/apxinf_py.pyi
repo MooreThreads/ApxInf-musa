@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import numpy.typing as npt
 
@@ -44,7 +46,7 @@ class ModelRunner:
         path: str,
         device: str = ...,
         precision: str = ...,
-        calibration: str | None = ...,
+        calibration: str | os.PathLike[str] | None = ...,
         tactics: str | None = ...,
         autotune: bool = ...,
         config_json: str | None = ...,
@@ -66,7 +68,12 @@ class ModelRunner:
         ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
         PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
         ``fp8_static``, ``int8_dynamic``; CPU accepts ``auto``/``fp32_reference``.
+        MUSA also accepts ``int8_dynamic_no_encode``. On MUSA, ``auto``
+        selects ``fp8_static`` on MP31 when activation scales are available,
+        and ``bf16`` otherwise.
         Leave legacy ``precision`` at ``auto`` for PI0.5.
+        ``calibration`` is either a calibration JSON path (``str`` or
+        ``os.PathLike``) or ``"uniform:<scale>"`` for a uniform bring-up scale.
         ``config_json`` supplies architecture JSON when it is stored outside the
         checkpoint's ``config.json``. ``None`` leaves loading to AutoModel.
         ``action_horizon`` overrides the checkpoint's chunk length (a sequence
@@ -202,6 +209,10 @@ class ModelRunner:
 
     @property
     def device(self) -> str: ...
+    @property
+    def model_variant(self) -> str | None: ...
+    @property
+    def execution_mode(self) -> str: ...
     @property
     def action_dim(self) -> int: ...
     @property

@@ -485,6 +485,28 @@ impl MusaBuffer {
         }
     }
 
+    /// Copy `src` into this buffer through a page-locked staging allocation and
+    /// enqueue the host-to-device copy on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must belong to this buffer's device. Keep this buffer and
+    /// `staging` alive, and do not reuse `staging`, until the copy completes.
+    pub unsafe fn copy_from_host_pinned(
+        &self,
+        src: &[u8],
+        staging: &crate::transfers::PinnedBuffer,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if src.len() > self.len {
+            return Err(format!(
+                "source is {} bytes, buffer is {}",
+                src.len(),
+                self.len
+            ));
+        }
+        unsafe { staging.stage_and_upload(src, self.ptr, stream) }
+    }
+
     /// Copy data from this device buffer to host.
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
         if dst.len() > self.len {
@@ -547,6 +569,37 @@ impl MusaBuffer {
             len,
             device: self.device,
             owner: Arc::clone(&self.owner),
+        })
+    }
+
+    /// Create a bounds-checked view whose owner is supplied by the caller.
+    ///
+    /// The workspace's sub-allocator uses this to attach a per-slice lease:
+    /// when the last tensor reading the slice drops, the lease returns the
+    /// extent to the arena's free list. `owner` must keep the backing
+    /// allocation alive, directly or — as the lease does — by holding a clone
+    /// of this buffer.
+    pub(crate) fn view_with_owner(
+        &self,
+        byte_offset: usize,
+        len: usize,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self, String> {
+        let end = byte_offset
+            .checked_add(len)
+            .ok_or_else(|| "MUSA buffer view range overflow".to_string())?;
+        if end > self.len {
+            return Err(format!(
+                "MUSA buffer view [{byte_offset}..{end}] exceeds {} bytes",
+                self.len
+            ));
+        }
+        let ptr = unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void };
+        Ok(Self {
+            ptr,
+            len,
+            device: self.device,
+            owner,
         })
     }
 

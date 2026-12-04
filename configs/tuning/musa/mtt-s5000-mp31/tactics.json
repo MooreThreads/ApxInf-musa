@@ -1,0 +1,409 @@
+{
+  "device_name": "MTT S5000",
+  "kernel_build_id": "musa-kb3-4ee7cc4ad75465967b7dfd1b2be1e128",
+  "library_versions": {
+    "binaries": {
+      "libmublas.so.1.13.0": "file-v1:468825768:1782303285000000000",
+      "libmublasLt.so.1.13.0": "file-v1:9898472:1789960001000000000",
+      "libmudnn_base.so": "file-v1:201672:1789960054000000000",
+      "libmudnn_ops.so": "file-v1:373972784:1794988585503849460",
+      "libmudnn_tensor.so": "file-v1:278190192:1789960055000000000",
+      "libmudnn_tensor_binary.so": "file-v1:533894832:1789960056000000000",
+      "libmudnn_tensor_reduce.so": "file-v1:1086955128:1789960057000000000",
+      "libmudnn_tensor_unary.so": "file-v1:318801208:1789960054000000000",
+      "libmudnn_xmma.so": "file-v1:1532424696:1794988850978121965",
+      "libmudnncxx.so.3.4.0.0": "file-v1:739728:1789960054000000000",
+      "libmusa.so.5.3.0": "file-v1:16421136:1790579598000000000",
+      "libmusart.so.5.2.0": "file-v1:1456648:1789959999000000000"
+    },
+    "mublas_lt": 101300,
+    "musa": 50200
+  },
+  "mp": 31,
+  "records": [
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 1,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 1,
+      "n": 3072,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 588,
+      "layout": "kn",
+      "m": 512,
+      "n": 1152,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1152,
+      "layout": "kn",
+      "m": 512,
+      "n": 3456,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1152,
+      "layout": "kn",
+      "m": 512,
+      "n": 1152,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1152,
+      "layout": "kn",
+      "m": 512,
+      "n": 4304,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 4304,
+      "layout": "kn",
+      "m": 512,
+      "n": 1152,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1152,
+      "layout": "kn",
+      "m": 512,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 522,
+      "n": 2560,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 522,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 522,
+      "n": 32768,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 16384,
+      "layout": "kn",
+      "m": 522,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mublas",
+      "k": 32,
+      "layout": "kn",
+      "m": 10,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 10,
+      "n": 2560,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 10,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 10,
+      "n": 8192,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 4096,
+      "layout": "kn",
+      "m": 10,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 10,
+      "n": 32,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 256,
+      "layout": "kn",
+      "m": 1,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 1,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 1,
+      "n": 3072,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 512,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 512,
+      "n": 3072,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 512,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 512,
+      "n": 4096,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 4096,
+      "layout": "kn",
+      "m": 512,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 4096,
+      "layout": "kn",
+      "m": 128,
+      "n": 4096,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 4096,
+      "layout": "kn",
+      "m": 128,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 145,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 145,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 145,
+      "n": 6144,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 6144,
+      "layout": "kn",
+      "m": 145,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 145,
+      "n": 8192,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 8192,
+      "layout": "kn",
+      "m": 145,
+      "n": 2048,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 132,
+      "layout": "kn",
+      "m": 1,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 1,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 17,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 2048,
+      "layout": "kn",
+      "m": 128,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 132,
+      "layout": "kn",
+      "m": 40,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 3072,
+      "layout": "kn",
+      "m": 40,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 40,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 41,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 41,
+      "n": 6144,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 6144,
+      "layout": "kn",
+      "m": 41,
+      "n": 1536,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 41,
+      "n": 4608,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1536,
+      "layout": "kn",
+      "m": 41,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 41,
+      "n": 1024,
+      "op": "bf16_gemm"
+    },
+    {
+      "backend": "mudnn",
+      "k": 1024,
+      "layout": "kn",
+      "m": 41,
+      "n": 132,
+      "op": "bf16_gemm"
+    }
+  ]
+}

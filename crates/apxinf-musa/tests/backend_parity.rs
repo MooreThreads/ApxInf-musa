@@ -155,6 +155,31 @@ const KNOBS: &[Knob] = &[
         note: "=legacy selects the MUSA legacy vision MHA; cuda-new no longer reads APXINF_MHA_NAIVE",
     },
     Knob {
+        name: "APXINF_MUSA_BF16_RMS",
+        counterpart: None,
+        note: "=scalar forces the language qkv input RMSNorm onto the scalar two-pass kernel; cuda-new has no matching switch",
+    },
+    Knob {
+        name: "APXINF_MUSA_BF16_SDPA_MODE",
+        counterpart: None,
+        note: "selects direct, split or legacy BF16 SDPA dispatch; the default is direct and legacy is a fallback",
+    },
+    Knob {
+        name: "APXINF_MUSA_BENCH_DEVICE",
+        counterpart: None,
+        note: "selects the device index for the ignored MUSA benchmark tests; test-only and never read on a production path",
+    },
+    Knob {
+        name: "APXINF_MUSA_BENCH_COLD",
+        counterpart: None,
+        note: "=1 flushes device caches before each timed MUSA FP8 GEMM benchmark call; test-only",
+    },
+    Knob {
+        name: "APXINF_MUSA_ATTENTION_REAL_INPUT_DIR",
+        counterpart: None,
+        note: "folder of captured attention inputs for the ignored real-input device test; test-only",
+    },
+    Knob {
         name: "APXINF_MUSA_FA_REPLAY_DIR",
         counterpart: None,
         note: "directory a captured MATE reference is replayed from, for \
@@ -174,6 +199,19 @@ const KNOBS: &[Knob] = &[
                kernel overrun",
     },
     Knob {
+        name: "APXINF_MUSA_WORKSPACE_POOL",
+        counterpart: None,
+        note: "=0 restores the monotonic arena allocator and uses the full \
+               reservation (no ladder); unset or any other value reuses a slice \
+               once the last tensor reading it drops",
+    },
+    Knob {
+        name: "APXINF_MUSA_WORKSPACE_REPORT",
+        counterpart: None,
+        note: "=1 prints the prepared arena's capacity, address high-water, peak live \
+               bytes and ladder attempts; cuda-new has no matching switch",
+    },
+    Knob {
         name: "APXINF_INT8_EQUALIZATION",
         counterpart: None,
         note: "per-channel equalization table applied at INT8 pack time; CUDA's W8A8 \
@@ -184,6 +222,12 @@ const KNOBS: &[Knob] = &[
         counterpart: None,
         note: "comma-separated projection sites the INT8 route must leave in BF16, so a \
                shape the tiles cannot serve is a configuration choice rather than a failure",
+    },
+    Knob {
+        name: "APXINF_TILELANG",
+        counterpart: None,
+        note: "=off disables every linked TileLang GEMM for the run (auto is the default); \
+               the build-time `tilelang` feature decides whether any is linked at all",
     },
     Knob {
         name: "APXINF_PI05_INT8_STATS",

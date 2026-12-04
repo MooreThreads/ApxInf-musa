@@ -25,19 +25,24 @@ provider) controls record-local invalidation.
 
 ## MUSA
 
-MUSA keeps its databases under `musa/`, with the device name lowercased and the
-MP generation in the directory name:
+MUSA keeps one hardware-only database per generation, with the device name
+lowercased and the MP generation in the directory name:
 
 ```text
-configs/tuning/musa/<device-name-lowercased>-mp<mp>/
-├── tactics.json
-├── tuning_report.json
-└── musa<major.minor>-mublaslt<major.minor>/
+configs/tuning/musa/<device-name-lowercased>-mp<mp>/tactics.json
 ```
 
-A clean checkout has no `configs/tuning/musa` and
-every shape uses the safe default; the shipped-database test validates a
-database only when one is present.
+Both shipped databases are present in a clean checkout:
+
+- `configs/tuning/musa/m1000-mp22/tactics.json` — 8 records.
+- `configs/tuning/musa/mtt-s5000-mp31/tactics.json` — 48 records.
+
+They contain only `tactics.json`; no `tuning_report.json` or version-qualified
+subdirectory is shipped. Records are bound to `kernel_build_id`, the MP
+generation, the device name and the toolkit version numbers; a stale database
+is ignored with a printed reason rather than silently used.
+`scripts/bench_pi05_musa.py --autotune` writes a database, and `--tactics DIR`
+names one explicitly. Resolve `configs/tuning` from the repository root.
 
 ## cuda-new recipes
 

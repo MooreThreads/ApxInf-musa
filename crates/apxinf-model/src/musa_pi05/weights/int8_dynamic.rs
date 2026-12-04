@@ -359,11 +359,14 @@ mod linear {
                 .map(|value| value as u8)
                 .collect::<Vec<_>>();
             let weight_output_major = device_buffer(&bytes, backend)?;
-            let weight_decode_nn = if group == "action_mlp"
-                && linears.len() == 2
-                && scope.allows(group)
-                && ops::w8a8::tile_serves(output_dim, input_dim)
+            let weight_decode_nn = if scope.allows(group)
                 && ops::w8a8::decode_supported()
+                && ((group == "action_mlp"
+                    && linears.len() == 2
+                    && ops::w8a8::tile_serves(output_dim, input_dim))
+                    || crate::musa_pi05::backend::gemm::tilelang_serves_gemm(
+                        output_dim, input_dim,
+                    ))
             {
                 // A physical weight transformation, completed before warmup
                 // and capture. The quantized values and their FP16 scales are
@@ -484,6 +487,167 @@ mod linear {
                 ctx.allocate_output(Shape::new(vec![rows, self.output_dim]), DType::BF16)?;
             ops::w8a8::gemm_geglu(ctx, gate_up, self.as_kernel_view(), &mut output)?;
             Ok(output)
+        }
+
+        /// Consume the preceding linear's bias/GELU output on the INT8 route.
+        ///
+        /// The vision MLP's FC1 bias and GELU run fused with the row
+        /// quantization, keeping the BF16 intermediate out of the arena. A
+        /// projection that fell back to BF16 has no quantizer to fuse into,
+        /// so it materializes the activation and takes the ordinary GEMM.
+        pub fn gemm_bias_gelu(
+            &self,
+            ctx: &Context,
+            input: &Tensor,
+            bias: Option<&Tensor>,
+            gemm_policy: &ops::GemmPolicy,
+        ) -> Result<Tensor> {
+            if self.bf16_fallback.is_some() {
+                let activated = crate::musa_pi05::backend::bias_activation_bf16(
+                    ctx,
+                    input,
+                    bias,
+                    ops::PointwiseActivation::Gelu,
+                )?;
+                return self.gemm_with_policies(ctx, &activated, gemm_policy);
+            }
+            let rows = input.shape().dims()[0];
+            let mut output =
+                ctx.allocate_output(Shape::new(vec![rows, self.output_dim]), DType::BF16)?;
+            ops::w8a8::gemm_bias_gelu(ctx, input, bias, self.as_kernel_view(), &mut output)?;
+            Ok(output)
+        }
+
+        /// Whether this projection takes the fused norm+quantize producers.
+        pub fn is_quantized(&self) -> bool {
+            self.bf16_fallback.is_none()
+        }
+
+        /// Adaptive RMSNorm fused with this projection's row quantization.
+        ///
+        /// Only meaningful on the quantized route; callers with a BF16
+        /// fallback projection keep the materialized norm.
+        pub fn prepare_adaptive_rms(
+            &self,
+            ctx: &Context,
+            input: &Tensor,
+            style: &Tensor,
+            eps: f32,
+        ) -> Result<crate::musa_pi05::backend::NormalizedW8A8Input> {
+            Ok(crate::musa_pi05::backend::NormalizedW8A8Input::Quantized(
+                crate::musa_pi05::backend::gemm::adaptive_rms_quantize_w8a8_activation(
+                    ctx,
+                    input,
+                    style,
+                    eps,
+                    self.equalization_inv_c.as_ref(),
+                )?,
+            ))
+        }
+
+        /// Gated residual RMSNorm fused with this projection's row quantization.
+        pub fn prepare_gated_residual_rms(
+            &self,
+            ctx: &Context,
+            projection: &Tensor,
+            residual: &Tensor,
+            gate_style: &Tensor,
+            norm_style: &Tensor,
+            eps: f32,
+        ) -> Result<(Tensor, crate::musa_pi05::backend::NormalizedW8A8Input)> {
+            let (hidden, quantized) =
+                crate::musa_pi05::backend::gemm::adaptive_gate_residual_rms_quantize_w8a8_activation(
+                    ctx,
+                    projection,
+                    residual,
+                    gate_style,
+                    norm_style,
+                    eps,
+                    self.equalization_inv_c.as_ref(),
+                )?;
+            Ok((
+                hidden,
+                crate::musa_pi05::backend::NormalizedW8A8Input::Quantized(quantized),
+            ))
+        }
+
+        /// GEMM over a prepared input, quantized or materialized.
+        pub fn gemm_normalized(
+            &self,
+            ctx: &Context,
+            input: &crate::musa_pi05::backend::NormalizedW8A8Input,
+            gemm_policy: &ops::GemmPolicy,
+        ) -> Result<Tensor> {
+            use crate::musa_pi05::backend::NormalizedW8A8Input;
+            match input {
+                NormalizedW8A8Input::Bf16(input) => self.gemm_with_policies(ctx, input, gemm_policy),
+                NormalizedW8A8Input::Quantized(activation) => {
+                    if self.bf16_fallback.is_some() {
+                        return Err(Error::Other(
+                            "quantized norm input cannot feed a BF16 projection".into(),
+                        ));
+                    }
+                    ops::w8a8::gemm_quantized_alloc(ctx, activation, self.as_kernel_view())
+                }
+            }
+        }
+
+        /// Affine norm fused with this projection's row quantization.
+        ///
+        /// A norm bias selects LayerNorm; without it this is RMSNorm. Only
+        /// meaningful on the quantized route; callers with a BF16 fallback
+        /// projection keep the materialized norm.
+        pub fn prepare_norm(
+            &self,
+            ctx: &Context,
+            input: &Tensor,
+            weight: &Tensor,
+            norm_bias: Option<&Tensor>,
+            eps: f32,
+        ) -> Result<crate::musa_pi05::backend::NormalizedW8A8Input> {
+            let (_hidden, normalized) =
+                crate::musa_pi05::backend::gemm::norm_quantize_w8a8_activation(
+                    ctx,
+                    input,
+                    None,
+                    weight,
+                    norm_bias,
+                    eps,
+                    self.equalization_inv_c.as_ref(),
+                )?;
+            Ok(crate::musa_pi05::backend::NormalizedW8A8Input::Quantized(
+                normalized,
+            ))
+        }
+
+        /// Residual + affine norm fused with this projection's row quantization.
+        pub fn prepare_residual_norm(
+            &self,
+            ctx: &Context,
+            projection: &Tensor,
+            residual: &Tensor,
+            residual_bias: Option<&Tensor>,
+            weight: &Tensor,
+            norm_bias: Option<&Tensor>,
+            eps: f32,
+        ) -> Result<(Tensor, crate::musa_pi05::backend::NormalizedW8A8Input)> {
+            let (hidden, normalized) =
+                crate::musa_pi05::backend::gemm::norm_quantize_w8a8_activation(
+                    ctx,
+                    projection,
+                    Some((residual, residual_bias)),
+                    weight,
+                    norm_bias,
+                    eps,
+                    self.equalization_inv_c.as_ref(),
+                )?;
+            let hidden = hidden.ok_or_else(|| {
+                Error::Other("residual norm producer must return the hidden stream".into())
+            })?;
+            Ok((
+                hidden,
+                crate::musa_pi05::backend::NormalizedW8A8Input::Quantized(normalized),
+            ))
         }
 
         pub fn as_kernel_view(&self) -> W8A8WeightView<'_> {
@@ -722,10 +886,20 @@ pub use linear::*;
 use apxinf_core::{Result, Tensor};
 
 use crate::musa_pi05::backend::Context;
+use crate::musa_pi05::Pi05Config;
 use crate::musa_pi05::{
     bf16_to_device, ActionLayerWeights, AdaRmsNormWeights, LanguageLayerWeights, LayerNormWeights,
     Pi05Weights, VisionBlockWeights,
 };
+
+use super::host::{
+    take_action_final_norm, take_action_glue, take_action_layer,
+    take_language_final_norm_scale, take_language_layer, take_multimodal_projector,
+    take_patch_embedding, take_position_embedding, take_token_embedding, take_vision_block,
+    take_vision_post_layer_norm, validate_action_glue, validate_action_layer,
+    validate_language_layer, validate_multimodal_projector, validate_token_embedding, ROOT,
+};
+use super::source::WeightSource;
 
 pub struct Int8DynamicDeviceLayerNorm {
     pub weight: Tensor,
@@ -848,6 +1022,133 @@ impl Int8DynamicWeights {
                 scope,
             )?,
         })
+    }
+
+    /// Stream a checkpoint through the same fold/quantize/upload path as
+    /// [`Self::from_host`], taking each layer from `source` immediately before
+    /// building its device copy and dropping the host copy afterwards.
+    ///
+    /// The arithmetic is `from_host`'s: the same extraction, F32 fold, concat,
+    /// equalization, tile padding and per-output-channel quantization, in the
+    /// same order. Only tensor lifetimes change, so the device bytes are
+    /// identical while the retained host peak is one layer's staging instead of
+    /// the whole model.
+    pub(crate) fn from_source<S: WeightSource>(
+        config: &Pi05Config,
+        source: &mut S,
+        backend: &Context,
+        scope: Int8Scope,
+    ) -> Result<Self> {
+        config.validate()?;
+        let vision_prefix = format!("{ROOT}.paligemma.model.vision_tower.vision_model");
+        let language_prefix = format!("{ROOT}.paligemma.model.language_model");
+        let action_prefix = format!("{ROOT}.gemma_expert.model");
+
+        let patch_embedding = Int8DynamicLinearWeights::from_host(
+            &take_patch_embedding(source, config, &vision_prefix)?,
+            backend,
+            "glue",
+            scope,
+        )?;
+        let position_embedding =
+            bf16_to_device(&take_position_embedding(source, &vision_prefix)?, backend)?;
+
+        let mut vision_layers = Vec::with_capacity(config.vision_depth);
+        for layer in 0..config.vision_depth {
+            let host = take_vision_block(source, &vision_prefix, layer)?;
+            vision_layers.push(Int8DynamicDeviceVisionBlock::from_host(
+                &host, backend, scope,
+            )?);
+        }
+
+        let vision_post_norm = Int8DynamicDeviceLayerNorm::from_host(
+            &take_vision_post_layer_norm(source, &vision_prefix)?,
+            backend,
+        )?;
+        let multimodal_projector = {
+            let host = take_multimodal_projector(source)?;
+            validate_multimodal_projector(config, &host)?;
+            Int8DynamicLinearWeights::from_host(&host, backend, "glue", scope)?
+        };
+        let token_embedding = {
+            let host = take_token_embedding(source)?;
+            validate_token_embedding(config, &host)?;
+            bf16_to_device(&host, backend)?
+        };
+
+        let mut language_layers = Vec::with_capacity(config.language.depth);
+        for layer in 0..config.language.depth {
+            let host = take_language_layer(source, &language_prefix, layer)?;
+            validate_language_layer(&config.language, layer, &host)?;
+            language_layers.push(Int8DynamicDeviceLanguageLayer::from_host(
+                &host, backend, scope,
+            )?);
+        }
+        let language_final_norm_scale = bf16_to_device(
+            &take_language_final_norm_scale(source, &language_prefix)?,
+            backend,
+        )?;
+
+        let mut action_layers = Vec::with_capacity(config.action_expert.depth);
+        for layer in 0..config.action_expert.depth {
+            let host = take_action_layer(source, &action_prefix, layer)?;
+            validate_action_layer(&config.action_expert, layer, &host)?;
+            action_layers.push(Int8DynamicDeviceActionLayer::from_host(
+                &host, backend, scope,
+            )?);
+        }
+        let action_final_modulation = modulation_to_device(
+            &take_action_final_norm(source, &action_prefix)?,
+            backend,
+            scope,
+        )?;
+        let glue = take_action_glue(source)?;
+        validate_action_glue(
+            config,
+            &glue.action_in,
+            &glue.action_out,
+            &glue.time_mlp_in,
+            &glue.time_mlp_out,
+        )?;
+
+        Ok(Self {
+            patch_embedding,
+            position_embedding,
+            vision_layers,
+            vision_post_norm,
+            multimodal_projector,
+            token_embedding,
+            language_layers,
+            language_final_norm_scale,
+            action_layers,
+            action_final_modulation,
+            action_in: Int8DynamicLinearWeights::from_host(
+                &glue.action_in, backend, "glue", scope,
+            )?,
+            action_out: Int8DynamicLinearWeights::from_host(
+                &glue.action_out, backend, "glue", scope,
+            )?,
+            time_mlp_in: Int8DynamicLinearWeights::from_host(
+                &glue.time_mlp_in, backend, "glue", scope,
+            )?,
+            time_mlp_out: Int8DynamicLinearWeights::from_host(
+                &glue.time_mlp_out, backend, "glue", scope,
+            )?,
+        })
+    }
+
+    /// Open `path` as a per-tensor reader and stream it through the same loop.
+    ///
+    /// Nothing but one tensor (or one layer's staging) is held on the host at a
+    /// time; the device bytes are the ones `from_source` produces.
+    pub(crate) fn from_checkpoint(
+        config: &Pi05Config,
+        path: &std::path::Path,
+        backend: &Context,
+        scope: Int8Scope,
+    ) -> Result<Self> {
+        let mut source = super::source::CheckpointSource::open(path)?;
+        Self::from_source(config, &mut source, backend, scope)
     }
 }
 

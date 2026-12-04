@@ -1,9 +1,11 @@
 //! GEMM operator contracts.
 //!
-//! The public names mirror `apxinf-cuda`'s GEMM module exactly, including the
+//! Shared public names mirror `apxinf-cuda`'s GEMM module, including the
 //! `pub use` renames: `gemm::bf16` and `gemm::bf16_geglu_fused` are the
 //! *functions* `gemm_bf16` and `gemm_bf16_geglu_fused`, not submodules. Model
 //! code calls them by those names, so the rename is part of the contract.
+//! MUSA-specific W8A8 activation producers are selected through model backend
+//! seams; their addition does not change the shared GEMM entry points.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,11 +15,15 @@ use apxinf_core::{Error, Result, Tensor};
 use crate::context::MusaContext;
 use crate::tuning::{TuningDb, TuningMode, TuningPaths};
 
+pub(crate) mod assembly;
+mod bf16;
+mod fp8;
+pub(crate) mod mp31_fp8;
 #[cfg_attr(not(apxinf_musa_available), allow(dead_code))]
 mod qint8_tiles;
-mod bf16;
-pub(crate) mod assembly;
 mod w8a8;
+#[cfg(apxinf_musa_available)]
+mod tilelang;
 
 pub use assembly::{prepare_bf16_nn_weight, prepare_bf16_nt_weight};
 
@@ -25,14 +31,34 @@ pub use bf16::{
     gemm_bf16 as bf16, gemm_bf16_geglu_fused as bf16_geglu_fused, gemm_bf16_into,
     gemm_bf16_into_with,
 };
+pub use fp8::{gemm_fp8_bias_into, gemm_fp8_bias_residual_into, gemm_fp8_into};
+pub use mp31_fp8::prepare_fp8_weight;
 pub use qint8_tiles::serves as w8a8_tile_serves;
 pub use w8a8::{
+    norm_quantize_w8a8_activation,
+    adaptive_gate_residual_rms_quantize_w8a8_activation,
+    adaptive_rms_quantize_w8a8_activation,
     adaptive_layer_norm_quantize_w8a8_activation, decode_scope as w8a8_decode_scope,
     decode_tiles_supported as w8a8_decode_supported, gemm_quantized_w8a8,
     gemm_quantized_w8a8_into, gemm_w8a8 as w8a8, quantize_w8a8_activation,
-    quantize_w8a8_geglu_activation, quantize_w8a8_silu_mul_activation, W8A8Activation,
-    W8A8DecodeScope, W8A8Layout, W8A8ScaleMode, W8A8WeightView, SCALE_PAD as W8A8_SCALE_PAD,
+    quantize_w8a8_bias_gelu_activation, quantize_w8a8_geglu_activation,
+    quantize_w8a8_silu_mul_activation, W8A8Activation, W8A8DecodeScope, W8A8Layout, W8A8ScaleMode,
+    W8A8WeightView, SCALE_PAD as W8A8_SCALE_PAD,
 };
+
+/// Whether the compiled TileLang table serves a GEMM of these `(n, k)`
+/// dims at any decode batch. The INT8 weights' KN prepack keys on this; an
+/// empty table (the `tilelang` feature off, or no MUSA toolkit) always answers
+/// false, and `APXINF_TILELANG=off` answers false with it.
+#[cfg(apxinf_musa_available)]
+pub fn tilelang_serves_gemm(n: usize, k: usize) -> bool {
+    tilelang::serves_gemm(n, k)
+}
+
+#[cfg(not(apxinf_musa_available))]
+pub fn tilelang_serves_gemm(_n: usize, _k: usize) -> bool {
+    false
+}
 
 thread_local! {
     static DECODE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

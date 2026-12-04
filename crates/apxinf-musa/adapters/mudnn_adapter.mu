@@ -17,6 +17,8 @@
 // this one returns `int` because muDNN's own Run() does, and translating would
 // mean inventing a mapping for codes this file does not own.
 #include <mudnn.h>
+#include <musa_fp16.h>
+#include <musa_bf16.h>
 #include <musa_runtime.h>
 #include <cmath>
 #include <map>
@@ -95,6 +97,45 @@ struct Matmul {
     check(operation.SetDeterministic(true));
   }
 };
+struct MatmulFp8 {
+  md::Tensor a, w, y;
+  md::MatMul operation;
+  Scratch scratch;
+  MatmulFp8(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+    check(a.SetType(md::Tensor::Type::FP8_E4M3));
+    check(w.SetType(md::Tensor::Type::FP8_E4M3));
+    check(y.SetType(md::Tensor::Type::BFLOAT16));
+    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n})); check(y.SetNdInfo({m,n}));
+    check(operation.SetTranspose(false,false));
+    check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
+    check(operation.SetBeta(0));
+    check(operation.SetDeterministic(true));
+  }
+};
+// FP8 GEMM with the muDNN bias epilogue:
+//   d = alpha * a * b + beta * residual + gamma * bias
+// `c` is the residual operand. The bias-only entry point points `c` at the
+// output and uses the inplace overload with beta = 0, so no zero buffer is
+// needed. `alpha` is the static-FP8 `activation_scale * weight_scale`; the
+// epilogue does bias and residual in f32 and rounds once to BF16.
+struct MatmulFp8Bias {
+  md::Tensor a, w, y, c, bias;
+  md::MatMul operation;
+  Scratch scratch;
+  MatmulFp8Bias(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+    check(a.SetType(md::Tensor::Type::FP8_E4M3));
+    check(w.SetType(md::Tensor::Type::FP8_E4M3));
+    check(y.SetType(md::Tensor::Type::BFLOAT16));
+    check(c.SetType(md::Tensor::Type::BFLOAT16));
+    check(bias.SetType(md::Tensor::Type::BFLOAT16));
+    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n}));
+    check(y.SetNdInfo({m,n})); check(c.SetNdInfo({m,n}));
+    check(bias.SetNdInfo({n}));
+    check(operation.SetTranspose(false,false));
+    check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
+    check(operation.SetDeterministic(true));
+  }
+};
 struct Flash {
   md::Tensor q,k,v,y,lse,mask,dropout;
   md::ScaledDotProductAttention operation;
@@ -127,10 +168,82 @@ struct Flash {
   }
   ~Flash() { if(lse_buffer) musaFree(lse_buffer); }
 };
+
+// General BF16 flash-attention descriptor with independent Q/K lengths, GQA
+// head counts, causal selection and an optional packed-QKV physical layout.
+// Keep it separate from `Flash`, whose established D72 path is used by PI0.5.
+struct GeneralFlash {
+  md::Tensor q,k,v,y,lse,mask,dropout;
+  md::ScaledDotProductAttention operation;
+  Scratch scratch;
+  void* lse_buffer = nullptr;
+  GeneralFlash(int batch,int query_heads,int kv_heads,int query_tokens,int key_tokens,
+               int dim,bool causal,bool packed_qkv,musaStream_t stream) : scratch(stream) {
+    for(auto p:{&q,&k,&v,&y,&mask}) check(p->SetType(md::Tensor::Type::BFLOAT16));
+    check(y.SetNdInfo({batch,query_heads,query_tokens,dim},
+      {query_tokens*query_heads*dim,dim,query_heads*dim,1}));
+    if(packed_qkv) {
+      const int token_stride=3*query_heads*dim;
+      for(auto p:{&q,&k,&v}) check(p->SetNdInfo(
+        {batch,query_heads,query_tokens,dim},
+        {query_tokens*token_stride,dim,token_stride,1}));
+    } else {
+      check(q.SetNdInfo({batch,query_heads,query_tokens,dim},
+        {query_tokens*query_heads*dim,dim,query_heads*dim,1}));
+      for(auto p:{&k,&v}) check(p->SetNdInfo({batch,kv_heads,key_tokens,dim},
+        {key_tokens*kv_heads*dim,dim,kv_heads*dim,1}));
+    }
+    check(lse.SetType(md::Tensor::Type::FLOAT));
+    check(lse.SetNdInfo({batch,query_heads,query_tokens}));
+    check(mask.SetNdInfo({0}));
+    check(dropout.SetType(md::Tensor::Type::FLOAT)); check(dropout.SetNdInfo({0}));
+    check(operation.SetBatchSize(batch)); check(operation.SetHeadsNum(query_heads));
+    check(operation.SetEmbedDim(query_heads*dim));
+    check(operation.SetScale(1./std::sqrt(double(dim))));
+    check(operation.SetCausal(causal)); check(operation.SetMaskMode(false));
+    check(operation.SetMaxSeqlenQ(query_tokens));
+    check(operation.SetMaxSeqlenK(key_tokens));
+    check(operation.SetTraining(false)); check(operation.SetDropoutP(0));
+    check(operation.SetIsDeterministic(true));
+    if(musaMalloc(&lse_buffer,size_t(batch)*query_heads*query_tokens*sizeof(float))!=musaSuccess)
+      throw StatusError{kStatusAllocationFailed};
+    check(lse.SetAddr(lse_buffer));
+  }
+  ~GeneralFlash() { if(lse_buffer) musaFree(lse_buffer); }
+};
+// Preserve the host contract: compare as f32 and reject
+// the entire row if ANY lane is non-finite. Mapping those lanes to +inf makes
+// the winning value a validity flag in the same reduction as its token index.
+__global__ void greedy_keys(const void* input, int kind, float* keys, int n) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= unsigned(n)) return;
+  float v;
+  switch (kind) {
+    case 0: v = __bfloat162float(static_cast<const __mt_bfloat16*>(input)[i]); break;
+    case 1: v = __half2float(static_cast<const __half*>(input)[i]); break;
+    default: v = static_cast<const float*>(input)[i]; break;
+  }
+  keys[i] = isfinite(v) ? v : INFINITY;
+}
+struct Greedy {
+  Scratch scratch;
+  md::Tensor keys, value, index;
+  md::Reduce op;
+  explicit Greedy(musaStream_t stream) : scratch(stream) {
+    check(keys.SetType(md::Tensor::Type::FLOAT));
+    check(value.SetType(md::Tensor::Type::FLOAT)); check(value.SetNdInfo({1,1}));
+    check(index.SetType(md::Tensor::Type::INT32)); check(index.SetNdInfo({1,1}));
+    check(op.SetMode(md::Reduce::Mode::MAX)); check(op.SetDim({1}));
+  }
+};
 struct Stream {
   md::Handle handle;
+  std::unique_ptr<Greedy> greedy;
   std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
+  std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
+  std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
+  std::map<std::tuple<int,int,int,int,int,int,bool,bool>,std::unique_ptr<GeneralFlash>> general_flashes;
   Stream(int device,musaStream_t stream) : handle(device) {
     check(handle.SetStream(stream)); check(handle.SetAllowTF32(false));
   }
@@ -193,6 +306,61 @@ void record_failure(int status, const char* what) {
 }
 }
 
+extern "C" int apxinf_musa_mudnn_greedy(const void* input, int n, int kind,
+    int* host_index, musaStream_t stream) {
+  const char* name = "muDNN greedy argmax";
+  try {
+    if (!input || !host_index || n <= 0 || kind < 0 || kind > 2)
+      throw StatusError{kStatusInvalidArgument};
+    if (capturing(stream)) throw StatusError{kStatusCaptureInProgress};
+    auto& st = state(stream);
+    if (!st.greedy) st.greedy = std::make_unique<Greedy>(stream);
+    auto& g = *st.greedy;
+    g.scratch.cursor = 0;
+    auto keys = static_cast<float*>(g.scratch.get(size_t(n)*sizeof(float)).get());
+    struct Result { float value; int index; } host;
+    auto out = static_cast<char*>(g.scratch.get(sizeof(host)).get());
+    check(g.keys.SetNdInfo({1,n})); check(g.keys.SetAddr(keys));
+    check(g.value.SetAddr(out)); check(g.index.SetAddr(out + offsetof(Result,index)));
+    greedy_keys<<<(unsigned(n)+255)/256,256,0,stream>>>(input,kind,keys,n);
+    auto runtime_check = [&](musaError_t e) {
+      if (e == musaSuccess) return true;
+      apxinf_adapters::set_error("%s: %s", name, musaGetErrorString(e)); return false;
+    };
+    if (!runtime_check(musaGetLastError())) return kStatusUnknown;
+    check(g.op.RunWithIndices(st.handle,g.value,g.index,g.keys,
+          [&](size_t bytes){return g.scratch.get(bytes);}));
+    if (!runtime_check(musaMemcpyAsync(&host,out,sizeof(host),musaMemcpyDeviceToHost,stream)) ||
+        !runtime_check(musaStreamSynchronize(stream))) return kStatusUnknown;
+    *host_index = std::isfinite(host.value) ? host.index : -1;
+    return 0;
+  } catch (const StatusError& e) { record_failure(e.status,name); return e.status; }
+    catch (...) { record_failure(kStatusUnknown,name); return kStatusUnknown; }
+}
+
+// Sequence-first BF16 [S,1,H,D], with one FP32 angle per output channel.
+extern "C" int apxinf_musa_mudnn_vision_rope(const void* x, void* y, const void* angles,
+    int n, int heads, int dim, musaStream_t stream) {
+  const char* name = "muDNN vision RoPE";
+  try {
+    auto& st = state(stream);
+    md::Tensor in, out, freqs;
+    for (auto t : {&in, &out}) {
+      check(t->SetType(md::Tensor::Type::BFLOAT16));
+      check(t->SetNdInfo({n,1,heads,dim}));
+    }
+    check(in.SetAddr(const_cast<void*>(x))); check(out.SetAddr(y));
+    check(freqs.SetType(md::Tensor::Type::FLOAT)); check(freqs.SetNdInfo({n,dim}));
+    check(freqs.SetAddr(const_cast<void*>(angles)));
+    md::Rope op;
+    check(op.SetRotaryInterleaved(false)); check(op.SetBatchFirst(false));
+    check(op.SetMultiLatentAttention(false));
+    check(op.Run(st.handle,out,in,freqs));
+    return 0;
+  } catch (const StatusError& e) { record_failure(e.status,name); return e.status; }
+    catch (...) { record_failure(kStatusUnknown,name); return kStatusUnknown; }
+}
+
 extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
  int m,int n,int k,musaStream_t stream) {
  if(!a||!w||!y||m<=0||n<=0||k<=0) {
@@ -218,6 +386,116 @@ extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
    return e.status;
  } catch(...) {
    record_failure(kStatusUnknown, "muDNN BF16 GEMM");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_fp8_gemm(const void* a,const void* w,void* y,
+ int m,int n,int k,float alpha,musaStream_t stream) {
+ if(!a||!w||!y||m<=0||n<=0||k<=0||!std::isfinite(alpha)) {
+   record_failure(kStatusInvalidArgument, "muDNN FP8 GEMM");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.fp8_matmuls.find(key);
+  if(it==s.fp8_matmuls.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN FP8 GEMM");
+      return kStatusCaptureInProgress;
+    }
+    it=s.fp8_matmuls.emplace(key,std::make_unique<MatmulFp8>(m,n,k,stream)).first;
+  }
+  auto& p=*it->second; check(p.a.SetAddr(const_cast<void*>(a)));
+  check(p.w.SetAddr(const_cast<void*>(w))); check(p.y.SetAddr(y));
+  check(p.operation.SetAlpha(static_cast<double>(alpha)));
+  p.scratch.cursor=0;
+  const int status = int(p.operation.Run(s.handle,p.y,p.a,p.w,[&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN FP8 GEMM");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN FP8 GEMM");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN FP8 GEMM");
+   return kStatusUnknown;
+ }
+}
+
+// d = alpha * a * b + residual + bias in one muDNN call. The residual path
+// uses the outplace overload (c is a separate BF16 [m,n]); the bias-only path
+// points c at the output and uses the inplace overload with beta = 0.
+extern "C" int apxinf_musa_mudnn_fp8_gemm_bias_residual(const void* a,const void* w,void* y,
+ const void* bias,const void* residual,int m,int n,int k,float alpha,musaStream_t stream) {
+ if(!a||!w||!y||!bias||!residual||m<=0||n<=0||k<=0||!std::isfinite(alpha)) {
+   record_failure(kStatusInvalidArgument, "muDNN FP8 GEMM bias+residual");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.fp8_bias_matmuls.find(key);
+  if(it==s.fp8_bias_matmuls.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN FP8 GEMM bias+residual");
+      return kStatusCaptureInProgress;
+    }
+    it=s.fp8_bias_matmuls.emplace(key,std::make_unique<MatmulFp8Bias>(m,n,k,stream)).first;
+  }
+  auto& p=*it->second;
+  check(p.a.SetAddr(const_cast<void*>(a)));
+  check(p.w.SetAddr(const_cast<void*>(w)));
+  check(p.y.SetAddr(y));
+  check(p.c.SetAddr(const_cast<void*>(residual)));
+  check(p.bias.SetAddr(const_cast<void*>(bias)));
+  check(p.operation.SetAlpha(static_cast<double>(alpha)));
+  check(p.operation.SetBeta(1.0));
+  check(p.operation.SetGamma(1.0));
+  p.scratch.cursor=0;
+  const int status = int(p.operation.RunWithBiasAdd(
+      s.handle,p.y,p.a,p.w,p.c,p.bias,[&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN FP8 GEMM bias+residual");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN FP8 GEMM bias+residual");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN FP8 GEMM bias+residual");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_fp8_gemm_bias(const void* a,const void* w,void* y,
+ const void* bias,int m,int n,int k,float alpha,musaStream_t stream) {
+ if(!a||!w||!y||!bias||m<=0||n<=0||k<=0||!std::isfinite(alpha)) {
+   record_failure(kStatusInvalidArgument, "muDNN FP8 GEMM bias");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.fp8_bias_matmuls.find(key);
+  if(it==s.fp8_bias_matmuls.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN FP8 GEMM bias");
+      return kStatusCaptureInProgress;
+    }
+    it=s.fp8_bias_matmuls.emplace(key,std::make_unique<MatmulFp8Bias>(m,n,k,stream)).first;
+  }
+  auto& p=*it->second;
+  check(p.a.SetAddr(const_cast<void*>(a)));
+  check(p.w.SetAddr(const_cast<void*>(w)));
+  check(p.y.SetAddr(y));
+  check(p.c.SetAddr(y));
+  check(p.bias.SetAddr(const_cast<void*>(bias)));
+  check(p.operation.SetAlpha(static_cast<double>(alpha)));
+  check(p.operation.SetBeta(0.0));
+  check(p.operation.SetGamma(1.0));
+  p.scratch.cursor=0;
+  const int status = int(p.operation.RunWithBiasAdd(
+      s.handle,p.c,p.a,p.w,p.bias,[&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN FP8 GEMM bias");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN FP8 GEMM bias");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN FP8 GEMM bias");
    return kStatusUnknown;
  }
 }
@@ -248,6 +526,83 @@ extern "C" int apxinf_musa_mudnn_flash_bf16(const void* q,const void* k,const vo
    return e.status;
  } catch(...) {
    record_failure(kStatusUnknown, "muDNN flash attention");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_general_flash_bf16(
+ const void* q,const void* k,const void* v,void* y,int batch,
+ int query_heads,int kv_heads,int query_tokens,int key_tokens,int dim,
+ bool causal,musaStream_t stream) {
+ if(!q||!k||!v||!y||batch<=0||query_heads<=0||kv_heads<=0||
+    query_tokens<=0||key_tokens<=0||dim<=0||query_heads%kv_heads!=0) {
+   record_failure(kStatusInvalidArgument, "muDNN general flash attention");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream);
+  auto key=std::make_tuple(batch,query_heads,kv_heads,query_tokens,key_tokens,dim,causal,false);
+  auto it=s.general_flashes.find(key);
+  if(it==s.general_flashes.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN general flash attention");
+      return kStatusCaptureInProgress;
+    }
+    it=s.general_flashes.emplace(
+      key,std::make_unique<GeneralFlash>(batch,query_heads,kv_heads,query_tokens,
+                                         key_tokens,dim,causal,false,stream)).first;
+  }
+  auto& p=*it->second;
+  check(p.q.SetAddr(const_cast<void*>(q))); check(p.k.SetAddr(const_cast<void*>(k)));
+  check(p.v.SetAddr(const_cast<void*>(v))); check(p.y.SetAddr(y)); p.scratch.cursor=0;
+  const int status = int(p.operation.RunFlash(s.handle,p.y,p.lse,p.q,p.k,p.v,p.mask,p.dropout,
+    [&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN general flash attention");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN general flash attention");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN general flash attention");
+   return kStatusUnknown;
+ }
+}
+
+extern "C" int apxinf_musa_mudnn_packed_qkv_flash_bf16(
+ const void* qkv,void* y,int batch,int heads,int tokens,int dim,musaStream_t stream) {
+ if(!qkv||!y||batch<=0||heads<=0||tokens<=0||dim<=0) {
+   record_failure(kStatusInvalidArgument, "muDNN packed-QKV flash attention");
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream);
+  auto key=std::make_tuple(batch,heads,heads,tokens,tokens,dim,false,true);
+  auto it=s.general_flashes.find(key);
+  if(it==s.general_flashes.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, "muDNN packed-QKV flash attention");
+      return kStatusCaptureInProgress;
+    }
+    it=s.general_flashes.emplace(
+      key,std::make_unique<GeneralFlash>(batch,heads,heads,tokens,tokens,
+                                         dim,false,true,stream)).first;
+  }
+  auto& p=*it->second;
+  const auto* base=static_cast<const unsigned char*>(qkv);
+  const size_t projection_bytes=size_t(heads)*size_t(dim)*sizeof(uint16_t);
+  check(p.q.SetAddr(const_cast<unsigned char*>(base)));
+  check(p.k.SetAddr(const_cast<unsigned char*>(base+projection_bytes)));
+  check(p.v.SetAddr(const_cast<unsigned char*>(base+2*projection_bytes)));
+  check(p.y.SetAddr(y)); p.scratch.cursor=0;
+  const int status = int(p.operation.RunFlash(s.handle,p.y,p.lse,p.q,p.k,p.v,p.mask,p.dropout,
+    [&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, "muDNN packed-QKV flash attention");
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, "muDNN packed-QKV flash attention");
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, "muDNN packed-QKV flash attention");
    return kStatusUnknown;
  }
 }

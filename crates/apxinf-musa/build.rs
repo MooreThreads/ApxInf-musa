@@ -68,9 +68,17 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
         path: "adapters",
         recursive: false,
         compiled: &["mu"],
-        includes: &["kernels/mutlass_fmha/tools"],
+        includes: &[
+            "kernels/mutlass_fmha/tools",
+            "kernels/mutlass_fmha/mate/data/mutlass/include",
+            "kernels/mp31_attention/tilelang/include",
+        ],
         vendor_flags: false,
-        only_with_vendor_fmha: &["mutlass_fa_adapter.mu"],
+        only_with_vendor_fmha: &[
+            "mutlass_fa_adapter.mu",
+            "mp31_fp8_adapter.mu",
+            "mp31_attention_adapter.mu",
+        ],
     },
     KernelTree {
         path: "kernels/custom",
@@ -87,11 +95,41 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
         vendor_flags: false,
         only_with_vendor_fmha: &[],
     },
+    KernelTree {
+        path: "kernels/mp31_fp8",
+        recursive: true,
+        compiled: &[],
+        includes: &[],
+        vendor_flags: false,
+        only_with_vendor_fmha: &[],
+    },
+    KernelTree {
+        path: "kernels/mp31_attention",
+        recursive: true,
+        compiled: &[],
+        includes: &[],
+        vendor_flags: false,
+        only_with_vendor_fmha: &[],
+    },
     // The MP22 attention assembly, which is not compiled by `mcc` but still has
     // to be in the hash: its bytes decide what the backend runs, so a change to
     // it must produce a different kernel build id.
     KernelTree {
         path: "kernels/asm",
+        recursive: false,
+        compiled: &[],
+        includes: &[],
+        vendor_flags: false,
+        only_with_vendor_fmha: &[],
+    },
+    // The TileLang operator definitions. gen.py compiles them into the
+    // objects the tilelang section archives, so their bytes decide what the
+    // backend runs exactly as the assembly's do; not compiled here (the
+    // generator owns them) but hashed for the same reason as `kernels/asm`.
+    // `py` left the NON_CODE_EXTENSIONS denylist for this; the tree is not
+    // recursive so `generated/` outputs stay out of the id.
+    KernelTree {
+        path: "kernels/tilelang",
         recursive: false,
         compiled: &[],
         includes: &[],
@@ -123,7 +161,7 @@ const KERNEL_INPUT_FILES: &[&str] = &["src/ffi/custom.rs", "src/ffi/mutlass_fa.r
 /// place of the host `<bits/math-vector.h>` when the toolchain cannot compile
 /// MUSA code without it. Its bytes decide whether that fallback works, not what
 /// the kernel archive contains, so it is watched rather than hashed: hashing it
-/// would change `musa-kb2-*` and detach every measurement keyed on that id.
+/// would change the kernel build ID and detach every measurement keyed on that ID.
 ///
 /// The Rust sources beside it need no entry — build.rs compiles them through
 /// `#[path]`, and Cargo rebuilds the script (and so re-runs it) from the
@@ -175,22 +213,22 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
     ("fa_d256_mp22", "kApxinfMusaFaD256Mp22Image"),
     ("fa_d256_mp22_decode", "kApxinfMusaFaD256Mp22DecodeImage"),
     ("fa_d256_mp22_splitkv", "kApxinfMusaFaD256Mp22SplitkvImage"),
-    ("asm_bf16bf16gemm_nt_tc_128_128x128_epilogue", "kGemm0"),
-    ("asm_bf16bf16gemm_nt_tc_128_128x64_epilogue", "kGemm1"),
-    ("asm_bf16bf16gemm_nt_tc_128_32x128_epilogue", "kGemm2"),
-    ("asm_bf16bf16gemm_nt_tc_256_256x128_epilogue", "kGemm3"),
-    ("asm_bf16bf16gemm_nt_tc_256_256x64_epilogue", "kGemm4"),
-    ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kGemm5"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kGemm6"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kGemm7"),
-    ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kGemm8"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kGemm9"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x64_epilogue", "kGemm10"),
-    ("asm_bf16bf16gemm_nn_tc_512_256x256_epilogue", "kGemm11"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_wide_mfast", "kGemm12"),
-    ("asm_bf16bf16gemm_nn_tc_256_128x256_epilogue_wide_mfast", "kGemm13"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_normal_mfast", "kGemm14"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", "kGemm15"),
+    ("asm_bf16bf16gemm_nt_tc_128_128x128_epilogue", "kMp22Bf16Nt128_128x128"),
+    ("asm_bf16bf16gemm_nt_tc_128_128x64_epilogue", "kMp22Bf16Nt128_128x64"),
+    ("asm_bf16bf16gemm_nt_tc_128_32x128_epilogue", "kMp22Bf16Nt128_32x128"),
+    ("asm_bf16bf16gemm_nt_tc_256_256x128_epilogue", "kMp22Bf16Nt256_256x128"),
+    ("asm_bf16bf16gemm_nt_tc_256_256x64_epilogue", "kMp22Bf16Nt256_256x64"),
+    ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kMp22Bf16Nt512_256x256"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kMp22Bf16Nn128_128x128"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kMp22Bf16Nn128_128x64"),
+    ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kMp22Bf16Nn128_32x128"),
+    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kMp22Bf16Nn256_256x128"),
+    ("asm_bf16bf16gemm_nn_tc_256_256x64_epilogue", "kMp22Bf16Nn256_256x64"),
+    ("asm_bf16bf16gemm_nn_tc_512_256x256_epilogue", "kMp22Bf16Nn512_256x256"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_wide_mfast", "kMp22Bf16Nn128_128x128WideMFast"),
+    ("asm_bf16bf16gemm_nn_tc_256_128x256_epilogue_wide_mfast", "kMp22Bf16Nn256_128x256WideMFast"),
+    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_normal_mfast", "kMp22Bf16Nn128_128x128NormalMFast"),
+    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", "kMp22Bf16Nn256_256x128WideNFast"),
 ];
 
 /// The MP22 INT8 (w8a8) GEMM tiles, and the C symbol each becomes.
@@ -202,7 +240,9 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
 /// convolution templates configured as a 1x1 GEMM, so they consume `A[m,k]`
 /// (INT8), `B[n,k]` (INT8, **output-major**) and per-row and per-column FP16
 /// scales, and write `D[m,n]` in **BF16** -- the contract's output, no
-/// widening pass. **The order is load-bearing**:
+/// widening pass. The final image is the 256x128 tile with M-fast block
+/// traversal, reproduced by `aot/export_qint8_mfast.py`.
+/// **The order is load-bearing**:
 /// `adapters/qint8_gemm_adapter.mu`'s `kTiles` and
 /// `src/kernels/gemm/qint8_tiles.rs`'s `QINT8_TILES` are indexed by the same
 /// position.
@@ -213,6 +253,10 @@ const QINT8_ASM_VARIANTS: &[(&str, &str)] = &[
     ("qint8_256x64", "kApxinfMusaQint8Gemm256x64Image"),
     ("qint8_32x128", "kApxinfMusaQint8Gemm32x128Image"),
     ("qint8_32x64", "kApxinfMusaQint8Gemm32x64Image"),
+    (
+        "qint8_256x128_mfast",
+        "kApxinfMusaQint8Gemm256x128MfastImage",
+    ),
 ];
 
 // Separate from the convolution tile ABI: these use the BF16 GEMM ABI with
@@ -240,7 +284,7 @@ fn hash_bytes(hash: &mut u128, bytes: &[u8]) {
 /// nothing else.
 const NON_CODE_EXTENSIONS: &[&str] = &[
     "md", "rst", "txt", "json", "toml", "ini", "cfg", "yaml", "yml", "csv", "log", "patch",
-    "diff", "py", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf",
+    "diff", "py", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf", "gitignore",
 ];
 
 /// Whether a file can reach code generation, and so whether its bytes belong in
@@ -326,8 +370,10 @@ fn collect_kernel_inputs(root: &Path, files: &mut Vec<PathBuf>) {
 /// different kernels to share an id. `v3` narrows the rule a fourth time, to
 /// code-bearing files only (`reaches_codegen`); the visible `musa-kb2-` prefix
 /// moves with it so an id says which rule produced it without anyone having to
-/// reason about the hash.
-const KERNEL_BUILD_ID_DOMAIN: &str = "apxinf-musa-kernel-build-v3";
+/// reason about the hash. `v4` adds the TileLang operator definitions —
+/// generated objects now travel in the archive, so their sources belong in
+/// the id — and takes the visible prefix to `musa-kb3-`.
+const KERNEL_BUILD_ID_DOMAIN: &str = "apxinf-musa-kernel-build-v4";
 
 fn computed_kernel_build_id(
     root: &Path,
@@ -365,7 +411,7 @@ fn computed_kernel_build_id(
             hash_bytes(&mut hash, &contents);
         }
     }
-    format!("musa-kb2-{hash:032x}")
+    format!("musa-kb3-{hash:032x}")
 }
 
 /// Watch every input, explicitly.
@@ -430,6 +476,7 @@ fn main() {
     }
     println!("cargo:rustc-check-cfg=cfg(apxinf_musa_available)");
     println!("cargo:rustc-check-cfg=cfg(mttx_available)");
+    println!("cargo:rustc-check-cfg=cfg(tilelang_available)");
     println!("cargo:rustc-check-cfg=cfg(apxinf_musa_mutlass_fmha)");
     emit_rerun_if_changed_tree(&manifest_dir);
 
@@ -442,8 +489,7 @@ fn main() {
     let library_directories = musa_library_directories(&musa_path);
     let mcc = musa_path.join("bin/mcc");
 
-    let toolkit_found =
-        include_dir.is_dir() && !library_directories.is_empty() && mcc.is_file();
+    let toolkit_found = include_dir.is_dir() && !library_directories.is_empty() && mcc.is_file();
 
     // The arch and the vendor decision are resolved before the build id, because
     // both are inputs to it. `select_musa_arch` only needs the compiler, so it is
@@ -520,6 +566,19 @@ fn main() {
         });
     println!("cargo:rustc-env=APXINF_MUSA_D256_ROUTE={}", route.as_str());
 
+    // The FP8 route is arch-only: the vendor library the target links either
+    // has the E4M3 GEMM kernels or does not. Published here, before the
+    // no-toolkit return, so `lib.rs` can always read it.
+    let fp8_route = arch
+        .as_ref()
+        .map_or(musa_arch::Fp8Route::Unsupported, |arch| {
+            musa_arch::fp8_route(&arch.mcc_arch)
+        });
+    println!(
+        "cargo:rustc-env=APXINF_MUSA_FP8_ROUTE={}",
+        fp8_route.as_str()
+    );
+
     let Some(arch) = arch else {
         println!(
             "cargo:warning=MUSA not found under {} — building without GPU support",
@@ -542,11 +601,18 @@ fn main() {
 
     for directory in &library_directories {
         println!("cargo:rustc-link-search=native={}", directory.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath-link={}", directory.display());
     }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mutlass_fmha = vendor_fmha_available(&arch, &musa_path);
     emit_mubin_images(&musa_path, &arch, &manifest_dir, &out_dir);
+    let tilelang_objects = tilelang_kernels(
+        &manifest_dir,
+        &out_dir,
+        &mcc,
+        Some(arch.mcc_arch.as_str()),
+    );
     compile_kernels(
         &mcc,
         &include_dir,
@@ -554,6 +620,7 @@ fn main() {
         &manifest_dir,
         &out_dir,
         mutlass_fmha,
+        tilelang_objects,
     );
 
     // Keep the vendor math DSOs *after* the static archive. GNU ld's
@@ -703,6 +770,146 @@ fn vendor_fmha_available(arch: &musa_arch::MusaArch, musa_path: &Path) -> bool {
 /// see `VENDOR_FMHA_FLAGS`. `include_vendor_fmha` is the arch and toolkit gate:
 /// when it is false the tree is skipped, and `kernels/attention.rs` answers the
 /// operator with a named error instead of a link failure.
+/// Drive TileLang kernel generation and collect its linkable artifacts.
+///
+/// The `tilelang` cargo feature (default on) makes the TileLang toolchain a
+/// build requirement in the same sense the MUSA SDK is: present and working,
+/// or the build fails with an actionable message naming the escape hatch.
+/// With the feature off nothing TileLang-related runs, links or loads — the
+/// emitted table is empty and every GEMM stays on the native path.
+fn tilelang_kernels(
+    manifest_dir: &Path,
+    out_dir: &Path,
+    mcc: &Path,
+    mcc_arch: Option<&str>,
+) -> Vec<PathBuf> {
+    let table = out_dir.join("tilelang_kernels.rs");
+    let kernels = manifest_dir.join("kernels/tilelang");
+    let generated = out_dir.join("tilelang");
+    if std::env::var_os("CARGO_FEATURE_TILELANG").is_none() {
+        std::fs::write(
+            &table,
+            "// TileLang feature disabled at build time.\n             pub(super) static TILELANG_GEMMS: [super::tilelang::TilelangGemm; 0] = [];\n",
+        )
+        .expect("write the empty TileLang table");
+        println!("cargo:warning=ApxInf MUSA: built without TileLang kernels");
+        return Vec::new();
+    }
+    // Legacy artifacts are ignored by generation. Preserve them for upgrades;
+    // new outputs live outside the watched source tree in OUT_DIR.
+    for name in ["generated", "__pycache__"] {
+        if kernels.join(name).exists() {
+            println!("cargo:warning=ApxInf MUSA: ignoring legacy kernels/tilelang/{name}; new artifacts use OUT_DIR/tilelang");
+        }
+    }
+    // The toolchain is a requirement: a missing interpreter or a failed
+    // generation stops the build naming the fix, rather than silently
+    // producing a binary whose dispatch table expects absent symbols.
+    let python = std::env::var("APXINF_TILELANG_PYTHON")
+        .unwrap_or_else(|_| "python3".to_string());
+    let gen = manifest_dir.join("tools/tilelang/gen.py");
+    let mut command = std::process::Command::new(&python);
+    command.arg("-B").arg(&gen).arg("--out").arg(&generated);
+    if let Some(mcc_arch) = mcc_arch {
+        command.arg("--arch").arg(mcc_arch);
+    }
+    command.arg("--mcc").arg(mcc);
+    let status = command.status();
+    if !matches!(status, Ok(status) if status.success()) {
+        panic!(
+            "ApxInf MUSA: the `tilelang` feature is on but kernel generation \
+             failed (interpreter `{python}`). See the generator diagnostic above; \
+             point APXINF_TILELANG_PYTHON at its interpreter, or build with \
+             --no-default-features to exclude TileLang kernels entirely."
+        );
+    }
+    let inventory: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(generated.join("inventory.json"))
+            .expect("read the TileLang inventory"),
+    )
+    .expect("parse the TileLang inventory");
+    let artifacts = inventory["artifacts"]
+        .as_array()
+        .expect("inventory artifacts array");
+
+    let count = artifacts.len();
+    if count == 0 {
+        println!("cargo:warning=ApxInf MUSA: no TileLang operators linked for target {}; using native operators", mcc_arch.unwrap_or("unknown"));
+    } else {
+        println!("cargo:rustc-cfg=tilelang_available");
+    }
+    let mut objects = Vec::new();
+    let mut decls = String::new();
+    let mut rows = String::new();
+    for artifact in artifacts {
+        let shape = artifact["shape"].as_array().expect("inventory shape");
+        let status = match artifact["status"].as_str().unwrap_or("off") {
+            "enabled" => "TilelangStatus::Enabled",
+            "experimental" => "TilelangStatus::Experimental",
+            _ => "TilelangStatus::Off",
+        };
+        let entries = &artifact["entries"];
+        for role in ["part", "reduce"] {
+            let entry = entries[role].as_str().expect("inventory entry");
+            let file = artifact["files"][role].as_str().expect("inventory file");
+            objects.push(generated.join(file));
+            if role == "part" {
+                decls.push_str(&format!(
+                    "    pub(super) fn {entry}(a: *mut core::ffi::c_void, \
+                     b: *mut core::ffi::c_void, partials: *mut core::ffi::c_void, \
+                     stream: *mut core::ffi::c_void) -> i32;\n"
+                ));
+                decls.push_str(&format!(
+                    "    pub(super) fn {entry}_init() -> i32;\n"
+                ));
+            } else {
+                decls.push_str(&format!(
+                    "    pub(super) fn {entry}(partials: *mut core::ffi::c_void, \
+                     a_scale: *mut core::ffi::c_void, b_scale: *mut core::ffi::c_void, \
+                     out: *mut core::ffi::c_void, stream: *mut core::ffi::c_void) -> i32;\n"
+                ));
+                decls.push_str(&format!(
+                    "    pub(super) fn {entry}_init() -> i32;\n"
+                ));
+            }
+        }
+        let part = entries["part"].as_str().unwrap();
+        let reduce = entries["reduce"].as_str().unwrap();
+        rows.push_str(&format!(
+            "    TilelangGemm {{ m: {m}, n: {n}, k: {k}, status: {status}, \
+             scratch: {scratch}, part: {part}, part_init: {part}_init, \
+             reduce: {reduce}, reduce_init: {reduce}_init, \
+             part_ready: AtomicBool::new(false), \
+             reduce_ready: AtomicBool::new(false) }},\n",
+            m = shape[0], n = shape[1], k = shape[2],
+            scratch = artifact["scratch_bytes"].as_u64().unwrap_or(0),
+        ));
+    }
+    std::fs::write(
+        &table,
+        format!(
+            "// Generated by build.rs from the TileLang inventory. Do not edit.\n                          extern \"C\" {{\n{decls}}}\n\n             pub(super) static TILELANG_GEMMS: [TilelangGemm; {count}] = [\n{rows}];\n"
+        ),
+    )
+    .expect("write the TileLang table");
+    // Directory plus file-by-file, per this file's own rule that directory
+    // watching is not documented as recursive. `generated/` is deliberately
+    // absent: the generator rewrites the inventory on every run, and watching
+    // a build's own output would rerun it forever.
+    println!("cargo:rerun-if-changed={}", kernels.display());
+    if let Ok(entries) = std::fs::read_dir(&kernels) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                println!("cargo:rerun-if-changed={}", entry.path().display());
+            }
+        }
+    }
+    let generator = manifest_dir.join("tools/tilelang/gen.py");
+    println!("cargo:rerun-if-changed={}", generator.display());
+    println!("cargo:rerun-if-env-changed=APXINF_TILELANG_PYTHON");
+    objects
+}
+
 fn compile_kernels(
     mcc: &Path,
     include_dir: &Path,
@@ -710,6 +917,7 @@ fn compile_kernels(
     manifest_dir: &Path,
     out_dir: &Path,
     include_vendor_fmha: bool,
+    mut tilelang_objects: Vec<PathBuf>,
 ) {
     let mut sources = Vec::new();
     // The same trees the kernel-build-id hashes, so a source cannot be compiled
@@ -763,7 +971,9 @@ fn compile_kernels(
     }
     sources.sort_by(|left, right| left.1.cmp(&right.1));
 
-    if sources.is_empty() {
+    // TileLang objects are appended at the end; an empty native source set
+    // must not discard them on the way out.
+    if sources.is_empty() && tilelang_objects.is_empty() {
         println!("cargo:warning=ApxInf MUSA: no native kernels yet — all operators run through the eager bridge");
         return;
     }
@@ -849,6 +1059,11 @@ fn compile_kernels(
             }
         }
     }
+
+    // TileLang kernels arrive pre-compiled by `tilelang_kernels` above; they
+    // join the same static archive so the linked extension carries them exactly
+    // like the asm and MUSA-C objects.
+    objects.append(&mut tilelang_objects);
 
     let archive = out_dir.join("libapxinf_musa_kernels.a");
     // Start from nothing. `ar rcs` adds and replaces members but never removes
@@ -1002,5 +1217,5 @@ fn emit_mubin_images(
 }
 
 fn env_build_id() -> String {
-    std::env::var("APXINF_KERNEL_BUILD_ID").unwrap_or_else(|_| "musa-kb2-unknown".to_string())
+    std::env::var("APXINF_KERNEL_BUILD_ID").unwrap_or_else(|_| "musa-kb3-unknown".to_string())
 }

@@ -7,6 +7,8 @@ pub mod cuda_cosmos_policy;
 #[cfg(feature = "cuda")]
 pub mod cuda_gpt_sovits;
 pub mod cuda_minimax_h3_image;
+#[cfg(feature = "cuda")]
+pub mod cuda_xvla;
 pub mod d3;
 pub mod decision;
 pub mod debug;
@@ -29,6 +31,8 @@ pub mod metal_minicpm5;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen3;
 #[cfg(feature = "musa")]
+pub mod musa_gr00t;
+#[cfg(feature = "musa")]
 pub mod musa_pi05;
 #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod metal_qwen_image;
@@ -42,6 +46,8 @@ pub mod profiling;
 #[cfg(feature = "cuda")]
 pub mod qwen38;
 pub mod qwen3vl;
+#[cfg(feature = "musa")]
+pub mod musa_qwen3vl;
 pub mod qwen_drive;
 pub mod registry;
 #[cfg(feature = "cuda")]

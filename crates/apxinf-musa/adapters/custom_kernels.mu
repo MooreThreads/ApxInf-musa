@@ -24,10 +24,13 @@
 // it; `MusaAllocation`'s two `musaFree` sites are the only ones, and both clear.
 
 #include <musa_runtime.h>
+#include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <musa_bf16.h>
 #include <musa_fp16.h>
+#include <musa_fp8.h>
 
 #include <cstdint>
 #include <map>
@@ -47,6 +50,7 @@ namespace {
 #include "../kernels/custom/fused.cuh"
 #include "../kernels/custom/preprocess.cuh"
 #include "../kernels/custom/quantization.cuh"
+#include "../kernels/custom/norm_quantization.cuh"
 }  // namespace
 
 extern "C" musaError_t apxinf_musa_capture_anchor(musaStream_t stream) {
@@ -127,7 +131,9 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
   if (input == nullptr || output == nullptr || rows <= 0 || cols <= 0) {
     return musaErrorInvalidValue;
   }
-  if (activation != 0 && activation != 1 && activation != 2) {
+  const auto kind = static_cast<Activation>(activation);
+  if (kind != Activation::None && kind != Activation::Gelu &&
+      kind != Activation::Silu && kind != Activation::Relu) {
     // Reported rather than silently treated as "none": an unknown code reaching
     // here means the safe facade and this ABI disagree about the enum, and
     // computing the identity would look like a successful run.
@@ -143,29 +149,35 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
     const auto* wide_in = static_cast<const __mt_bfloat16*>(input);
     const auto* wide_bias = static_cast<const __mt_bfloat16*>(bias);
     auto* wide_out = static_cast<__mt_bfloat16*>(output);
-    // `activation` is one of three validated codes, and the bias is a
-    // compile-time branch, so the two together are six instantiations of a
+    // `activation` is one of four validated codes, and the bias is a
+    // compile-time branch, so the two together are eight instantiations of a
     // kernel whose element loop is otherwise branch-free.
     if (bias == nullptr) {
-      if (activation == 0) {
-        bias_activation_bf16_vector8_kernel<0, false>
+      if (kind == Activation::None) {
+        bias_activation_bf16_vector8_kernel<Activation::None, false>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
-      } else if (activation == 1) {
-        bias_activation_bf16_vector8_kernel<1, false>
+      } else if (kind == Activation::Gelu) {
+        bias_activation_bf16_vector8_kernel<Activation::Gelu, false>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
+      } else if (kind == Activation::Silu) {
+        bias_activation_bf16_vector8_kernel<Activation::Silu, false>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       } else {
-        bias_activation_bf16_vector8_kernel<2, false>
+        bias_activation_bf16_vector8_kernel<Activation::Relu, false>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       }
     } else {
-      if (activation == 0) {
-        bias_activation_bf16_vector8_kernel<0, true>
+      if (kind == Activation::None) {
+        bias_activation_bf16_vector8_kernel<Activation::None, true>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
-      } else if (activation == 1) {
-        bias_activation_bf16_vector8_kernel<1, true>
+      } else if (kind == Activation::Gelu) {
+        bias_activation_bf16_vector8_kernel<Activation::Gelu, true>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
+      } else if (kind == Activation::Silu) {
+        bias_activation_bf16_vector8_kernel<Activation::Silu, true>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       } else {
-        bias_activation_bf16_vector8_kernel<2, true>
+        bias_activation_bf16_vector8_kernel<Activation::Relu, true>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       }
     }
@@ -174,8 +186,111 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
   bias_activation_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
       static_cast<const __mt_bfloat16*>(input),
       static_cast<const __mt_bfloat16*>(bias),
-      static_cast<__mt_bfloat16*>(output), rows, cols, activation);
+      static_cast<__mt_bfloat16*>(output), rows, cols, kind);
   return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_silu_mul_bf16(
+    const void* gate, const void* up, void* output, int64_t count,
+    musaStream_t stream) {
+  if (gate == nullptr || up == nullptr || output == nullptr || count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  silu_mul_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(gate),
+      static_cast<const __mt_bfloat16*>(up),
+      static_cast<__mt_bfloat16*>(output), count);
+  return musaGetLastError();
+}
+
+// Fused `silu(gate) * up` with the same BF16 product rounding followed by the
+// fixed per-tensor E4M3 conversion, in one launch. Byte-identical to
+// `silu_mul_bf16` then `quantize_bf16_e4m3` by construction.
+extern "C" musaError_t apxinf_musa_silu_mul_bf16_e4m3(
+    const void* gate, const void* up, void* output, int64_t count,
+    float inverse_scale, musaStream_t stream) {
+  if (gate == nullptr || up == nullptr || output == nullptr || count <= 0 ||
+      !std::isfinite(inverse_scale) || inverse_scale <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  const bool vectorized = (count % 8 == 0) && aligned_to(gate, 16) &&
+                          aligned_to(up, 16) && aligned_to(output, 8);
+  if (vectorized) {
+    silu_mul_bf16_e4m3_vec8_kernel<<<elementwise_grid(count / 8), kThreads, 0,
+                                     stream>>>(
+        static_cast<const __mt_bfloat16*>(gate),
+        static_cast<const __mt_bfloat16*>(up), static_cast<uint8_t*>(output),
+        count, inverse_scale);
+  } else {
+    silu_mul_bf16_e4m3_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(gate),
+        static_cast<const __mt_bfloat16*>(up), static_cast<uint8_t*>(output),
+        count, inverse_scale);
+  }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_silu_bf16(
+    const void* input, void* output, int64_t count, musaStream_t stream) {
+  if (input == nullptr || output == nullptr || count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  silu_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<__mt_bfloat16*>(output), count);
+  return musaGetLastError();
+}
+
+// Static-E4M3 output for the bias + activation epilogue. Only the eight-lane
+// vector form carries a fused store; any other width returns
+// `musaErrorInvalidValue` and the caller composes.
+extern "C" musaError_t apxinf_musa_bias_activation_bf16_e4m3(
+    const void* input, const void* bias, void* output, int rows, int cols,
+    int activation, float inverse_scale, musaStream_t stream) {
+  if (input == nullptr || output == nullptr || rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (activation != 0 && activation != 1 && activation != 2) {
+    return musaErrorInvalidValue;
+  }
+  if (cols % 8 == 0 && aligned_to(input, 16) && aligned_to(output, 8) &&
+      (bias == nullptr || aligned_to(bias, 16))) {
+    const dim3 grid = row_grid(rows, cols / 8);
+    const auto* wide_in = static_cast<const __mt_bfloat16*>(input);
+    const auto* wide_bias = static_cast<const __mt_bfloat16*>(bias);
+    auto* wide_out = static_cast<uint8_t*>(output);
+    if (bias == nullptr) {
+      if (activation == 0) {
+        bias_activation_bf16_e4m3_vector8_kernel<0, false>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      } else if (activation == 1) {
+        bias_activation_bf16_e4m3_vector8_kernel<1, false>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      } else {
+        bias_activation_bf16_e4m3_vector8_kernel<2, false>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      }
+    } else {
+      if (activation == 0) {
+        bias_activation_bf16_e4m3_vector8_kernel<0, true>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      } else if (activation == 1) {
+        bias_activation_bf16_e4m3_vector8_kernel<1, true>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      } else {
+        bias_activation_bf16_e4m3_vector8_kernel<2, true>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows,
+                                            cols, inverse_scale);
+      }
+    }
+    return musaGetLastError();
+  }
+  return musaErrorInvalidValue;
 }
 
 // One block per row. `blockDim.x` must be a multiple of 32 (the reduction's
@@ -187,7 +302,7 @@ extern "C" musaError_t apxinf_musa_ada_gate_residual_rms_norm_bf16(
     float eps, musaStream_t stream) {
   if (projection == nullptr || residual == nullptr || gate_style == nullptr ||
       norm_style == nullptr || hidden == nullptr || normalized == nullptr ||
-      rows <= 0 || cols <= 0) {
+      rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
     return musaErrorInvalidValue;
   }
   // `[10, 1024]` -- the action expert's recorded shape -- is exactly one block
@@ -218,13 +333,51 @@ extern "C" musaError_t apxinf_musa_ada_gate_residual_rms_norm_bf16(
   return musaGetLastError();
 }
 
+// The same operator with the static-E4M3 quantizer in its second pass. The
+// launch policy mirrors the BF16 entry exactly; only the normalized tensor's
+// type and the extra `inverse_scale` differ, and the arithmetic up to the
+// second pass's BF16 rounding is the sibling's.
+extern "C" musaError_t apxinf_musa_ada_gate_residual_rms_norm_bf16_e4m3(
+    const void* projection, const void* residual, const void* gate_style,
+    const void* norm_style, void* hidden, void* normalized, int rows, int cols,
+    float eps, float inverse_scale, musaStream_t stream) {
+  if (projection == nullptr || residual == nullptr || gate_style == nullptr ||
+      norm_style == nullptr || hidden == nullptr || normalized == nullptr ||
+      rows <= 0 || cols <= 0 || !std::isfinite(inverse_scale) ||
+      inverse_scale <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  if (cols == kThreads * 4 && aligned_to(projection, 8) &&
+      aligned_to(residual, 8) && aligned_to(gate_style, 8) &&
+      aligned_to(norm_style, 8) && aligned_to(hidden, 8) &&
+      aligned_to(normalized, 8)) {
+    ada_gate_residual_rms_norm_bf16_e4m3_vector_kernel<4>
+        <<<rows, kThreads, 0, stream>>>(
+            static_cast<const __mt_bfloat16*>(projection),
+            static_cast<const __mt_bfloat16*>(residual),
+            static_cast<const __mt_bfloat16*>(gate_style),
+            static_cast<const __mt_bfloat16*>(norm_style),
+            static_cast<__mt_bfloat16*>(hidden),
+            static_cast<uint8_t*>(normalized), rows, cols, eps, inverse_scale);
+    return musaGetLastError();
+  }
+  ada_gate_residual_rms_norm_bf16_e4m3_kernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(projection),
+      static_cast<const __mt_bfloat16*>(residual),
+      static_cast<const __mt_bfloat16*>(gate_style),
+      static_cast<const __mt_bfloat16*>(norm_style),
+      static_cast<__mt_bfloat16*>(hidden),
+      static_cast<uint8_t*>(normalized), rows, cols, eps, inverse_scale);
+  return musaGetLastError();
+}
+
 // ── RMSNorm ──────────────────────────────────────────────────────────────
 
 extern "C" musaError_t apxinf_musa_rms_norm_bf16(
     const void* input, const void* weight, void* output, int rows, int cols,
     float eps, musaStream_t stream) {
   if (input == nullptr || weight == nullptr || output == nullptr || rows <= 0 ||
-      cols <= 0) {
+      cols <= 0 || !(eps > 0.0f)) {
     return musaErrorInvalidValue;
   }
   const auto* in = static_cast<const __mt_bfloat16*>(input);
@@ -247,11 +400,58 @@ extern "C" musaError_t apxinf_musa_rms_norm_bf16(
   return musaGetLastError();
 }
 
+// The scalar two-pass RMSNorm, selected explicitly by the accuracy harness.
+// The ordinary entry above takes the register-cached lane kernel for
+// `[522, 2048]`, so a switch that only disables the fused producer would never
+// exercise this kernel; this entry makes that path reachable.
+extern "C" musaError_t apxinf_musa_rms_norm_bf16_scalar(
+    const void* input, const void* weight, void* output, int rows, int cols,
+    float eps, musaStream_t stream) {
+  if (input == nullptr || weight == nullptr || output == nullptr || rows <= 0 ||
+      cols <= 0 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  rms_norm_bf16_kernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const __mt_bfloat16*>(weight),
+      static_cast<__mt_bfloat16*>(output), rows, cols, eps);
+  return musaGetLastError();
+}
+
+// The same operator with a static-E4M3 output. Only the register-cached vector
+// forms carry a fused store; any other width returns `musaErrorInvalidValue`
+// and the caller composes `rms_norm` + `quantize_fixed_e4m3` instead.
+extern "C" musaError_t apxinf_musa_rms_norm_bf16_e4m3(
+    const void* input, const void* weight, void* output, int rows, int cols,
+    float eps, float inverse_scale, musaStream_t stream) {
+  if (input == nullptr || weight == nullptr || output == nullptr || rows <= 0 ||
+      cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  const auto* in = static_cast<const __mt_bfloat16*>(input);
+  const auto* w = static_cast<const __mt_bfloat16*>(weight);
+  auto* out = static_cast<uint8_t*>(output);
+  if (cols == kThreads * 8 && aligned_to(input, 16) &&
+      aligned_to(weight, 16) && aligned_to(output, 8)) {
+    rms_norm_bf16_e4m3_block2_kernel<<<(rows + 1) / 2, 2 * kThreads, 0,
+                                       stream>>>(in, w, out, rows, cols, eps,
+                                                 inverse_scale);
+    return musaGetLastError();
+  }
+  if (cols == kThreads * 4 && aligned_to(input, 8) && aligned_to(weight, 8) &&
+      aligned_to(output, 8)) {
+    rms_norm_bf16_e4m3_vector_kernel<4, 4><<<rows, kThreads, 0, stream>>>(
+        in, w, out, rows, cols, eps, inverse_scale);
+    return musaGetLastError();
+  }
+  return musaErrorInvalidValue;
+}
+
 extern "C" musaError_t apxinf_musa_ada_rms_norm_bf16(
     const void* input, const void* style, void* output, int rows, int cols,
     float eps, musaStream_t stream) {
   if (input == nullptr || style == nullptr || output == nullptr || rows <= 0 ||
-      cols <= 0) {
+      cols <= 0 || !(eps > 0.0f)) {
     return musaErrorInvalidValue;
   }
   // `[10, 1024]` -- the action expert's recorded shape -- is exactly one block
@@ -272,6 +472,27 @@ extern "C" musaError_t apxinf_musa_ada_rms_norm_bf16(
       static_cast<const __mt_bfloat16*>(style),
       static_cast<__mt_bfloat16*>(output), rows, cols, eps);
   return musaGetLastError();
+}
+
+// Static-E4M3 output for the adaLN RMSNorm. Only the register-cached vector
+// form carries a fused store; any other width returns `musaErrorInvalidValue`
+// and the caller composes.
+extern "C" musaError_t apxinf_musa_ada_rms_norm_bf16_e4m3(
+    const void* input, const void* style, void* output, int rows, int cols,
+    float eps, float inverse_scale, musaStream_t stream) {
+  if (input == nullptr || style == nullptr || output == nullptr || rows <= 0 ||
+      cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (cols == kThreads * 4 && aligned_to(input, 8) && aligned_to(style, 8) &&
+      aligned_to(output, 8)) {
+    ada_rms_norm_bf16_e4m3_vector_kernel<4><<<rows, kThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(input),
+        static_cast<const __mt_bfloat16*>(style),
+        static_cast<uint8_t*>(output), rows, cols, eps, inverse_scale);
+    return musaGetLastError();
+  }
+  return musaErrorInvalidValue;
 }
 
 // ── Fused bias + residual ────────────────────────────────────────────────
@@ -312,12 +533,72 @@ extern "C" musaError_t apxinf_musa_bias_residual_bf16(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_bias_then_residual_bf16(
+    const void* projection, const void* bias, const void* residual,
+    void* output, int rows, int cols, musaStream_t stream) {
+  if (projection == nullptr || residual == nullptr || output == nullptr ||
+      rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  bias_then_residual_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(projection),
+      static_cast<const __mt_bfloat16*>(bias),
+      static_cast<const __mt_bfloat16*>(residual),
+      static_cast<__mt_bfloat16*>(output), rows, cols);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t
+apxinf_musa_bias_then_residual_adaptive_layer_norm_bf16(
+    const void* projection, const void* projection_bias,
+    const void* residual, const void* modulation, void* hidden,
+    void* normalized, int rows, int cols, float eps, musaStream_t stream) {
+  if (projection == nullptr || projection_bias == nullptr ||
+      residual == nullptr || modulation == nullptr || hidden == nullptr ||
+      normalized == nullptr || rows != 41 || cols != 1536 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  bias_then_residual_adaptive_layer_norm_bf16_cached_1536_kernel
+      <<<rows, kThreads, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(projection),
+          static_cast<const __mt_bfloat16*>(projection_bias),
+          static_cast<const __mt_bfloat16*>(residual),
+          static_cast<const __mt_bfloat16*>(modulation),
+          static_cast<__mt_bfloat16*>(hidden),
+          static_cast<__mt_bfloat16*>(normalized), rows, eps);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_bias_then_residual_layer_norm_bf16(
+    const void* projection, const void* projection_bias,
+    const void* residual, const void* norm_weight, const void* norm_bias,
+    void* hidden, void* normalized, int rows, int cols, float eps,
+    musaStream_t stream) {
+  if (projection == nullptr || projection_bias == nullptr ||
+      residual == nullptr || norm_weight == nullptr || norm_bias == nullptr ||
+      hidden == nullptr || normalized == nullptr || rows != 41 ||
+      cols != 1536 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  bias_then_residual_layer_norm_bf16_cached_1536_kernel
+      <<<rows, kThreads, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(projection),
+          static_cast<const __mt_bfloat16*>(projection_bias),
+          static_cast<const __mt_bfloat16*>(residual),
+          static_cast<const __mt_bfloat16*>(norm_weight),
+          static_cast<const __mt_bfloat16*>(norm_bias),
+          static_cast<__mt_bfloat16*>(hidden),
+          static_cast<__mt_bfloat16*>(normalized), rows, eps);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_bias_residual_rms_norm_bf16(
     const void* projection, const void* bias, const void* residual,
     const void* weight, void* hidden, void* normalized, int rows, int cols,
     float eps, musaStream_t stream) {
   if (projection == nullptr || residual == nullptr || weight == nullptr ||
-      hidden == nullptr || normalized == nullptr || rows <= 0 || cols <= 0) {
+      hidden == nullptr || normalized == nullptr || rows <= 0 || cols <= 0 ||
+      !(eps > 0.0f)) {
     return musaErrorInvalidValue;
   }
   // `[522, 2048]` -- the recorded shape -- fits the register-cached kernel
@@ -359,6 +640,46 @@ extern "C" musaError_t apxinf_musa_bias_residual_rms_norm_bf16(
   return musaGetLastError();
 }
 
+// Static-E4M3 output for the bias + residual + RMSNorm. Only the
+// register-cached eight-lane form carries a fused store; any other width
+// returns `musaErrorInvalidValue` and the caller composes.
+extern "C" musaError_t apxinf_musa_bias_residual_rms_norm_bf16_e4m3(
+    const void* projection, const void* bias, const void* residual,
+    const void* weight, void* hidden, void* normalized, int rows, int cols,
+    float eps, float inverse_scale, musaStream_t stream) {
+  if (projection == nullptr || residual == nullptr || weight == nullptr ||
+      hidden == nullptr || normalized == nullptr || rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (cols == kThreads * 8 && aligned_to(projection, 16) &&
+      aligned_to(residual, 16) && aligned_to(weight, 16) &&
+      aligned_to(hidden, 16) && aligned_to(normalized, 8) &&
+      (bias == nullptr || aligned_to(bias, 16))) {
+    if (bias == nullptr) {
+      bias_residual_rms_norm_bf16_e4m3_block2_kernel<false>
+          <<<(rows + 1) / 2, 2 * kThreads, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection), nullptr,
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<uint8_t*>(normalized), rows, cols, eps,
+              inverse_scale);
+    } else {
+      bias_residual_rms_norm_bf16_e4m3_block2_kernel<true>
+          <<<(rows + 1) / 2, 2 * kThreads, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<uint8_t*>(normalized), rows, cols, eps,
+              inverse_scale);
+    }
+    return musaGetLastError();
+  }
+  return musaErrorInvalidValue;
+}
+
 // ── Elementwise ──────────────────────────────────────────────────────────
 
 extern "C" musaError_t apxinf_musa_concat_rows_bf16(
@@ -386,6 +707,107 @@ extern "C" musaError_t apxinf_musa_concat_rows_bf16(
       static_cast<const __mt_bfloat16*>(first),
       static_cast<const __mt_bfloat16*>(second),
       static_cast<__mt_bfloat16*>(output), first_count, total_count);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_concat_columns_bf16(
+    const void* first, const void* second, const void* third, void* output,
+    int rows, int first_cols, int second_cols, int third_cols,
+    musaStream_t stream) {
+  if (first == nullptr || output == nullptr || rows <= 0 || first_cols <= 0 ||
+      second_cols < 0 || third_cols < 0 ||
+      (second_cols > 0 && second == nullptr) ||
+      (third_cols > 0 && third == nullptr)) {
+    return musaErrorInvalidValue;
+  }
+  const int total_cols = first_cols + second_cols + third_cols;
+  concat_columns_bf16_kernel<<<row_grid(rows, total_cols), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(first),
+      static_cast<const __mt_bfloat16*>(second),
+      static_cast<const __mt_bfloat16*>(third),
+      static_cast<__mt_bfloat16*>(output), rows, first_cols, second_cols,
+      third_cols);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_split_qkv_uneven_bf16(
+    const void* packed, void* q, void* k, void* v, int rows, int q_cols,
+    int k_cols, int v_cols, musaStream_t stream) {
+  if (packed == nullptr || q == nullptr || k == nullptr || v == nullptr ||
+      rows <= 0 || q_cols <= 0 || k_cols <= 0 || v_cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  const int total_cols = q_cols + k_cols + v_cols;
+  split_qkv_uneven_bf16_kernel<<<row_grid(rows, total_cols), kThreads, 0,
+                                 stream>>>(
+      static_cast<const __mt_bfloat16*>(packed), static_cast<__mt_bfloat16*>(q),
+      static_cast<__mt_bfloat16*>(k), static_cast<__mt_bfloat16*>(v), rows,
+      q_cols, k_cols, v_cols);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_gather_rows_bf16(
+    const void* input, const void* indices, void* output, int rows, int cols,
+    musaStream_t stream) {
+  if (input == nullptr || indices == nullptr || output == nullptr || rows <= 0 ||
+      cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  gather_rows_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const uint32_t*>(indices),
+      static_cast<__mt_bfloat16*>(output), rows, cols);
+  return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_add_bf16(
+    const void* a, const void* b, void* output, int64_t count,
+    musaStream_t stream) {
+  if (a == nullptr || b == nullptr || output == nullptr || count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (count % 8 == 0 && aligned_to(a, 16) && aligned_to(b, 16) &&
+      aligned_to(output, 16)) {
+    add_bf16_vector8_kernel<<<elementwise_grid(count / 8), kThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(a),
+        static_cast<const __mt_bfloat16*>(b),
+        static_cast<__mt_bfloat16*>(output), count);
+    return musaGetLastError();
+  }
+  add_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(a),
+      static_cast<const __mt_bfloat16*>(b), static_cast<__mt_bfloat16*>(output),
+      count);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_mul_bf16(
+    const void* a, const void* b, void* output, int64_t count,
+    musaStream_t stream) {
+  if (a == nullptr || b == nullptr || output == nullptr || count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  mul_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(a),
+      static_cast<const __mt_bfloat16*>(b), static_cast<__mt_bfloat16*>(output),
+      count);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_scatter_rows_bf16(
+    const void* destination, const void* source, const void* row_to_source,
+    void* output, int destination_rows, int source_rows, int cols, int add,
+    musaStream_t stream) {
+  if (destination == nullptr || source == nullptr || row_to_source == nullptr ||
+      output == nullptr || destination_rows <= 0 || source_rows <= 0 ||
+      source_rows > destination_rows || cols <= 0 || (add != 0 && add != 1)) {
+    return musaErrorInvalidValue;
+  }
+  scatter_rows_bf16_kernel<<<row_grid(destination_rows, cols), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(destination),
+      static_cast<const __mt_bfloat16*>(source),
+      static_cast<const uint32_t*>(row_to_source),
+      static_cast<__mt_bfloat16*>(output), destination_rows, source_rows, cols,
+      add);
   return musaGetLastError();
 }
 
@@ -557,6 +979,45 @@ extern "C" musaError_t apxinf_musa_permute_heads_from_f32(
 
 // In-place row softmax. One block per row, `kThreads` per block -- the block
 // size is fixed by the kernel's shared reduction buffer.
+extern "C" musaError_t apxinf_musa_permute_gqa_kv_bf16(
+    const void* in, void* out, int tokens, int kv_heads, int q_heads, int dim,
+    musaStream_t stream) {
+  if (in == nullptr || out == nullptr || tokens <= 0 || kv_heads <= 0 ||
+      q_heads <= 0 || q_heads % kv_heads != 0 || dim <= 0) {
+    return musaErrorInvalidValue;
+  }
+  permute_gqa_kv_kernel<__mt_bfloat16><<<tokens, kPermuteThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(in),
+      static_cast<__mt_bfloat16*>(out), tokens, kv_heads, q_heads, dim);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_permute_gqa_kv_to_f32(
+    const void* in, void* out, int tokens, int kv_heads, int q_heads, int dim,
+    musaStream_t stream) {
+  if (in == nullptr || out == nullptr || tokens <= 0 || kv_heads <= 0 ||
+      q_heads <= 0 || q_heads % kv_heads != 0 || dim <= 0) {
+    return musaErrorInvalidValue;
+  }
+  permute_gqa_kv_kernel<float><<<tokens, kPermuteThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(in), static_cast<float*>(out), tokens,
+      kv_heads, q_heads, dim);
+  return musaGetLastError();
+}
+extern "C" musaError_t apxinf_musa_causal_row_softmax_f32(
+    void* data, int rows, int tokens, musaStream_t stream) {
+  if (data == nullptr || rows <= 0 || tokens <= 0 || rows % tokens != 0) {
+    return musaErrorInvalidValue;
+  }
+  const unsigned int warps_per_block = kThreads / 32;
+  const unsigned int blocks =
+      static_cast<unsigned int>((static_cast<unsigned int>(rows) + warps_per_block - 1) /
+                                warps_per_block);
+  causal_row_softmax_f32_kernel<<<blocks, kThreads, 0, stream>>>(
+      static_cast<float*>(data), rows, tokens);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_row_softmax_f32(void* data, int rows,
                                                    int cols,
                                                    musaStream_t stream) {
@@ -580,7 +1041,7 @@ extern "C" musaError_t apxinf_musa_layer_norm_bf16(
     const void* input, const void* weight, const void* bias, void* output,
     int rows, int cols, float eps, musaStream_t stream) {
   if (input == nullptr || weight == nullptr || bias == nullptr ||
-      output == nullptr || rows <= 0 || cols <= 0) {
+      output == nullptr || rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
     return musaErrorInvalidValue;
   }
   // `[512, 1152]` -- the vision tower's width -- is `32 * 4 * 9`, so one warp
@@ -607,14 +1068,202 @@ extern "C" musaError_t apxinf_musa_layer_norm_bf16(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_adaptive_layer_norm_bf16(
+    const void* input, const void* modulation, void* output, int rows, int cols,
+    float eps, musaStream_t stream) {
+  if (input == nullptr || modulation == nullptr || output == nullptr ||
+      rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  adaptive_layer_norm_bf16_kernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const __mt_bfloat16*>(modulation),
+      static_cast<__mt_bfloat16*>(output), rows, cols, eps);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_adaptive_layer_norm_bf16_e4m3_dual(
+    const void* input, const void* modulation, void* normalized,
+    void* quantized, int rows, int cols, float eps, float inverse_scale,
+    musaStream_t stream) {
+  if (input == nullptr || modulation == nullptr || normalized == nullptr ||
+      quantized == nullptr || rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  if (aligned_to(input, 8) && aligned_to(modulation, 8) &&
+      aligned_to(normalized, 8) && aligned_to(quantized, 8)) {
+    if (cols == 1024) {
+      adaptive_layer_norm_bf16_e4m3_dual_block_t_kernel<128, 2>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(modulation),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 2048) {
+      adaptive_layer_norm_bf16_e4m3_dual_block_t_kernel<128, 4>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(modulation),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+  }
+  adaptive_layer_norm_bf16_e4m3_dual_kernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const __mt_bfloat16*>(modulation),
+      static_cast<__mt_bfloat16*>(normalized), static_cast<uint8_t*>(quantized),
+      rows, cols, eps, inverse_scale);
+  return musaGetLastError();
+}
+
+// Static-E4M3 output for the LayerNorm. Only the barrier-free warp-per-row
+// form carries a fused store; any other width returns `musaErrorInvalidValue`
+// and the caller composes.
+extern "C" musaError_t apxinf_musa_layer_norm_bf16_e4m3(
+    const void* input, const void* weight, const void* bias, void* output,
+    int rows, int cols, float eps, float inverse_scale, musaStream_t stream) {
+  if (input == nullptr || weight == nullptr || bias == nullptr ||
+      output == nullptr || rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (cols == 32 * 4 * 9 && aligned_to(input, 8) && aligned_to(weight, 8) &&
+      aligned_to(bias, 8) && aligned_to(output, 8)) {
+    layer_norm_bf16_e4m3_block_kernel<<<rows, 96, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(input),
+        static_cast<const __mt_bfloat16*>(weight),
+        static_cast<const __mt_bfloat16*>(bias),
+        static_cast<uint8_t*>(output), cols, eps, inverse_scale);
+    return musaGetLastError();
+  }
+  if (aligned_to(input, 8) && aligned_to(weight, 8) && aligned_to(bias, 8) &&
+      aligned_to(output, 8)) {
+    if (cols == 1024) {
+      layer_norm_bf16_e4m3_block_t_kernel<128, 2><<<rows, 128, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(bias),
+          static_cast<uint8_t*>(output), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 1536) {
+      layer_norm_bf16_e4m3_block_t_kernel<128, 3><<<rows, 128, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(bias),
+          static_cast<uint8_t*>(output), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 2048) {
+      layer_norm_bf16_e4m3_block_t_kernel<128, 4><<<rows, 128, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(bias),
+          static_cast<uint8_t*>(output), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+  }
+  return musaErrorInvalidValue;
+}
+
+// Dual-output LayerNorm: BF16 normalized and static E4M3 in one pass. Serves
+// the widths the templated kernel covers; any other width returns
+// `musaErrorInvalidValue` and the caller composes.
+extern "C" musaError_t apxinf_musa_layer_norm_bf16_e4m3_dual(
+    const void* input, const void* weight, const void* bias, void* normalized,
+    void* quantized, int rows, int cols, float eps, float inverse_scale,
+    musaStream_t stream) {
+  if (input == nullptr || weight == nullptr || bias == nullptr ||
+      normalized == nullptr || quantized == nullptr || rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if (aligned_to(input, 8) && aligned_to(weight, 8) && aligned_to(bias, 8) &&
+      aligned_to(normalized, 8) && aligned_to(quantized, 8)) {
+    if (cols == 1024) {
+      layer_norm_bf16_e4m3_dual_block_t_kernel<128, 2>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(bias),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 1536) {
+      layer_norm_bf16_e4m3_dual_block_t_kernel<128, 3>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(bias),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 2048) {
+      layer_norm_bf16_e4m3_dual_block_t_kernel<128, 4>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(bias),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+  }
+  return musaErrorInvalidValue;
+}
+
 extern "C" musaError_t apxinf_musa_bias_residual_layer_norm_bf16(
     const void* projection, const void* projection_bias, const void* residual,
     const void* norm_weight, const void* norm_bias, void* hidden,
     void* normalized, int rows, int cols, float eps, musaStream_t stream) {
   if (projection == nullptr || residual == nullptr || norm_weight == nullptr ||
       norm_bias == nullptr || hidden == nullptr || normalized == nullptr ||
-      rows <= 0 || cols <= 0) {
+      rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
     return musaErrorInvalidValue;
+  }
+  if (cols == 1024 && aligned_to(projection, 8) && aligned_to(residual, 8) &&
+      aligned_to(norm_weight, 8) && aligned_to(norm_bias, 8) &&
+      aligned_to(hidden, 8) && aligned_to(normalized, 8) &&
+      (projection_bias == nullptr || aligned_to(projection_bias, 8))) {
+    constexpr int kWarpWarps = 8;
+    const dim3 grid((rows + kWarpWarps - 1) / kWarpWarps);
+    if (projection_bias != nullptr) {
+      bias_residual_layer_norm_bf16_warp_kernel<8, 4, kWarpWarps, true>
+          <<<grid, kWarpWarps * 32, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(norm_weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<__mt_bfloat16*>(normalized), rows, cols, eps);
+    } else {
+      bias_residual_layer_norm_bf16_warp_kernel<8, 4, kWarpWarps, false>
+          <<<grid, kWarpWarps * 32, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(norm_weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<__mt_bfloat16*>(normalized), rows, cols, eps);
+    }
+    return musaGetLastError();
+  }
+  if (cols == 1024) {
+    bias_residual_layer_norm_bf16_cached_1024_kernel
+        <<<rows, kThreads, 0, stream>>>(
+            static_cast<const __mt_bfloat16*>(projection),
+            static_cast<const __mt_bfloat16*>(projection_bias),
+            static_cast<const __mt_bfloat16*>(residual),
+            static_cast<const __mt_bfloat16*>(norm_weight),
+            static_cast<const __mt_bfloat16*>(norm_bias),
+            static_cast<__mt_bfloat16*>(hidden),
+            static_cast<__mt_bfloat16*>(normalized), rows, eps);
+    return musaGetLastError();
   }
   // Same `[512, 1152]` shape as `layer_norm`, with the projection bias the
   // vision tower passes folded into the register-cached sum. The bias is a
@@ -660,6 +1309,158 @@ extern "C" musaError_t apxinf_musa_bias_residual_layer_norm_bf16(
       static_cast<__mt_bfloat16*>(hidden),
       static_cast<__mt_bfloat16*>(normalized), rows, cols, eps);
   return musaGetLastError();
+}
+
+// Static-E4M3 output for the bias + residual + LayerNorm. Only the
+// barrier-free warp-per-row form carries a fused store; any other width
+// returns `musaErrorInvalidValue` and the caller composes.
+extern "C" musaError_t apxinf_musa_bias_residual_layer_norm_bf16_e4m3(
+    const void* projection, const void* projection_bias, const void* residual,
+    const void* norm_weight, const void* norm_bias, void* hidden,
+    void* normalized, int rows, int cols, float eps, float inverse_scale,
+    musaStream_t stream) {
+  if (projection == nullptr || residual == nullptr || norm_weight == nullptr ||
+      norm_bias == nullptr || hidden == nullptr || normalized == nullptr ||
+      rows <= 0 || cols <= 0) {
+    return musaErrorInvalidValue;
+  }
+  if ((cols == 1152 || cols == 1024) && aligned_to(projection, 8) &&
+      aligned_to(residual, 8) && aligned_to(norm_weight, 8) &&
+      aligned_to(norm_bias, 8) && aligned_to(hidden, 8) &&
+      aligned_to(normalized, 8) &&
+      (projection_bias == nullptr || aligned_to(projection_bias, 8))) {
+    const dim3 grid(rows);
+    const bool has_bias = projection_bias != nullptr;
+    if (cols == 1152) {
+      if (has_bias) {
+        bias_residual_layer_norm_bf16_e4m3_block_kernel<96, 3, true>
+            <<<grid, 96, 0, stream>>>(
+                static_cast<const __mt_bfloat16*>(projection),
+                static_cast<const __mt_bfloat16*>(projection_bias),
+                static_cast<const __mt_bfloat16*>(residual),
+                static_cast<const __mt_bfloat16*>(norm_weight),
+                static_cast<const __mt_bfloat16*>(norm_bias),
+                static_cast<__mt_bfloat16*>(hidden),
+                static_cast<uint8_t*>(normalized), cols, eps, inverse_scale);
+      } else {
+        bias_residual_layer_norm_bf16_e4m3_block_kernel<96, 3, false>
+            <<<grid, 96, 0, stream>>>(
+                static_cast<const __mt_bfloat16*>(projection),
+                static_cast<const __mt_bfloat16*>(projection_bias),
+                static_cast<const __mt_bfloat16*>(residual),
+                static_cast<const __mt_bfloat16*>(norm_weight),
+                static_cast<const __mt_bfloat16*>(norm_bias),
+                static_cast<__mt_bfloat16*>(hidden),
+                static_cast<uint8_t*>(normalized), cols, eps, inverse_scale);
+      }
+    } else {
+      // Vision width 1024: 256 threads x one 4-wide chunk per row; one block
+      // per row like the 1152 form. The eight-lane form (128 threads, 16-byte
+      // loads, 64-bit E4M3 store) halves the access count and is preferred
+      // when every operand is 16-byte aligned and the projection carries a
+      // bias; the four-lane form stays for the unaligned and bias-free cases.
+      if (has_bias && aligned_to(projection, 16) && aligned_to(residual, 16) &&
+          aligned_to(projection_bias, 16) && aligned_to(norm_weight, 16) &&
+          aligned_to(norm_bias, 16) && aligned_to(hidden, 16)) {
+        bias_residual_layer_norm_bf16_e4m3_block8_1024_kernel
+            <<<grid, 128, 0, stream>>>(
+                static_cast<const __mt_bfloat16*>(projection),
+                static_cast<const __mt_bfloat16*>(projection_bias),
+                static_cast<const __mt_bfloat16*>(residual),
+                static_cast<const __mt_bfloat16*>(norm_weight),
+                static_cast<const __mt_bfloat16*>(norm_bias),
+                static_cast<__mt_bfloat16*>(hidden),
+                static_cast<uint8_t*>(normalized), eps, inverse_scale);
+        return musaGetLastError();
+      }
+      if (has_bias) {
+        bias_residual_layer_norm_bf16_e4m3_block_kernel<256, 1, true>
+            <<<grid, 256, 0, stream>>>(
+                static_cast<const __mt_bfloat16*>(projection),
+                static_cast<const __mt_bfloat16*>(projection_bias),
+                static_cast<const __mt_bfloat16*>(residual),
+                static_cast<const __mt_bfloat16*>(norm_weight),
+                static_cast<const __mt_bfloat16*>(norm_bias),
+                static_cast<__mt_bfloat16*>(hidden),
+                static_cast<uint8_t*>(normalized), cols, eps, inverse_scale);
+      } else {
+        bias_residual_layer_norm_bf16_e4m3_block_kernel<256, 1, false>
+            <<<grid, 256, 0, stream>>>(
+                static_cast<const __mt_bfloat16*>(projection),
+                static_cast<const __mt_bfloat16*>(projection_bias),
+                static_cast<const __mt_bfloat16*>(residual),
+                static_cast<const __mt_bfloat16*>(norm_weight),
+                static_cast<const __mt_bfloat16*>(norm_bias),
+                static_cast<__mt_bfloat16*>(hidden),
+                static_cast<uint8_t*>(normalized), cols, eps, inverse_scale);
+      }
+    }
+    return musaGetLastError();
+  }
+  return musaErrorInvalidValue;
+}
+
+// Two-rounding sibling for the GR00T DiT widths: the projection bias is
+// rounded to BF16 before the residual add, both outputs are written, and the
+// normalized value is quantized in the same pass. Any other width returns
+// `musaErrorInvalidValue` and the caller composes.
+extern "C" musaError_t
+apxinf_musa_bias_then_residual_layer_norm_bf16_e4m3_dual(
+    const void* projection, const void* projection_bias, const void* residual,
+    const void* norm_weight, const void* norm_bias, void* hidden,
+    void* normalized, void* quantized, int rows, int cols, float eps,
+    float inverse_scale, musaStream_t stream) {
+  if (projection == nullptr || projection_bias == nullptr ||
+      residual == nullptr || norm_weight == nullptr || norm_bias == nullptr ||
+      hidden == nullptr || normalized == nullptr || quantized == nullptr ||
+      rows <= 0 || cols <= 0 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  if (aligned_to(projection, 8) && aligned_to(projection_bias, 8) &&
+      aligned_to(residual, 8) && aligned_to(norm_weight, 8) &&
+      aligned_to(norm_bias, 8) && aligned_to(hidden, 8) &&
+      aligned_to(normalized, 8) && aligned_to(quantized, 8)) {
+    if (cols == 1024) {
+      bias_then_residual_layer_norm_bf16_e4m3_dual_block_t_kernel<128, 2>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(norm_weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 1536) {
+      bias_then_residual_layer_norm_bf16_e4m3_dual_block_t_kernel<384, 1>
+          <<<rows, 384, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(norm_weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+    if (cols == 2048) {
+      bias_then_residual_layer_norm_bf16_e4m3_dual_block_t_kernel<128, 4>
+          <<<rows, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(projection),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(norm_weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden),
+              static_cast<__mt_bfloat16*>(normalized),
+              static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
+      return musaGetLastError();
+    }
+  }
+  return musaErrorInvalidValue;
 }
 
 // ── Rotary position embedding ────────────────────────────────────────────
@@ -728,6 +1529,164 @@ const float* rope_frequency(int half_dim, float theta, musaStream_t stream) {
 }
 }  // namespace
 
+extern "C" musaError_t apxinf_musa_vision_2d_rope_bf16(
+    const void* input, const uint32_t* positions, void* output, int tokens,
+    int heads, int head_dim, float theta, musaStream_t stream) {
+  if (input == nullptr || positions == nullptr || output == nullptr ||
+      tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 4 != 0 ||
+      theta <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  const int half_dim = head_dim / 2;
+  const dim3 grid(
+      static_cast<unsigned int>((half_dim + kThreads - 1) / kThreads),
+      static_cast<unsigned int>(heads), static_cast<unsigned int>(tokens));
+  vision_2d_rope_bf16_kernel<<<grid, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), positions,
+      static_cast<__mt_bfloat16*>(output), tokens, heads, head_dim, theta);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_build_vision_rotation_table_f32(
+    const uint32_t* positions, void* rotation_table, int tokens, int head_dim,
+    float theta, musaStream_t stream) {
+  if (positions == nullptr || rotation_table == nullptr || tokens <= 0 ||
+      head_dim <= 0 || head_dim % 4 != 0 || theta <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  const int64_t total = static_cast<int64_t>(tokens) * (head_dim / 2);
+  build_vision_rotation_table_f32_kernel<<<elementwise_grid(total), kThreads, 0,
+                                           stream>>>(
+      positions, static_cast<float*>(rotation_table), tokens, head_dim, theta);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t
+apxinf_musa_qkv_split_bias_vision_rope_precomputed_bf16(
+    const void* qkv, const void* bias, void* query, void* key, void* value,
+    const void* rotation_table, int tokens, int heads, int head_dim,
+    musaStream_t stream) {
+  if (qkv == nullptr || bias == nullptr || query == nullptr || key == nullptr ||
+      value == nullptr || rotation_table == nullptr || tokens <= 0 ||
+      heads <= 0 || head_dim <= 0 || head_dim % 8 != 0) {
+    return musaErrorInvalidValue;
+  }
+  if (heads == 16 && head_dim == 64) {
+    // Vision-tower specialization: 7.22 us/call against 19.45 us for the
+    // generic form on [512, 16, 64] (probe_vision_rope, 200 calls,
+    // flush-subtracted), byte-identical q/k/v.
+    const int64_t total = static_cast<int64_t>(tokens) * 16 * 4;
+    const int64_t needed = (total + kThreads - 1) / kThreads;
+    qkv_split_bias_vision_rope_precomputed_bf16_16x64_kernel<<<
+        static_cast<unsigned>(needed < 4096 ? needed : 4096), kThreads, 0,
+        stream>>>(
+        static_cast<const __mt_bfloat16*>(qkv),
+        static_cast<const __mt_bfloat16*>(bias),
+        static_cast<__mt_bfloat16*>(query), static_cast<__mt_bfloat16*>(key),
+        static_cast<__mt_bfloat16*>(value),
+        static_cast<const float*>(rotation_table), tokens);
+    return musaGetLastError();
+  }
+  const int64_t total =
+      static_cast<int64_t>(tokens) * heads * (head_dim / 8);
+  qkv_split_bias_vision_rope_precomputed_bf16_kernel<<<
+      elementwise_grid(total), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(qkv),
+      static_cast<const __mt_bfloat16*>(bias),
+      static_cast<__mt_bfloat16*>(query),
+      static_cast<__mt_bfloat16*>(key),
+      static_cast<__mt_bfloat16*>(value),
+      static_cast<const float*>(rotation_table), tokens, heads, head_dim);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_mrope_bf16(
+    const void* input, const uint32_t* positions, void* output, int tokens,
+    int heads, int head_dim, int section_t, int section_h, int section_w,
+    float theta, musaStream_t stream) {
+  if (input == nullptr || positions == nullptr || output == nullptr ||
+      tokens <= 0 || heads <= 0 || head_dim <= 0 || head_dim % 2 != 0 ||
+      section_t < 0 || section_h < 0 || section_w < 0 || theta <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  (void)section_t;  // temporal is the default axis for the remaining pairs.
+  const int half_dim = head_dim / 2;
+  const dim3 grid(
+      static_cast<unsigned int>((half_dim + kThreads - 1) / kThreads),
+      static_cast<unsigned int>(heads), static_cast<unsigned int>(tokens));
+  mrope_bf16_kernel<<<grid, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), positions,
+      static_cast<__mt_bfloat16*>(output), tokens, heads, head_dim, section_h,
+      section_w, theta);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_build_mrope_rotation_table_f32(
+    const uint32_t* positions, void* rotation_table, int tokens, int head_dim,
+    int section_t, int section_h, int section_w, float theta,
+    musaStream_t stream) {
+  if (positions == nullptr || rotation_table == nullptr || tokens <= 0 ||
+      head_dim <= 0 || head_dim % 2 != 0 || section_t < 0 || section_h < 0 ||
+      section_w < 0 || theta <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  (void)section_t;
+  const int64_t total = static_cast<int64_t>(tokens) * (head_dim / 2);
+  build_mrope_rotation_table_f32_kernel<<<elementwise_grid(total), kThreads, 0,
+                                          stream>>>(
+      positions, static_cast<float*>(rotation_table), tokens, head_dim,
+      section_h, section_w, theta);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_packed_qkv_rms_mrope(
+    const void* packed, const void* q_weight, const void* k_weight, const void* rotations,
+    void* q, void* k, void* v, int tokens, float eps, musaStream_t stream) {
+  // `tokens * 24` is the kernel's row index (16 Q + 8 K + 8 V heads); keep it
+  // inside `int`. The Rust wrapper further caps tokens at the rotation-table
+  // capacity (256), which is a caller contract, not an ABI one.
+  if (packed == nullptr || q_weight == nullptr || k_weight == nullptr ||
+      rotations == nullptr || q == nullptr || k == nullptr || v == nullptr ||
+      tokens <= 0 || tokens > INT_MAX / 24 || !(eps > 0.0f))
+    return musaErrorInvalidValue;
+  // Four warps per block, one warp per (token, head). The packed geometry
+  // has 16 Q heads, 8 K heads, and 8 V heads of width 128.
+  qk_rms_norm_mrope_precomputed_bf16_warp_kernel<true><<<tokens * 8, 128, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(packed), static_cast<const __mt_bfloat16*>(q_weight),
+      static_cast<__mt_bfloat16*>(q), nullptr, static_cast<const __mt_bfloat16*>(k_weight),
+      static_cast<__mt_bfloat16*>(k), static_cast<const float*>(rotations),
+      tokens, 16, 8, 128, eps, static_cast<__mt_bfloat16*>(v));
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_qk_rms_norm_mrope_precomputed_bf16(
+    const void* query, const void* query_weight, void* query_output,
+    const void* key, const void* key_weight, void* key_output,
+    const void* rotation_table, int tokens, int query_heads, int key_heads,
+    int head_dim, float eps, int block_threads, musaStream_t stream) {
+  if (query == nullptr || query_weight == nullptr || query_output == nullptr ||
+      key == nullptr || key_weight == nullptr || key_output == nullptr ||
+      rotation_table == nullptr || tokens <= 0 || query_heads <= 0 ||
+      key_heads <= 0 || head_dim != 128 || !(eps > 0.0f) ||
+      block_threads != 128) {
+    return musaErrorInvalidValue;
+  }
+  const int rows = tokens * (query_heads + key_heads);
+  const int warps = block_threads / 32;
+  qk_rms_norm_mrope_precomputed_bf16_warp_kernel<false><<<
+      dim3(static_cast<unsigned int>((rows + warps - 1) / warps)),
+      block_threads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(query),
+      static_cast<const __mt_bfloat16*>(query_weight),
+      static_cast<__mt_bfloat16*>(query_output),
+      static_cast<const __mt_bfloat16*>(key),
+      static_cast<const __mt_bfloat16*>(key_weight),
+      static_cast<__mt_bfloat16*>(key_output),
+      static_cast<const float*>(rotation_table), tokens, query_heads,
+      key_heads, head_dim, eps, nullptr);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_qkv_rope_bf16(
     const void* qkv, const void* bias, void* q, void* k, void* v, int tokens,
     int q_heads, int kv_heads, int head_dim, float theta, int position_offset,
@@ -793,6 +1752,78 @@ extern "C" musaError_t apxinf_musa_geglu_bf16(const void* gate_up, void* output,
   return musaGetLastError();
 }
 
+// Gated GELU writing the static-FP8 quantizer's E4M3 directly. Same launch
+// policy and the same arithmetic as `apxinf_musa_geglu_bf16`; the only
+// addition is the BF16 rounding before `quantize_e4m3_value`, which is what
+// makes the bytes match reading a materialized BF16 GeGLU.
+extern "C" musaError_t apxinf_musa_geglu_bf16_e4m3(
+    const void* gate_up, void* output, int rows, int inner, int pair_width,
+    float inverse_scale, musaStream_t stream) {
+  if (gate_up == nullptr || output == nullptr || rows <= 0 || inner <= 0 ||
+      pair_width < 0 ||
+      (pair_width > 0 &&
+       (pair_width % 4 != 0 || pair_width > inner || inner % pair_width != 0)) ||
+      !std::isfinite(inverse_scale) || inverse_scale <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  if (pair_width > 0) {
+    // Pair-interleaved layout: one CTA per pair window, so the hot loop needs
+    // no integer division (MUSA's 64-bit division is a software routine).
+    const int blocks = inner / pair_width;
+    const int threads = pair_width < 256 ? pair_width : 256;
+    if (reinterpret_cast<uintptr_t>(gate_up) % 8 == 0 &&
+        reinterpret_cast<uintptr_t>(output) % 8 == 0) {
+      geglu_bf16_e4m3_pairs_packed4_kernel<<<dim3(blocks, rows), threads, 0,
+                                             stream>>>(
+          static_cast<const __mt_bfloat16*>(gate_up),
+          static_cast<uint8_t*>(output), rows, inner, pair_width,
+          inverse_scale);
+    } else {
+      geglu_bf16_e4m3_pairs_kernel<<<dim3(blocks, rows), threads, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(gate_up),
+          static_cast<uint8_t*>(output), rows, inner, pair_width,
+          inverse_scale);
+    }
+    return musaGetLastError();
+  }
+  if (inner % 8 == 0 &&
+      reinterpret_cast<uintptr_t>(gate_up) % 16 == 0 &&
+      reinterpret_cast<uintptr_t>(output) % 8 == 0) {
+    constexpr int kGegluThreads = 512;
+    constexpr int64_t kGegluTargetBlocks = 4096;
+    const int64_t groups = inner / 8;
+    const int64_t widest = (groups + kGegluThreads - 1) / kGegluThreads;
+    int64_t chunks = (kGegluTargetBlocks + rows - 1) / rows;
+    if (chunks > widest) chunks = widest;
+    if (chunks < 1) chunks = 1;
+    geglu_bf16_e4m3_packed8_kernel<<<dim3(static_cast<unsigned>(chunks),
+                                          static_cast<unsigned>(rows)),
+                                     kGegluThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(gate_up),
+        static_cast<uint8_t*>(output), rows, inner, inverse_scale);
+  } else if (inner % 4 == 0 &&
+      reinterpret_cast<uintptr_t>(gate_up) % 8 == 0 &&
+      reinterpret_cast<uintptr_t>(output) % 8 == 0) {
+    constexpr int kGegluThreads = 512;
+    constexpr int64_t kGegluTargetBlocks = 4096;
+    const int64_t groups = inner / 4;
+    const int64_t widest = (groups + kGegluThreads - 1) / kGegluThreads;
+    int64_t chunks = (kGegluTargetBlocks + rows - 1) / rows;
+    if (chunks > widest) chunks = widest;
+    if (chunks < 1) chunks = 1;
+    geglu_bf16_e4m3_packed4_kernel<<<dim3(static_cast<unsigned>(chunks),
+                                          static_cast<unsigned>(rows)),
+                                     kGegluThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(gate_up),
+        static_cast<uint8_t*>(output), rows, inner, inverse_scale);
+  } else {
+    geglu_bf16_e4m3_kernel<<<row_grid(rows, inner), kThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(gate_up),
+        static_cast<uint8_t*>(output), rows, inner, inverse_scale);
+  }
+  return musaGetLastError();
+}
+
 // ── Raw RGB preprocessing ────────────────────────────────────────────────
 
 // `count` below is the input byte count *and* the output element count --
@@ -853,7 +1884,7 @@ extern "C" musaError_t apxinf_musa_quantize_rows_bf16_int8(
     const void* input, void* output, void* scales, int rows, int cols,
     const void* inv_c, musaStream_t stream) {
   if (input == nullptr || output == nullptr || scales == nullptr || rows <= 0 ||
-      cols <= 0) {
+      cols <= 0 || !aligned_to(scales, 2)) {
     return musaErrorInvalidValue;
   }
   const auto* source = static_cast<const __mt_bfloat16*>(input);
@@ -905,8 +1936,9 @@ extern "C" musaError_t apxinf_musa_geglu_quantize_rows_bf16_int8(
     const void* input, void* output, void* scales, int rows, int cols,
     const void* inv_c, musaStream_t stream) {
   if (input == nullptr || output == nullptr || scales == nullptr || rows <= 0 ||
-      cols <= 0 || cols % 8 != 0 || cols > 16384 || !aligned_to(input, 16) ||
-      !aligned_to(output, 8) || (inv_c != nullptr && !aligned_to(inv_c, 16))) {
+      cols <= 0 || cols % 8 != 0 || cols > 16384 || !aligned_to(scales, 2) ||
+      !aligned_to(input, 16) || !aligned_to(output, 8) ||
+      (inv_c != nullptr && !aligned_to(inv_c, 16))) {
     return musaErrorInvalidValue;
   }
   const auto* source = static_cast<const __mt_bfloat16*>(input);
@@ -922,5 +1954,197 @@ extern "C" musaError_t apxinf_musa_geglu_quantize_rows_bf16_int8(
     geglu_quantize_rows_bf16_int8_lanes_kernel<2><<<rows, 1024, 0, stream>>>(
         source, destination, row_scales, rows, cols, factors);
   }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_bias_gelu_quantize_rows_bf16_int8(
+    const void* input, const void* bias, void* output, void* scales,
+    int rows, int cols, const void* inv_c, musaStream_t stream) {
+  // Measured 4352-column specialization; the Rust facade keeps other widths
+  // and unaligned views on bias/GELU followed by the ordinary row quantizer.
+  if (!input || !output || !scales || rows <= 0 || cols != 4352 ||
+      !aligned_to(scales, 2) || !aligned_to(input, 16) ||
+      !aligned_to(output, 8) || (bias && !aligned_to(bias, 16)) ||
+      (inv_c && !aligned_to(inv_c, 16)))
+    return musaErrorInvalidValue;
+  const auto* source = static_cast<const __mt_bfloat16*>(input);
+  const auto* bias_values = static_cast<const __mt_bfloat16*>(bias);
+  auto* destination = static_cast<int8_t*>(output);
+  auto* row_scales = static_cast<__half*>(scales);
+  const auto* factors = static_cast<const float*>(inv_c);
+  // Five hardware warps keep one eight-value lane per thread. This avoids
+  // the register arrays of the 256/512-thread variants on MP22.
+  if (bias) {
+    bias_gelu_quantize_rows_bf16_int8_lanes_kernel<1, true>
+        <<<rows, 640, 0, stream>>>(source, bias_values, destination, row_scales,
+                                 rows, cols, factors);
+  } else {
+    bias_gelu_quantize_rows_bf16_int8_lanes_kernel<1, false>
+        <<<rows, 640, 0, stream>>>(source, bias_values, destination, row_scales,
+                                 rows, cols, factors);
+  }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_ada_rms_quantize_bf16_int8(
+    const void* input, const void* residual, const void* gate_style,
+    const void* norm_style, void* hidden, void* output, void* scales,
+    int rows, int cols, float eps, const void* inv_c, musaStream_t stream) {
+  if (!input || !norm_style || !output || !scales || rows <= 0 || cols != 1024 ||
+      !aligned_to(scales, 2) || !aligned_to(input, 8) ||
+      !aligned_to(norm_style, 8) || !aligned_to(output, 4) ||
+      (inv_c && !aligned_to(inv_c, 16)) ||
+      (residual && (!gate_style || !hidden || !aligned_to(residual, 8) ||
+                    !aligned_to(gate_style, 8) || !aligned_to(hidden, 8))))
+    return musaErrorInvalidValue;
+  if (residual) {
+    ada_rms_quantize_bf16_int8_kernel<true><<<rows, 256, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(residual),
+        static_cast<const __mt_bfloat16*>(gate_style), static_cast<const __mt_bfloat16*>(norm_style),
+        static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+        static_cast<__half*>(scales), rows, cols, eps, static_cast<const float*>(inv_c));
+  } else {
+    ada_rms_quantize_bf16_int8_kernel<false><<<rows, 256, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(input), nullptr, nullptr,
+        static_cast<const __mt_bfloat16*>(norm_style), nullptr, static_cast<int8_t*>(output),
+        static_cast<__half*>(scales), rows, cols, eps, static_cast<const float*>(inv_c));
+  }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_norm_quantize_bf16_int8(
+    const void* input, const void* residual, const void* projection_bias,
+    const void* weight, const void* norm_bias, void* hidden, void* output,
+    void* scales, int rows, int cols, float eps, const void* inv_c,
+    musaStream_t stream) {
+  const bool layer = norm_bias != nullptr;
+  const int alignment = layer ? 8 : 16;
+  if (!input || !weight || !output || !scales || rows <= 0 ||
+      cols != (layer ? 1152 : 2048) || !aligned_to(input, alignment) ||
+      !aligned_to(weight, alignment) || !aligned_to(output, 8) ||
+      !aligned_to(scales, 2) ||
+      (norm_bias && !aligned_to(norm_bias, alignment)) ||
+      (inv_c && !aligned_to(inv_c, 16)) ||
+      (projection_bias &&
+       (!residual || !aligned_to(projection_bias, alignment))) ||
+      (residual && (!hidden || !aligned_to(residual, alignment) ||
+                    !aligned_to(hidden, alignment))))
+    return musaErrorInvalidValue;
+  if (!residual) {
+    if (layer)
+      layer_quantize_bf16_int8_kernel<4, false, false>
+          <<<(rows + 3) / 4, 128, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+              static_cast<__half*>(scales), rows, cols, eps,
+              static_cast<const float*>(inv_c));
+    else
+      rms_quantize_bf16_int8_kernel<false, false><<<rows, 256, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(residual),
+          static_cast<const __mt_bfloat16*>(projection_bias),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(norm_bias),
+          static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+          static_cast<__half*>(scales), rows, cols, eps,
+          static_cast<const float*>(inv_c));
+  } else if (!projection_bias) {
+    if (layer)
+      layer_quantize_bf16_int8_kernel<8, true, false>
+          <<<(rows + 7) / 8, 256, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+              static_cast<__half*>(scales), rows, cols, eps,
+              static_cast<const float*>(inv_c));
+    else
+      rms_quantize_bf16_int8_kernel<true, false><<<rows, 256, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(residual),
+          static_cast<const __mt_bfloat16*>(projection_bias),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(norm_bias),
+          static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+          static_cast<__half*>(scales), rows, cols, eps,
+          static_cast<const float*>(inv_c));
+  } else {
+    if (layer)
+      layer_quantize_bf16_int8_kernel<8, true, true>
+          <<<(rows + 7) / 8, 256, 0, stream>>>(
+              static_cast<const __mt_bfloat16*>(input),
+              static_cast<const __mt_bfloat16*>(residual),
+              static_cast<const __mt_bfloat16*>(projection_bias),
+              static_cast<const __mt_bfloat16*>(weight),
+              static_cast<const __mt_bfloat16*>(norm_bias),
+              static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+              static_cast<__half*>(scales), rows, cols, eps,
+              static_cast<const float*>(inv_c));
+    else
+      rms_quantize_bf16_int8_kernel<true, true><<<rows, 256, 0, stream>>>(
+          static_cast<const __mt_bfloat16*>(input),
+          static_cast<const __mt_bfloat16*>(residual),
+          static_cast<const __mt_bfloat16*>(projection_bias),
+          static_cast<const __mt_bfloat16*>(weight),
+          static_cast<const __mt_bfloat16*>(norm_bias),
+          static_cast<__mt_bfloat16*>(hidden), static_cast<int8_t*>(output),
+          static_cast<__half*>(scales), rows, cols, eps,
+          static_cast<const float*>(inv_c));
+  }
+  return musaGetLastError();
+}
+
+// ── Static FP8 (E4M3) quantization ───────────────────────────────────────
+
+// Quantize a F16 or BF16 element run with one fixed per-tensor scale.
+//
+// `inverse_scale` is `1 / scale`, supplied by the caller as a host f32. The
+// kernels are grid-stride, so the same ABI serves the patch matrices and the
+// 16k-wide language activations. The finite-value bytes match the host e4m3fn
+// encoder; NaN is clamped to -448 (`0xfe`) by the kernel's clamp order, as
+// documented in `kernels/custom/quantization.cuh`.
+extern "C" musaError_t apxinf_musa_quantize_bf16_e4m3(
+    const void* input, void* output, int64_t count, float inverse_scale,
+    musaStream_t stream) {
+  if (input == nullptr || output == nullptr || count <= 0 ||
+      !std::isfinite(inverse_scale) || inverse_scale <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  // Eight elements per thread when the buffers allow it: one 16-byte load and
+  // one 8-byte store instead of eight 2-byte loads and eight 1-byte stores.
+  // The arithmetic is `quantize_e4m3_value` either way, so the bytes match.
+  const bool vec8 = count % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(input) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(output) % 8 == 0;
+  if (vec8) {
+    const int64_t groups = count / 8;
+    quantize_bf16_e4m3_vec8_kernel<<<elementwise_grid(groups), kThreads, 0,
+                                     stream>>>(
+        static_cast<const uint4*>(input), static_cast<uint2*>(output), groups,
+        inverse_scale);
+  } else {
+    quantize_bf16_e4m3_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+        static_cast<const __mt_bfloat16*>(input), static_cast<uint8_t*>(output),
+        count, inverse_scale);
+  }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_quantize_f16_e4m3(
+    const void* input, void* output, int64_t count, float inverse_scale,
+    musaStream_t stream) {
+  if (input == nullptr || output == nullptr || count <= 0 ||
+      !std::isfinite(inverse_scale) || inverse_scale <= 0.0f) {
+    return musaErrorInvalidValue;
+  }
+  quantize_f16_e4m3_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __half*>(input), static_cast<uint8_t*>(output), count,
+      inverse_scale);
   return musaGetLastError();
 }

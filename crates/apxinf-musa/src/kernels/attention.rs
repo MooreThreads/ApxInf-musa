@@ -1,25 +1,27 @@
 //! Attention operator contracts.
 
+pub(crate) mod mp31;
+
 #[cfg(apxinf_musa_available)]
 use std::ffi::c_void;
 
 use apxinf_core::{DType, Error, Result, Tensor};
 
 use super::contracts::{
-    bf16_tensor, f32_tensor, require_dtype_on, require_optional_vector_bf16,
-    require_output_tensor,
+    bf16_tensor, e4m3_tensor, f32_tensor, require_dtype_on, require_optional_vector_bf16,
+    require_output_dtype_tensor, require_output_tensor,
 };
 #[cfg(apxinf_musa_available)]
-use super::contracts::{checked_i32, optional_tensor_ptr, tensor_ptr};
+use super::contracts::{checked_i32, checked_i64, optional_tensor_ptr, tensor_ptr};
 use crate::context::MusaContext;
 #[cfg(apxinf_musa_available)]
 use crate::ffi;
 #[cfg(apxinf_musa_available)]
 use crate::ffi::mubin::{check_fa_d256, AsmFaVariant};
-#[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
-use crate::ffi::mutlass_fa::MutlassFaVariant;
 #[cfg(apxinf_musa_available)]
 use crate::ffi::mublas::check_mublas;
+#[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
+use crate::ffi::mutlass_fa::MutlassFaVariant;
 #[cfg(apxinf_musa_available)]
 use crate::kernels::check_native;
 #[cfg(not(apxinf_musa_available))]
@@ -86,6 +88,14 @@ fn require_3d_bf16(
         )));
     }
     Ok((*tokens, *heads, *head_dim))
+}
+
+/// [`require_3d_bf16`] as a predicate, for the `try_*` dispatch walkers that
+/// fall through to another provider instead of failing.
+fn is_3d_bf16_on(ctx: &MusaContext, tensor: &Tensor) -> bool {
+    tensor.shape().dims().len() == 3
+        && tensor.dtype() == DType::BF16
+        && tensor.device() == apxinf_core::Device::Musa(ctx.device_id())
 }
 
 /// The head geometry the MP22 D256 assembly is built for.
@@ -164,6 +174,23 @@ fn note_general_fallback(tokens: usize, capacity: usize) {
              general D256 assembly. The packed decode kernels are built for \
              {PACKED_DECODE_TOKENS} rows and are 2.3x faster on this shape; see \
              crates/apxinf-musa/kernels/asm/README.md."
+        );
+    });
+}
+
+/// Note, once, that a general flash-attention launch failed and the call is
+/// falling back to the general GEMM path.
+///
+/// The fallback is correct and slower. The first failure is logged so a
+/// profile can attribute the slowdown; the error itself is retained at the
+/// call site and included if the fallback also fails.
+#[cfg(apxinf_musa_available)]
+fn note_flash_fallback(operation: &str, error: &Error) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "[apxinf] MUSA {operation}: general flash attention failed ({error}); \
+             falling back to the GEMM path."
         );
     });
 }
@@ -277,6 +304,89 @@ pub fn mqa_bf16_into_with(
     key_tokens: usize,
     tactic: TacticDispatch,
 ) -> Result<()> {
+    mqa_bf16_into_with_workspace(ctx, q, k, v, output, key_tokens, tactic, usize::MAX)
+}
+
+pub(crate) fn mqa_bf16_into_with_workspace(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    output: &mut Tensor,
+    key_tokens: usize,
+    tactic: TacticDispatch,
+    workspace_limit: usize,
+) -> Result<()> {
+    mqa_into_with_workspace(
+        ctx,
+        q,
+        k,
+        v,
+        output,
+        key_tokens,
+        None,
+        tactic,
+        workspace_limit,
+    )
+}
+
+/// [`mqa_bf16_into_with_workspace`] for the static-FP8 path: the merged decode
+/// row is stored as E4M3 through the following projection's own input
+/// quantizer, so that projection reads it as FP8 instead of re-quantizing a
+/// BF16 copy. Byte-identical to the composed pair. Geometries the MP31 native
+/// route does not cover fall back to a BF16 MQA plus the fixed-scale quantizer
+/// when the caller allows a fallback; `RequireExact` keeps the native-route
+/// error.
+pub(crate) fn mqa_fp8_into_with_workspace(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    output: &mut Tensor,
+    key_tokens: usize,
+    inverse_output_scale: f32,
+    tactic: TacticDispatch,
+    workspace_limit: usize,
+) -> Result<()> {
+    mqa_into_with_workspace(
+        ctx,
+        q,
+        k,
+        v,
+        output,
+        key_tokens,
+        Some(inverse_output_scale),
+        tactic,
+        workspace_limit,
+    )
+}
+
+/// Refuse an E4M3 output when the caller requires the MP31 native route.
+///
+/// The BF16 substitute is byte-identical on the fallback contract, but
+/// `RequireExact` promises the measured MP31 route and must not silently take
+/// a different kernel. `AllowFallback` accepts it; production PI0.5 uses that.
+fn require_fp8_native_route(tactic: TacticDispatch) -> Result<()> {
+    if tactic.requires_exact() {
+        return Err(Error::Other(
+            "MUSA mqa writes an E4M3 output only on the MP31 native route".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mqa_into_with_workspace(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    output: &mut Tensor,
+    key_tokens: usize,
+    quantized: Option<f32>,
+    tactic: TacticDispatch,
+    workspace_limit: usize,
+) -> Result<()> {
     let (tokens, heads, head_dim) = require_3d_bf16(ctx, q, "mqa", "q")?;
     if (heads, head_dim) != (ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM) {
         return Err(Error::Other(format!(
@@ -317,14 +427,71 @@ pub fn mqa_bf16_into_with(
             "MUSA mqa needs 0 < key_tokens <= {available}, got {key_tokens}"
         )));
     }
-    require_output_tensor(ctx, output, &[tokens, heads, head_dim], "mqa", "out")?;
+    match quantized {
+        Some(inverse_scale) => {
+            if !inverse_scale.is_finite() || inverse_scale <= 0.0 {
+                return Err(Error::Other(
+                    "MUSA mqa needs a finite positive output quantizer".into(),
+                ));
+            }
+            require_output_dtype_tensor(
+                ctx,
+                output,
+                &[tokens, heads, head_dim],
+                DType::F8E4M3,
+                "mqa",
+                "out",
+            )?;
+        }
+        None => require_output_tensor(ctx, output, &[tokens, heads, head_dim], "mqa", "out")?,
+    }
     crate::workspace::note_shape(crate::workspace::OperationShape::Attention {
         queries: tokens,
         keys: key_tokens,
         heads,
         head_dim,
     })?;
-    launch_mqa(ctx, q, k, v, output, tokens, available, key_tokens, tactic)
+    #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
+    if mp31::try_launch(
+        ctx,
+        q,
+        k,
+        v,
+        output,
+        [tokens, heads, head_dim, available, key_tokens],
+        workspace_limit,
+        quantized.unwrap_or(0.0),
+    )? {
+        return Ok(());
+    }
+    let Some(inverse_scale) = quantized else {
+        return launch_mqa(ctx, q, k, v, output, tokens, available, key_tokens, tactic);
+    };
+    require_fp8_native_route(tactic)?;
+    let bytes = super::contracts::checked_bytes(
+        DType::BF16,
+        &[tokens, heads, head_dim],
+        "MUSA mqa fallback",
+    )?;
+    if bytes > workspace_limit {
+        return Err(Error::Other(format!(
+            "MUSA mqa fallback needs {bytes} bytes of its own workspace, above the caller's \
+             workspace_limit {workspace_limit}"
+        )));
+    }
+    let mut bf16_output = bf16_tensor(ctx, &[tokens, heads, head_dim])?;
+    launch_mqa(
+        ctx,
+        q,
+        k,
+        v,
+        &bf16_output,
+        tokens,
+        available,
+        key_tokens,
+        tactic,
+    )?;
+    super::quantization::quantize_fixed_e4m3_inverse(ctx, &bf16_output, output, inverse_scale)
 }
 
 /// The launch, split by whether this build has a MUSA toolkit.
@@ -348,7 +515,7 @@ fn launch_mqa(
         D256Route::Assembly => {}
         D256Route::Mutlass => {
             require_mutlass_decode(tokens, capacity, tactic)?;
-            return launch_mqa_mutlass(ctx, q, k, v, output, tokens, key_tokens);
+            return launch_mqa_mutlass(ctx, q, k, v, output, tokens, key_tokens, tactic);
         }
         D256Route::Unsupported => {
             return Err(Error::Other(format!(
@@ -432,29 +599,36 @@ fn d256_route() -> D256Route {
 /// The mp_31 instantiation to run for `tokens` query rows, or `None` when this
 /// build has no tile for that length.
 ///
-/// Mirrors `mate/jit/attention/fmha/fmha_utils.py::_get_fwd_kernel_config` for
-/// bf16 at head dimension 256 with `head_ratio` 8, which packs GQA up to 256
-/// query rows, buckets the packed row count onto a tile of
-/// 16/32/64/128/192/256, and caps the tile at 192. Three query lengths come out
-/// of that rule, not two:
+/// MATE's rule (`mate/jit/attention/fmha/fmha_utils.py::_get_fwd_kernel_config`,
+/// bf16 at head dimension 256 with `head_ratio` 8) packs GQA up to 256 query
+/// rows, buckets the packed row count onto a tile of 16/32/64/128/192/256, and
+/// caps the tile at 192. This port applies that rule with two overrides:
 ///
-/// * 9..=16 rows -- `rows * 8` lands in the 128 bucket, so MATE chooses the
-///   packed tile 128. Frozen, and returned here.
-/// * 17 rows and up -- the packed count lands in the 192 bucket. Frozen, but
-///   this build freezes only the *unpacked* tile 192, so these lengths run that
-///   instantiation in place of the one MATE would have chosen. The substitution
-///   is licensed by `mutlass_tile_choice_does_not_move_the_bits`, which runs
-///   both on the same input and requires bit-identical output; 257 and up is
-///   MATE's own choice of unpacked 192.
+/// * 9..=16 rows -- MATE chooses the packed tile 128. This build uses the
+///   unpacked tile 16 (one block per head instead of one CTA for all eight).
+/// * 17 rows and up -- the packed count lands in the 192 bucket. This build
+///   freezes only the *unpacked* tile 192, so these lengths run that
+///   instantiation in place of the one MATE would have chosen; 257 and up is
+///   MATE's own choice.
 /// * 0..=8 rows -- `rows * 8` buckets below 128, where MATE's rule has no
 ///   answer this build has frozen. Those lengths get the named error rather
 ///   than a neighbouring tile.
 ///
+/// The 9-16 and 17-256 substitutions are licensed by
+/// `mutlass_tile_choice_does_not_move_the_bits`, which runs the variants on the
+/// same input and requires bit-identical output.
+///
 /// PI0.5 reaches only the first two: its query lengths are 10 and 522.
+///
+/// `RequireExact` keeps MATE's packed tile for 9..=16 rows: the unpacked
+/// default is a fallback, not the measured route.
 #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
-fn mp31_fa_variant(tokens: usize) -> Option<MutlassFaVariant> {
+fn mp31_fa_variant(tokens: usize, tactic: TacticDispatch) -> Option<MutlassFaVariant> {
     match tokens {
         0..=8 => None,
+        9..=16 if !tactic.requires_exact() => {
+            Some(MutlassFaVariant::UnpackedDecodeTile16)
+        }
         9..=16 => Some(MutlassFaVariant::PackedDecodeTile128),
         _ => Some(MutlassFaVariant::GeneralTile192),
     }
@@ -475,8 +649,9 @@ fn launch_mqa_mutlass(
     output: &Tensor,
     tokens: usize,
     key_tokens: usize,
+    tactic: TacticDispatch,
 ) -> Result<()> {
-    let Some(variant) = mp31_fa_variant(tokens) else {
+    let Some(variant) = mp31_fa_variant(tokens, tactic) else {
         return Err(Error::Other(format!(
             "MUSA attention::mqa_bf16 has no {} kernel for {tokens} query rows: \
              the vendored FMHA is frozen at MATE's tile 128 (9..=16 rows) and tile 192 (17 rows \
@@ -525,6 +700,7 @@ fn launch_mqa_mutlass(
     _output: &Tensor,
     _tokens: usize,
     _key_tokens: usize,
+    _tactic: TacticDispatch,
 ) -> Result<()> {
     Err(Error::Other(format!(
         "MUSA attention::mqa_bf16 has no {} kernel in this build: the vendored \
@@ -1034,9 +1210,8 @@ fn launch_split(
 
 // ── FP16 attention (not ported) ──────────────────────────────────────────
 //
-// The FP16 paths serve the `int8_dynamic` and `fp8_static` variants, which are
-// outside this port's scope. Signatures mirror
-// `apxinf-cuda/src/kernels/attention.rs`; `mqa_cached_f16` in particular is a
+// Signatures mirror `apxinf-cuda/src/kernels/attention.rs`; `mqa_cached_f16` in
+// particular is a
 // pure mublas path on the CUDA side (no kernel launch), so a port should not
 // assume it needs a kernel.
 
@@ -1110,6 +1285,1075 @@ pub fn mqa_f16_e4m3_522(
     Err(not_ported("attention::mqa_f16_e4m3_522"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bf16SdpaMode {
+    Direct,
+    Split,
+    Legacy,
+}
+
+fn bf16_sdpa_mode() -> Bf16SdpaMode {
+    use std::sync::OnceLock;
+    static MODE: OnceLock<Bf16SdpaMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("APXINF_MUSA_BF16_SDPA_MODE")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("legacy" | "fallback" | "0" | "false" | "off") => Bf16SdpaMode::Legacy,
+            Some("split") => Bf16SdpaMode::Split,
+            _ => Bf16SdpaMode::Direct,
+        }
+    })
+}
+
+fn general_noncausal_flash_shape(
+    query_tokens: usize,
+    key_tokens: usize,
+    heads: usize,
+    head_dim: usize,
+) -> bool {
+    (query_tokens == 41
+        && heads == 32
+        && head_dim == 48
+        && ((1..=64).contains(&key_tokens) || key_tokens == 128))
+        || (query_tokens, key_tokens, heads, head_dim) == (256, 256, 16, 64)
+        || (query_tokens == key_tokens
+            && (129..=256).contains(&query_tokens)
+            && heads == 32
+            && head_dim == 64)
+}
+
+fn general_causal_gqa_flash_shape(
+    tokens: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> bool {
+    (129..=256).contains(&tokens) && query_heads == 16 && kv_heads == 8 && head_dim == 128
+}
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_general_flash_bf16(
+    ctx: &MusaContext,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    batch: usize,
+    query_heads: usize,
+    kv_heads: usize,
+    query_tokens: usize,
+    key_tokens: usize,
+    head_dim: usize,
+    causal: bool,
+    output: &Tensor,
+) -> Result<()> {
+    // SAFETY: callers validate contiguous BF16 Q/K/V shapes on this context;
+    // `output` matches muDNN's `[B,Tq,Hq,D]` physical layout.
+    let status = unsafe {
+        ffi::custom::apxinf_musa_mudnn_general_flash_bf16(
+            tensor_ptr(query)?,
+            tensor_ptr(key)?,
+            tensor_ptr(value)?,
+            tensor_ptr(output)?,
+            checked_i32("general flash", "batch", batch)?,
+            checked_i32("general flash", "query_heads", query_heads)?,
+            checked_i32("general flash", "kv_heads", kv_heads)?,
+            checked_i32("general flash", "query_tokens", query_tokens)?,
+            checked_i32("general flash", "key_tokens", key_tokens)?,
+            checked_i32("general flash", "head_dim", head_dim)?,
+            causal,
+            ctx.stream().handle(),
+        )
+    };
+    ffi::custom::check_mudnn(status, || {
+        format!(
+            "muDNN general flash B={batch} Hq={query_heads} Hkv={kv_heads} \
+             Tq={query_tokens} Tk={key_tokens} D={head_dim} causal={causal}"
+        )
+    })
+    .map_err(crate::error::musa_error)?;
+    Ok(())
+}
+
+#[cfg(apxinf_musa_available)]
+fn launch_packed_qkv_flash_bf16(
+    ctx: &MusaContext,
+    qkv: &Tensor,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    output: &Tensor,
+) -> Result<()> {
+    // SAFETY: `qkv` is contiguous `[T,3,H,D]` BF16 and remains alive through
+    // the asynchronous launch; the output is contiguous `[T,H,D]` BF16.
+    let status = unsafe {
+        ffi::custom::apxinf_musa_mudnn_packed_qkv_flash_bf16(
+            tensor_ptr(qkv)?,
+            tensor_ptr(output)?,
+            1,
+            checked_i32("packed-QKV flash", "heads", heads)?,
+            checked_i32("packed-QKV flash", "tokens", tokens)?,
+            checked_i32("packed-QKV flash", "head_dim", head_dim)?,
+            ctx.stream().handle(),
+        )
+    };
+    ffi::custom::check_mudnn(status, || {
+        format!("muDNN packed-QKV flash T={tokens} H={heads} D={head_dim}")
+    })
+    .map_err(crate::error::musa_error)?;
+    Ok(())
+}
+
+fn batched_equal_flash_shape(batch: usize, tokens: usize, heads: usize, head_dim: usize) -> bool {
+    batch == 2 && tokens == 256 && heads == 16 && head_dim == 64
+}
+
+pub fn try_noncausal_batched_equal(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    batch: usize,
+    tokens: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Result<Option<Tensor>> {
+    if !batched_equal_flash_shape(batch, tokens, n_heads, head_dim)
+        || bf16_sdpa_mode() == Bf16SdpaMode::Legacy
+    {
+        return Ok(None);
+    }
+    let expected = (batch * tokens, n_heads, head_dim);
+    if require_3d_bf16(ctx, q, "batched noncausal", "q")? != expected
+        || require_3d_bf16(ctx, k, "batched noncausal", "k")? != expected
+        || require_3d_bf16(ctx, v, "batched noncausal", "v")? != expected
+    {
+        return Err(Error::Other(
+            "MUSA batched noncausal attention shape mismatch".into(),
+        ));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        let output = bf16_tensor(ctx, &[batch * tokens, n_heads * head_dim])?;
+        match launch_general_flash_bf16(
+            ctx, q, k, v, batch, n_heads, n_heads, tokens, tokens, head_dim, false, &output,
+        ) {
+            Ok(()) => Ok(Some(output)),
+            Err(error) => {
+                note_flash_fallback("batched noncausal", &error);
+                Ok(None)
+            }
+        }
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        Ok(None)
+    }
+}
+
+/// Route GR00T's DiT attention to the vendored MATE D48 kernel with an E4M3
+/// output, folding the output projection's activation scale into the epilogue.
+///
+/// Returns `Ok(None)` for every build, shape, dtype, or precision the kernel
+/// does not own, so the caller keeps the muDNN SDPA path. `activation_scale` is
+/// the o-projection's input scale; the kernel receives `1/activation_scale`
+/// and its E4M3 output is byte-compatible with the separate quantize path.
+pub fn try_gr00t_dit_e4m3(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    activation_scale: f32,
+) -> Result<Option<Tensor>> {
+    #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
+    {
+        if heads != 32
+            || head_dim != 48
+            || !(activation_scale.is_finite() && activation_scale > 0.0)
+        {
+            return Ok(None);
+        }
+        if !is_3d_bf16_on(ctx, q) || !is_3d_bf16_on(ctx, k) || !is_3d_bf16_on(ctx, v) {
+            return Ok(None);
+        }
+        let (query_tokens, q_heads, q_dim) = require_3d_bf16(ctx, q, "gr00t dit", "q")?;
+        let (key_tokens, k_heads, k_dim) = require_3d_bf16(ctx, k, "gr00t dit", "k")?;
+        let (value_tokens, v_heads, v_dim) = require_3d_bf16(ctx, v, "gr00t dit", "v")?;
+        if query_tokens != 41
+            || q_heads != 32
+            || q_dim != 48
+            || k_heads != 32
+            || k_dim != 48
+            || v_heads != 32
+            || v_dim != 48
+            || value_tokens != key_tokens
+            || !matches!(key_tokens, 17 | 41 | 128)
+        {
+            return Ok(None);
+        }
+        let output = e4m3_tensor(ctx, &[query_tokens, q_heads, q_dim])?;
+        let status = unsafe {
+            crate::ffi::mutlass_fa::apxinf_musa_mutlass_fa_gr00t_d48_e4m3(
+                tensor_ptr(q)?,
+                tensor_ptr(k)?,
+                tensor_ptr(v)?,
+                tensor_ptr(&output)?,
+                checked_i32("gr00t dit", "query tokens", query_tokens)?,
+                checked_i32("gr00t dit", "key tokens", key_tokens)?,
+                1.0 / activation_scale,
+                ctx.stream().handle(),
+            )
+        };
+        crate::ffi::mutlass_fa::check_gr00t_fa(status, "GR00T DiT D48 attention")
+            .map_err(crate::error::musa_error)?;
+        Ok(Some(output))
+    }
+    #[cfg(not(all(apxinf_musa_available, apxinf_musa_mutlass_fmha)))]
+    {
+        let _ = (ctx, q, k, v, heads, head_dim, activation_scale);
+        Ok(None)
+    }
+}
+
+/// Packed-QKV sibling of [`try_gr00t_dit_e4m3`] for the self-attention's fused
+/// QKV projection. `qkv` is `[41, 3*heads*head_dim]` BF16; Q, K and V are
+/// columns 0/1536/3072 of the same 4608-wide row, so the kernel reads them
+/// with a `3 * heads * head_dim` row stride and no split kernel.
+pub fn try_gr00t_dit_e4m3_packed(
+    ctx: &MusaContext,
+    qkv: &Tensor,
+    heads: usize,
+    head_dim: usize,
+    activation_scale: f32,
+) -> Result<Option<Tensor>> {
+    #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
+    {
+        if heads != 32
+            || head_dim != 48
+            || !(activation_scale.is_finite() && activation_scale > 0.0)
+        {
+            return Ok(None);
+        }
+        let [tokens, columns] = qkv.shape().dims() else {
+            return Ok(None);
+        };
+        if *tokens != 41
+            || *columns != 3 * heads * head_dim
+            || qkv.dtype() != DType::BF16
+            || qkv.device() != apxinf_core::Device::Musa(ctx.device_id())
+        {
+            return Ok(None);
+        }
+        let base = tensor_ptr(qkv)? as *const u8;
+        let row_bytes = heads * head_dim * std::mem::size_of::<u16>();
+        // SAFETY: the tensor is a contiguous `[41, 3*heads*head_dim]` BF16 row,
+        // so columns 1536 and 3072 are in-bounds at these byte offsets.
+        let key = unsafe { base.add(row_bytes) };
+        let value = unsafe { base.add(2 * row_bytes) };
+        let output = e4m3_tensor(ctx, &[*tokens, heads, head_dim])?;
+        let status = unsafe {
+            crate::ffi::mutlass_fa::apxinf_musa_mutlass_fa_gr00t_d48_e4m3_packed(
+                base as *const c_void,
+                key as *const c_void,
+                value as *const c_void,
+                tensor_ptr(&output)?,
+                checked_i32("gr00t dit packed", "query tokens", *tokens)?,
+                checked_i32("gr00t dit packed", "key tokens", *tokens)?,
+                1.0 / activation_scale,
+                ctx.stream().handle(),
+            )
+        };
+        crate::ffi::mutlass_fa::check_gr00t_fa(status, "GR00T DiT D48 packed attention")
+            .map_err(crate::error::musa_error)?;
+        Ok(Some(output))
+    }
+    #[cfg(not(all(apxinf_musa_available, apxinf_musa_mutlass_fmha)))]
+    {
+        let _ = (ctx, qkv, heads, head_dim, activation_scale);
+        Ok(None)
+    }
+}
+
+/// Vision sibling of [`try_gr00t_dit_e4m3`]: batch=2 x 256 tokens, 16 heads,
+/// D=64, non-causal, with the vision output projection's activation scale
+/// folded into the E4M3 epilogue.
+pub fn try_gr00t_vision_e4m3(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    batch: usize,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+    activation_scale: f32,
+) -> Result<Option<Tensor>> {
+    #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
+    {
+        if batch != 2
+            || tokens != 256
+            || heads != 16
+            || head_dim != 64
+            || !(activation_scale.is_finite() && activation_scale > 0.0)
+        {
+            return Ok(None);
+        }
+        if !is_3d_bf16_on(ctx, q) || !is_3d_bf16_on(ctx, k) || !is_3d_bf16_on(ctx, v) {
+            return Ok(None);
+        }
+        let (qt, qh, qd) = require_3d_bf16(ctx, q, "gr00t vision", "q")?;
+        let (kt, kh, kd) = require_3d_bf16(ctx, k, "gr00t vision", "k")?;
+        let (vt, vh, vd) = require_3d_bf16(ctx, v, "gr00t vision", "v")?;
+        let total = batch * tokens;
+        if qt != total
+            || qh != 16
+            || qd != 64
+            || kt != total
+            || kh != 16
+            || kd != 64
+            || vt != total
+            || vh != 16
+            || vd != 64
+        {
+            return Ok(None);
+        }
+        let output = e4m3_tensor(ctx, &[total, heads, head_dim])?;
+        let status = unsafe {
+            crate::ffi::mutlass_fa::apxinf_musa_mutlass_fa_gr00t_vision_d64_e4m3(
+                tensor_ptr(q)?,
+                tensor_ptr(k)?,
+                tensor_ptr(v)?,
+                tensor_ptr(&output)?,
+                checked_i32("gr00t vision", "tokens", total)?,
+                checked_i32("gr00t vision", "key tokens", total)?,
+                1.0 / activation_scale,
+                ctx.stream().handle(),
+            )
+        };
+        crate::ffi::mutlass_fa::check_gr00t_fa(status, "GR00T vision D64 attention")
+            .map_err(crate::error::musa_error)?;
+        Ok(Some(output))
+    }
+    #[cfg(not(all(apxinf_musa_available, apxinf_musa_mutlass_fmha)))]
+    {
+        let _ = (
+            ctx,
+            q,
+            k,
+            v,
+            batch,
+            tokens,
+            heads,
+            head_dim,
+            activation_scale,
+        );
+        Ok(None)
+    }
+}
+
+pub fn noncausal(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    n_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let (query_tokens, q_heads, q_dim) = require_3d_bf16(ctx, q, "noncausal", "q")?;
+    let (key_tokens, k_heads, k_dim) = require_3d_bf16(ctx, k, "noncausal", "k")?;
+    let v_shape = require_3d_bf16(ctx, v, "noncausal", "v")?;
+    if (q_heads, q_dim) != (n_heads, head_dim)
+        || (k_heads, k_dim) != (n_heads, head_dim)
+        || v_shape != (key_tokens, n_heads, head_dim)
+    {
+        return Err(Error::Other(
+            "MUSA noncausal attention shape mismatch".into(),
+        ));
+    }
+    let hidden = n_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| Error::Other("MUSA noncausal attention width overflow".into()))?;
+    let output = bf16_tensor(ctx, &[query_tokens, hidden])?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let flash_error = if bf16_sdpa_mode() != Bf16SdpaMode::Legacy
+            && general_noncausal_flash_shape(query_tokens, key_tokens, n_heads, head_dim)
+        {
+            match launch_general_flash_bf16(
+                ctx,
+                q,
+                k,
+                v,
+                1,
+                n_heads,
+                n_heads,
+                query_tokens,
+                key_tokens,
+                head_dim,
+                false,
+                &output,
+            ) {
+                Ok(()) => return Ok(output),
+                Err(error) => {
+                    note_flash_fallback("noncausal", &error);
+                    Some(error)
+                }
+            }
+        } else {
+            None
+        };
+        launch_noncausal_gemm(
+            ctx,
+            q,
+            k,
+            v,
+            &output,
+            query_tokens,
+            key_tokens,
+            n_heads,
+            head_dim,
+        )
+        .map_err(|gemm| match flash_error {
+            Some(flash) => Error::Other(format!(
+                "MUSA noncausal attention: flash failed ({flash}); \
+                 GEMM fallback failed ({gemm})"
+            )),
+            None => gemm,
+        })?;
+        Ok(output)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        let _ = output;
+        Err(native_unavailable("attention::noncausal"))
+    }
+}
+
+/// Native general attention for one query window and one key/value window.
+///
+/// This is the same three-stage layout used by the vision MHA path, but it
+/// deliberately has no vision-only shape restriction and no flash-attention
+/// dispatch. Q/K/V stay BF16 for the vendor BF16-input GEMMs. Scores and
+/// softmax are accumulated in F32, then the probabilities are rounded to BF16
+/// for the values product, matching the CUDA flash-attention data path. The
+/// values product still accumulates into F32, and the final head-major result
+/// is rounded to BF16 while it is permuted back to token-major storage.
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_noncausal_gemm(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    output: &Tensor,
+    query_tokens: usize,
+    key_tokens: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<()> {
+    let batch_heads = heads;
+    let stream = ctx.stream().handle();
+    let query_tokens_i32 = checked_i32("noncausal", "query tokens", query_tokens)?;
+    let key_tokens_i32 = checked_i32("noncausal", "key/value tokens", key_tokens)?;
+    let heads_i32 = checked_i32("noncausal", "heads", heads)?;
+    let dim_i32 = checked_i32("noncausal", "head_dim", head_dim)?;
+    let query_head_stride = checked_i64(
+        "noncausal",
+        "query head stride",
+        query_tokens
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::Other("MUSA noncausal query stride overflow".into()))?,
+    )?;
+    let key_head_stride = checked_i64(
+        "noncausal",
+        "key head stride",
+        key_tokens
+            .checked_mul(head_dim)
+            .ok_or_else(|| Error::Other("MUSA noncausal key stride overflow".into()))?,
+    )?;
+    let score_head_stride = checked_i64(
+        "noncausal",
+        "score head stride",
+        query_tokens
+            .checked_mul(key_tokens)
+            .ok_or_else(|| Error::Other("MUSA noncausal score stride overflow".into()))?,
+    )?;
+
+    let permute = |to_head_major: bool, from: &Tensor, to: &Tensor, tokens: usize| -> Result<()> {
+        let permutation = match (to_head_major, from.dtype(), to.dtype()) {
+            (true, DType::BF16, DType::BF16) => ffi::custom::apxinf_musa_permute_heads_bf16,
+            (true, DType::BF16, DType::F32) => ffi::custom::apxinf_musa_permute_heads_to_f32,
+            (false, DType::F32, DType::BF16) => ffi::custom::apxinf_musa_permute_heads_from_f32,
+            (direction, from_dtype, to_dtype) => {
+                return Err(Error::Other(format!(
+                    "MUSA noncausal permute has no entry for {from_dtype} -> {to_dtype} with \
+                     to_head_major={direction}"
+                )))
+            }
+        };
+        let tokens = checked_i32("noncausal", "permutation tokens", tokens)?;
+        unsafe {
+            check_native(
+                permutation(
+                    tensor_ptr(from)?,
+                    tensor_ptr(to)?,
+                    tokens,
+                    heads_i32,
+                    dim_i32,
+                    tokens,
+                    stream,
+                ),
+                "attention::noncausal permute",
+            )
+        }
+    };
+
+    let q_heads = bf16_tensor(ctx, &[batch_heads, query_tokens, head_dim])?;
+    let k_heads = bf16_tensor(ctx, &[batch_heads, key_tokens, head_dim])?;
+    // Keep V in BF16. The values product now uses the same BF16-input / F32-C
+    // muBLAS entry as the scores product; widening V here would force the
+    // graph-unsafe FP32 batched GEMM back into the normal path.
+    let v_heads = bf16_tensor(ctx, &[batch_heads, key_tokens, head_dim])?;
+    permute(true, q, &q_heads, query_tokens)?;
+    permute(true, k, &k_heads, key_tokens)?;
+    permute(true, v, &v_heads, key_tokens)?;
+
+    let scores = f32_tensor(ctx, &[batch_heads, query_tokens, key_tokens])?;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let batched = |entry: BatchedGemm,
+                   a: &Tensor,
+                   b: &Tensor,
+                   c: &Tensor,
+                   m: i32,
+                   n: i32,
+                   k: i32,
+                   trans_a: i32,
+                   lda: i32,
+                   ldb: i32,
+                   ldc: i32,
+                   stride_a: i64,
+                   stride_b: i64,
+                   stride_c: i64,
+                   alpha: f32,
+                   label: &str|
+     -> Result<()> {
+        unsafe {
+            check_mublas(entry(
+                tensor_ptr(a)?,
+                tensor_ptr(b)?,
+                tensor_ptr(c)?,
+                m,
+                n,
+                k,
+                trans_a,
+                0,
+                lda,
+                ldb,
+                ldc,
+                stride_a,
+                stride_b,
+                stride_c,
+                heads_i32,
+                alpha,
+                stream,
+            ))
+            .map_err(|message| {
+                crate::error::musa_error(format!("attention::noncausal {label}: {message}"))
+            })?
+        }
+        Ok(())
+    };
+
+    // S^T = K @ Q^T. In column-major terms this is
+    // [key_tokens, dim] @ [dim, query_tokens], while the same bytes are the
+    // row-major score tensor [query_tokens, key_tokens].
+    batched(
+        ffi::mublas::apxinf_musa_bf16in_f32out_gemm_batched_colmajor,
+        &k_heads,
+        &q_heads,
+        &scores,
+        key_tokens_i32,
+        query_tokens_i32,
+        dim_i32,
+        1,
+        dim_i32,
+        dim_i32,
+        key_tokens_i32,
+        key_head_stride,
+        query_head_stride,
+        score_head_stride,
+        scale,
+        "scores",
+    )?;
+
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_row_softmax_f32(
+                tensor_ptr(&scores)?,
+                checked_i32(
+                    "noncausal",
+                    "score rows",
+                    batch_heads
+                        .checked_mul(query_tokens)
+                        .ok_or_else(|| Error::Other("MUSA noncausal score rows overflow".into()))?,
+                )?,
+                key_tokens_i32,
+                stream,
+            ),
+            "attention::noncausal softmax",
+        )?
+    }
+
+    // The softmax remains FP32, but CUDA's fused attention converts the
+    // completed probabilities to BF16 before multiplying by BF16 V. Reuse the
+    // existing f32->bf16 permutation kernel as a same-layout cast: treating
+    // each [query_tokens, key_tokens] score matrix as one head makes its
+    // source and destination offsets identical while avoiding a new kernel.
+    let probabilities = bf16_tensor(ctx, &[batch_heads, query_tokens, key_tokens])?;
+    let cast_tokens = batch_heads
+        .checked_mul(query_tokens)
+        .ok_or_else(|| Error::Other("MUSA noncausal probability rows overflow".into()))?;
+    let cast_tokens_i32 = checked_i32("noncausal", "probability rows", cast_tokens)?;
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_permute_heads_from_f32(
+                tensor_ptr(&scores)?,
+                tensor_ptr(&probabilities)?,
+                cast_tokens_i32,
+                1,
+                key_tokens_i32,
+                query_tokens_i32,
+                stream,
+            ),
+            "attention::noncausal probabilities f32-to-bf16",
+        )?
+    }
+
+    let out_heads = f32_tensor(ctx, &[batch_heads, query_tokens, head_dim])?;
+    batched(
+        ffi::mublas::apxinf_musa_bf16in_f32out_gemm_batched_colmajor,
+        &v_heads,
+        &probabilities,
+        &out_heads,
+        dim_i32,
+        query_tokens_i32,
+        key_tokens_i32,
+        0,
+        dim_i32,
+        key_tokens_i32,
+        dim_i32,
+        key_head_stride,
+        score_head_stride,
+        query_head_stride,
+        1.0,
+        "values-bf16",
+    )?;
+
+    permute(false, &out_heads, output, query_tokens)
+}
+
+pub fn noncausal_strided_qkv(
+    ctx: &MusaContext,
+    qkv: &Tensor,
+    n_heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let dims = qkv.shape().dims();
+    let hidden = n_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| Error::Other("MUSA strided QKV width overflow".into()))?;
+    if qkv.dtype() != DType::BF16
+        || qkv.device() != apxinf_core::Device::Musa(ctx.device_id())
+        || dims.len() != 2
+        || dims[0] == 0
+        || dims[1] != 3 * hidden
+    {
+        return Err(Error::Other(
+            "MUSA strided QKV attention shape mismatch".into(),
+        ));
+    }
+    let output = bf16_tensor(ctx, &[dims[0], hidden])?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let mode = bf16_sdpa_mode();
+        let mut flash_error = None;
+        let mut qkv_parts = None;
+        if mode != Bf16SdpaMode::Legacy
+            && general_noncausal_flash_shape(dims[0], dims[0], n_heads, head_dim)
+        {
+            if mode == Bf16SdpaMode::Direct {
+                match launch_packed_qkv_flash_bf16(ctx, qkv, dims[0], n_heads, head_dim, &output) {
+                    Ok(()) => return Ok(output),
+                    Err(error) => {
+                        note_flash_fallback("strided packed QKV", &error);
+                        flash_error = Some(error);
+                    }
+                }
+            } else {
+                let parts = split_qkv_bias_bf16(ctx, qkv, None, n_heads, head_dim)?;
+                match launch_general_flash_bf16(
+                    ctx, &parts.q, &parts.k, &parts.v, 1, n_heads, n_heads, dims[0], dims[0],
+                    head_dim, false, &output,
+                ) {
+                    Ok(()) => return Ok(output),
+                    Err(error) => {
+                        note_flash_fallback("strided split QKV", &error);
+                        flash_error = Some(error);
+                        qkv_parts = Some(parts);
+                    }
+                }
+            }
+        }
+        // The packed form is a regular self-attention problem. Split
+        // the three contiguous projections with the native QKV kernel, then
+        // use the same GEMM/softmax path as vision attention without its
+        // vision-only head-dimension restriction. Unsupported toolchains fail
+        // explicitly at the facade instead of taking a host fallback.
+        let qkv_parts = match qkv_parts {
+            Some(parts) => parts,
+            None => split_qkv_bias_bf16(ctx, qkv, None, n_heads, head_dim)?,
+        };
+        launch_noncausal_gemm(
+            ctx,
+            &qkv_parts.q,
+            &qkv_parts.k,
+            &qkv_parts.v,
+            &output,
+            dims[0],
+            dims[0],
+            n_heads,
+            head_dim,
+        )
+        .map_err(|gemm| match flash_error {
+            Some(flash) => Error::Other(format!(
+                "MUSA strided QKV attention: flash failed ({flash}); \
+                 GEMM fallback failed ({gemm})"
+            )),
+            None => gemm,
+        })?;
+        return Ok(output);
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable("attention::noncausal_strided_qkv"))
+}
+
+/// Expand K/V to `q_heads` as part of their permutation, replacing eager's materialised
+/// `repeat_interleave`. The two contractions remain vendor GEMMs; only the
+/// layout conversions and causal softmax are custom MUSA kernels.
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_causal_gqa_gemm(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    output: &Tensor,
+    tokens: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+) -> Result<()> {
+    let stream = ctx.stream().handle();
+    let tokens_i32 = checked_i32("causal GQA", "tokens", tokens)?;
+    let q_heads_i32 = checked_i32("causal GQA", "q_heads", q_heads)?;
+    let kv_heads_i32 = checked_i32("causal GQA", "kv_heads", kv_heads)?;
+    let dim_i32 = checked_i32("causal GQA", "head_dim", head_dim)?;
+
+    let q_major = bf16_tensor(ctx, &[q_heads, tokens, head_dim])?;
+    let k_major = bf16_tensor(ctx, &[q_heads, tokens, head_dim])?;
+    let v_major = f32_tensor(ctx, &[q_heads, tokens, head_dim])?;
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_permute_heads_bf16(
+                tensor_ptr(q)?,
+                tensor_ptr(&q_major)?,
+                tokens_i32,
+                q_heads_i32,
+                dim_i32,
+                tokens_i32,
+                stream,
+            ),
+            "attention::causal GQA Q permute",
+        )?;
+        check_native(
+            ffi::custom::apxinf_musa_permute_gqa_kv_bf16(
+                tensor_ptr(k)?,
+                tensor_ptr(&k_major)?,
+                tokens_i32,
+                kv_heads_i32,
+                q_heads_i32,
+                dim_i32,
+                stream,
+            ),
+            "attention::causal GQA K expand-permute",
+        )?;
+        check_native(
+            ffi::custom::apxinf_musa_permute_gqa_kv_to_f32(
+                tensor_ptr(v)?,
+                tensor_ptr(&v_major)?,
+                tokens_i32,
+                kv_heads_i32,
+                q_heads_i32,
+                dim_i32,
+                stream,
+            ),
+            "attention::causal GQA V expand-permute",
+        )?;
+    }
+
+    let batched = |entry: BatchedGemm,
+                   a: &Tensor,
+                   b: &Tensor,
+                   c: &Tensor,
+                   m: i32,
+                   n: i32,
+                   k: i32,
+                   trans_a: i32,
+                   lda: i32,
+                   ldb: i32,
+                   ldc: i32,
+                   stride_a: i64,
+                   stride_b: i64,
+                   stride_c: i64,
+                   alpha: f32,
+                   label: &str|
+     -> Result<()> {
+        unsafe {
+            check_mublas(entry(
+                tensor_ptr(a)?,
+                tensor_ptr(b)?,
+                tensor_ptr(c)?,
+                m,
+                n,
+                k,
+                trans_a,
+                0,
+                lda,
+                ldb,
+                ldc,
+                stride_a,
+                stride_b,
+                stride_c,
+                q_heads_i32,
+                alpha,
+                stream,
+            ))
+            .map_err(|message| {
+                crate::error::musa_error(format!("attention::causal GQA {label}: {message}"))
+            })?
+        }
+        Ok(())
+    };
+
+    let scores = f32_tensor(ctx, &[q_heads, tokens, tokens])?;
+    batched(
+        ffi::mublas::apxinf_musa_bf16in_f32out_gemm_batched_colmajor,
+        &k_major,
+        &q_major,
+        &scores,
+        tokens_i32,
+        tokens_i32,
+        dim_i32,
+        1,
+        dim_i32,
+        dim_i32,
+        tokens_i32,
+        (tokens * head_dim) as i64,
+        (tokens * head_dim) as i64,
+        (tokens * tokens) as i64,
+        1.0f32 / (head_dim as f32).sqrt(),
+        "scores",
+    )?;
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_causal_row_softmax_f32(
+                tensor_ptr(&scores)?,
+                checked_i32("causal GQA", "score rows", q_heads * tokens)?,
+                tokens_i32,
+                stream,
+            ),
+            "attention::causal GQA softmax",
+        )?;
+    }
+
+    let out_major = f32_tensor(ctx, &[q_heads, tokens, head_dim])?;
+    batched(
+        ffi::mublas::apxinf_musa_f32_gemm_batched_colmajor,
+        &v_major,
+        &scores,
+        &out_major,
+        dim_i32,
+        tokens_i32,
+        tokens_i32,
+        0,
+        dim_i32,
+        tokens_i32,
+        dim_i32,
+        (tokens * head_dim) as i64,
+        (tokens * tokens) as i64,
+        (tokens * head_dim) as i64,
+        1.0,
+        "values",
+    )?;
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_permute_heads_from_f32(
+                tensor_ptr(&out_major)?,
+                tensor_ptr(output)?,
+                tokens_i32,
+                q_heads_i32,
+                dim_i32,
+                tokens_i32,
+                stream,
+            ),
+            "attention::causal GQA output permute",
+        )
+    }
+}
+
+/// Single-token GQA over an initialized token-major KV prefix, including this token.
+pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+    let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
+    let (nk, kv_heads, kd) = require_3d_bf16(ctx, k, "decode GQA", "k")?;
+    let vs = require_3d_bf16(ctx, v, "decode GQA", "v")?;
+    if nq != 1 || nk == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0
+        || kd != dim || dim == 0 || vs != (nk, kv_heads, dim)
+        || [q, k, v].iter().any(|t| t.shape().numel() > i32::MAX as usize)
+    {
+        return Err(Error::Other("MUSA decode GQA shape mismatch".into()));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        let output = bf16_tensor(ctx, &[1, heads, dim])?;
+        // No future slots are in K/V: the final query attends the entire prefix.
+        launch_general_flash_bf16(ctx, q, k, v, 1, heads, kv_heads, 1, nk, dim, false, &output)?;
+        Ok(output)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable("attention::decode_gqa_bf16"))
+}
+
+/// Native prefill path. Returns `Some` for every validated BF16 GQA
+/// shape so the caller does not enter its CUDA-provider error path.
+pub fn causal_gqa_prefill_bf16(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+) -> Result<Option<Tensor>> {
+    let (tokens, q_heads, head_dim) = require_3d_bf16(ctx, q, "causal GQA", "q")?;
+    let k_shape = require_3d_bf16(ctx, k, "causal GQA", "k")?;
+    let v_shape = require_3d_bf16(ctx, v, "causal GQA", "v")?;
+    if k_shape != v_shape
+        || k_shape.0 != tokens
+        || k_shape.2 != head_dim
+        || k_shape.1 == 0
+        || q_heads % k_shape.1 != 0
+    {
+        return Err(Error::Other("MUSA causal GQA shape mismatch".into()));
+    }
+    let output = bf16_tensor(ctx, &[tokens, q_heads, head_dim])?;
+    #[cfg(apxinf_musa_available)]
+    {
+        if bf16_sdpa_mode() != Bf16SdpaMode::Legacy
+            && general_causal_gqa_flash_shape(tokens, q_heads, k_shape.1, head_dim)
+        {
+            match launch_general_flash_bf16(
+                ctx, q, k, v, 1, q_heads, k_shape.1, tokens, tokens, head_dim, true, &output,
+            ) {
+                Ok(()) => {}
+                Err(error) => {
+                    note_flash_fallback("causal GQA", &error);
+                    launch_causal_gqa_gemm(
+                        ctx, q, k, v, &output, tokens, q_heads, k_shape.1, head_dim,
+                    )
+                    .map_err(|gemm| {
+                        Error::Other(format!(
+                            "MUSA causal GQA attention: flash failed ({error}); \
+                                 GEMM fallback failed ({gemm})"
+                        ))
+                    })?;
+                }
+            }
+        } else {
+            launch_causal_gqa_gemm(ctx, q, k, v, &output, tokens, q_heads, k_shape.1, head_dim)?;
+        }
+    }
+    #[cfg(not(apxinf_musa_available))]
+    return Err(native_unavailable("attention::causal_gqa_prefill_bf16"));
+    Ok(Some(output))
+}
+
+pub fn segmented_noncausal_contiguous_output_bf16(
+    _ctx: &MusaContext,
+    _q: &Tensor,
+    _k: &Tensor,
+    _v: &Tensor,
+    _segment_lengths: &[usize],
+    _n_heads: usize,
+    _head_dim: usize,
+) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
+pub fn noncausal_hdim96_bm64(
+    _ctx: &MusaContext,
+    _q: &Tensor,
+    _k: &Tensor,
+    _v: &Tensor,
+    _n_heads: usize,
+    _head_dim: usize,
+) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
+pub fn noncausal_strided_qkv_hdim96_bm64(
+    _ctx: &MusaContext,
+    _qkv: &Tensor,
+    _n_heads: usize,
+    _head_dim: usize,
+) -> Result<Option<Tensor>> {
+    Ok(None)
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::{
+        batched_equal_flash_shape, general_causal_gqa_flash_shape, general_noncausal_flash_shape,
+    };
+
+    #[test]
+    fn batched_flash_routes_only_measured_shape() {
+        assert!(batched_equal_flash_shape(2, 256, 16, 64));
+        assert!(!batched_equal_flash_shape(1, 256, 16, 64));
+        assert!(!batched_equal_flash_shape(3, 256, 16, 64));
+        assert!(!batched_equal_flash_shape(2, 255, 16, 64));
+        assert!(!batched_equal_flash_shape(2, 256, 32, 64));
+        assert!(!batched_equal_flash_shape(2, 256, 16, 48));
+    }
+
+    #[test]
+    fn general_flash_routes_only_measured_shapes() {
+        assert!(general_noncausal_flash_shape(41, 17, 32, 48));
+        assert!(general_noncausal_flash_shape(41, 64, 32, 48));
+        assert!(general_noncausal_flash_shape(41, 128, 32, 48));
+        assert!(!general_noncausal_flash_shape(41, 65, 32, 48));
+        for tokens in [129, 141, 145, 255, 256] {
+            assert!(general_noncausal_flash_shape(tokens, tokens, 32, 64));
+            assert!(general_causal_gqa_flash_shape(tokens, 16, 8, 128));
+        }
+        assert!(!general_noncausal_flash_shape(128, 128, 32, 64));
+        assert!(!general_causal_gqa_flash_shape(128, 16, 8, 128));
+        assert!(!general_causal_gqa_flash_shape(257, 16, 8, 128));
+    }
+}
+
 #[cfg(all(test, apxinf_musa_available))]
 mod tests {
     //! Device test for the QKV split.
@@ -1124,10 +2368,13 @@ mod tests {
     //! Needs a MUSA device, so it is `#[ignore]`d:
     //! `cargo test -p apxinf-musa --lib -- --ignored --nocapture`.
 
-    use apxinf_core::{DType, Shape};
+    use apxinf_core::{DType, Shape, Tensor};
 
     use crate::context::MusaContext;
-    use crate::kernels::attention::{mha_bf16, mqa_bf16, mqa_bf16_into_with, split_qkv_bias_bf16};
+    use crate::kernels::attention::{
+        mha_bf16, mqa_bf16, mqa_bf16_into, mqa_bf16_into_with, mqa_bf16_into_with_workspace,
+        mqa_fp8_into_with_workspace, split_qkv_bias_bf16,
+    };
     use crate::kernels::attention::{ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM, VISION_HEAD_DIM};
     use crate::kernels::test_support::{
         from_bf16_bits, gate_for, read_back, to_bf16_bits, upload, values, zeros_as,
@@ -1285,15 +2532,88 @@ mod tests {
     #[ignore = "needs a MUSA device"]
     fn mqa_covers_all_three_assembly_variants() {
         let ctx = MusaContext::new(0).expect("MUSA device 0");
-        // General: a query length the packed decode layouts are not built for.
+        // MP22 general: a query length the packed decode layouts are not built for.
         check_mqa(&ctx, 33, 33, 33);
-        // Packed decode: ten rows, with a capacity outside the split-KV range.
+        // MP22 packed decode: ten rows, with a capacity outside the split-KV range.
         check_mqa(&ctx, 10, 20, 20);
-        // Split-KV: ten rows and the capacity the model actually presents.
+        // MP22 split-KV: ten rows and the capacity the model actually presents.
         check_mqa(&ctx, 10, 532, 532);
         // A key_tokens short of capacity is the reserved-prefix case: the tail
         // is poisoned and must not reach the softmax.
         check_mqa(&ctx, 10, 532, 500);
+    }
+
+    /// Direct row-softmax check. The fused attention tests observe this kernel
+    /// only through their 1%-of-peak gate; the 5b7d172 `__musa_exp_f`
+    /// substitution moved whole bf16 ulps on some rows and still passed that
+    /// gate. This compares against a host f64 softmax at 1e-6.
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn row_softmax_matches_a_host_reference() {
+        use crate::buffer::MusaBuffer;
+        use crate::ffi;
+        use crate::kernels::check_native;
+
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let (rows, cols) = (6usize, 9usize);
+        let scores: Vec<f32> = vec![
+            -1000.0, -100.0, -10.0, 0.0, 10.0, 100.0, 1000.0, 5.0, -5.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0,
+            50.0, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3,
+        ];
+        let bytes: Vec<u8> = scores
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let buffer = MusaBuffer::alloc_on(&ctx, bytes.len()).expect("scores buffer");
+        buffer.copy_from_host(&bytes).expect("upload scores");
+        // SAFETY: `buffer` is a contiguous f32 allocation of `rows * cols` and
+        // the call only rewrites it in place.
+        unsafe {
+            check_native(
+                ffi::custom::apxinf_musa_row_softmax_f32(
+                    buffer.ptr(),
+                    rows as i32,
+                    cols as i32,
+                    ctx.stream().handle(),
+                ),
+                "row softmax",
+            )
+            .expect("native row softmax");
+        }
+        ctx.stream().synchronize().expect("synchronise");
+        let mut out = vec![0u8; bytes.len()];
+        buffer.copy_to_host(&mut out).expect("read softmax");
+        let got: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+
+        for row in 0..rows {
+            let row_scores = &scores[row * cols..(row + 1) * cols];
+            let maximum = row_scores
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max) as f64;
+            let exps: Vec<f64> = row_scores
+                .iter()
+                .map(|value| (*value as f64 - maximum).exp())
+                .collect();
+            let sum: f64 = exps.iter().sum();
+            let mut worst = 0.0f64;
+            let mut got_sum = 0.0f64;
+            for col in 0..cols {
+                let expected = exps[col] / sum;
+                let actual = f64::from(got[row * cols + col]);
+                assert!(actual.is_finite(), "softmax row {row} col {col} non-finite");
+                worst = worst.max((actual - expected).abs());
+                got_sum += actual;
+            }
+            assert!((got_sum - 1.0).abs() < 1e-6, "row {row} sums to {got_sum}");
+            assert!(worst < 1e-6, "row {row} worst abs {worst:.3e}");
+            println!("  softmax row {row}  worst abs {worst:.3e}  sum {got_sum:.9}");
+        }
     }
 
     // ── The vendored mp_31 FMHA ──────────────────────────────────────────────
@@ -1312,7 +2632,11 @@ mod tests {
         ///
         /// The seeds are `check_mqa`'s, so a shape exercised there and here sees
         /// the same data and the two tests are looking at the same problem.
-        fn mqa_inputs(ctx: &MusaContext, tokens: usize, capacity: usize) -> (Tensor, Tensor, Tensor) {
+        fn mqa_inputs(
+            ctx: &MusaContext,
+            tokens: usize,
+            capacity: usize,
+        ) -> (Tensor, Tensor, Tensor) {
             let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
             (
                 upload(
@@ -1371,7 +2695,10 @@ mod tests {
         /// The output's bits, after the stream has drained.
         fn output_bits(ctx: &MusaContext, output: &Tensor) -> Vec<u16> {
             ctx.stream().synchronize().expect("synchronise");
-            read_back(output).iter().map(|value| to_bf16_bits(*value)).collect()
+            read_back(output)
+                .iter()
+                .map(|value| to_bf16_bits(*value))
+                .collect()
         }
 
         /// Read a little-endian bf16 file as f32. Every one of these values is
@@ -1382,50 +2709,80 @@ mod tests {
             assert_eq!(bytes.len() % 2, 0, "{} is not a bf16 file", path.display());
             bytes
                 .chunks_exact(2)
-                .map(|pair| crate::kernels::test_support::from_bf16_bits(u16::from_le_bytes([pair[0], pair[1]])))
+                .map(|pair| {
+                    crate::kernels::test_support::from_bf16_bits(u16::from_le_bytes([
+                        pair[0], pair[1],
+                    ]))
+                })
                 .collect()
         }
 
-        /// The two vendored instantiations must agree bit for bit.
+        /// The instantiations the rule can select must agree bit for bit.
         ///
-        /// They tile the same arithmetic differently — tile 128 packed against
-        /// tile 192 unpacked — and `mp31_fa_variant` substitutes between them
-        /// for lengths MATE's own rule would have tiled another way. That
-        /// substitution is only defensible if the tiling moves no bits at all,
-        /// which is what this measures: at both of PI0.5's query lengths, and at
-        /// the lengths around the boundary the rule divides on.
+        /// They tile the same arithmetic differently, and `mp31_fa_variant`
+        /// substitutes between them: the unpacked tile 16 replaces the packed
+        /// tile for 9-16 rows, and the unpacked tile 192 stands in where MATE
+        /// would have packed. A substitution is only defensible if the tiling
+        /// moves no bits at all, which is what this measures.
         ///
-        /// If this fails, `mp31_fa_variant` must shrink to MATE's exact set and
-        /// a third instantiation must be frozen. Do not ship the substitution.
+        /// If a decode comparison fails, the tile-16 default must be withdrawn;
+        /// if a 17-and-up comparison fails, the tile-192 substitution must be.
         #[test]
         #[ignore = "needs a MUSA device"]
         fn mutlass_tile_choice_does_not_move_the_bits() {
             let ctx = MusaContext::new(0).expect("MUSA device 0");
-            // The shapes PI0.5 presents, then one on each side of the boundary
-            // between the two kernels: 16 is the last packed length, 17 the
-            // first the rule would have packed at 192, and 522 the first it
-            // leaves unpacked.
-            let shapes = [(10usize, 532usize), (10, 10), (16, 16), (17, 17), (33, 33), (522, 522)];
+            // The shapes PI0.5 presents, then one on each side of the boundaries
+            // the rule divides on: 16 is the last tile-16 length, 17 the first
+            // the rule would have packed at 192, and 522 the first it leaves
+            // unpacked.
+            let shapes = [
+                (10usize, 532usize),
+                (10, 10),
+                (16, 16),
+                (17, 17),
+                (33, 33),
+                (522, 522),
+            ];
             let mut first = None;
             for (tokens, key_tokens) in shapes {
                 let (q, k, v) = mqa_inputs(&ctx, tokens, key_tokens);
+                // Tile 16 is only a candidate where the rule can select it.
+                let variants: &[MutlassFaVariant] = if tokens <= 16 {
+                    &[
+                        MutlassFaVariant::PackedDecodeTile128,
+                        MutlassFaVariant::UnpackedDecodeTile16,
+                        MutlassFaVariant::GeneralTile192,
+                    ]
+                } else {
+                    &[
+                        MutlassFaVariant::PackedDecodeTile128,
+                        MutlassFaVariant::GeneralTile192,
+                    ]
+                };
                 let mut bits = Vec::new();
-                for variant in [MutlassFaVariant::PackedDecodeTile128, MutlassFaVariant::GeneralTile192] {
-                    let output = mqa_bf16_with_variant(&ctx, &q, &k, &v, tokens, key_tokens, variant);
+                for &variant in variants {
+                    let output =
+                        mqa_bf16_with_variant(&ctx, &q, &k, &v, tokens, key_tokens, variant);
                     bits.push(output_bits(&ctx, &output));
                 }
-                let differing = bits[0].iter().zip(&bits[1]).filter(|(a, b)| a != b).count();
-                println!(
-                    "  tile agreement [{tokens}x{key_tokens}]  {differing} of {} elements differ",
-                    bits[0].len()
-                );
-                assert_eq!(
-                    differing, 0,
-                    "the two mp_31 instantiations disagree on {differing} of {} elements at \
-                     [{tokens}x{key_tokens}]; mp31_fa_variant may not substitute between them",
-                    bits[0].len()
-                );
-                // A shape whose two variants agree because both wrote the same
+                for (index, other) in bits.iter().enumerate().skip(1) {
+                    let differing = bits[0].iter().zip(other).filter(|(a, b)| a != b).count();
+                    println!(
+                        "  tile agreement [{tokens}x{key_tokens}] packed vs {:?}: \
+                         {differing} of {} elements differ",
+                        variants[index],
+                        bits[0].len()
+                    );
+                    assert_eq!(
+                        differing,
+                        0,
+                        "packed and {:?} disagree on {differing} of {} elements at \
+                         [{tokens}x{key_tokens}]; mp31_fa_variant may not substitute between them",
+                        variants[index],
+                        bits[0].len()
+                    );
+                }
+                // A shape whose variants agree because all wrote the same
                 // thing -- zeros, say -- would pass vacuously. Keep the first
                 // output to check against a different shape below.
                 first.get_or_insert(bits[0].clone());
@@ -1438,14 +2795,21 @@ mod tests {
                 &ctx,
                 &mqa_bf16_with_variant(&ctx, &q, &k, &v, 17, 17, MutlassFaVariant::GeneralTile192),
             );
-            let shared = first.as_ref().expect("a first shape").len().min(other.len());
+            let shared = first
+                .as_ref()
+                .expect("a first shape")
+                .len()
+                .min(other.len());
             let shared_differing = first.as_ref().unwrap()[..shared]
                 .iter()
                 .zip(&other[..shared])
                 .filter(|(a, b)| a != b)
                 .count();
             let ratio = shared_differing as f64 / shared as f64;
-            println!("  negative control: {:.1}% of the shared prefix differs", 100.0 * ratio);
+            println!(
+                "  negative control: {:.1}% of the shared prefix differs",
+                100.0 * ratio
+            );
             assert!(
                 ratio > 0.5,
                 "two different shapes agree on {:.1}% of their shared prefix, so this test \
@@ -1484,7 +2848,11 @@ mod tests {
                 if !shape_dir.is_dir() {
                     continue;
                 }
-                let name = shape_dir.file_name().unwrap().to_string_lossy().into_owned();
+                let name = shape_dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
                 let Some((tokens, key_tokens)) = name
                     .trim_start_matches("shape-")
                     .split_once('x')
@@ -1538,7 +2906,8 @@ mod tests {
                     got.len()
                 );
                 assert_eq!(
-                    differing, 0,
+                    differing,
+                    0,
                     "{name}: {differing} of {} elements differ from MATE's own output, \
                      max_abs {max_abs:.3e}, cosine {cosine:.9}. This is the same kernel source \
                      compiled with the same flags, so a difference here is a fact about this \
@@ -1547,7 +2916,11 @@ mod tests {
                 );
                 compared += 1;
             }
-            assert!(compared > 0, "no shape-<tokens>x<key_tokens> directories in {}", directory.display());
+            assert!(
+                compared > 0,
+                "no shape-<tokens>x<key_tokens> directories in {}",
+                directory.display()
+            );
             println!("  replayed {compared} shapes bit for bit");
         }
     }
@@ -1738,7 +3111,164 @@ mod tests {
             TacticDispatch::RequireExact,
         )
         .expect_err("the general D256 assembly is a substitute");
-        assert!(error.to_string().contains("packed decode"), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains("packed decode") || message.contains("query rows"),
+            "{message}"
+        );
+    }
+    /// Per-call latency of the two attention shapes PI0.5 reaches.
+    ///
+    /// Host-timed over back-to-back launches on one stream. The launches are
+    /// asynchronous, so the per-iteration number is the device cost once the
+    /// loop is long enough to hide host dispatch. `mqa_bf16_into` is used so
+    /// the loop does not pay a driver allocation per call.
+    ///
+    /// `APXINF_MUSA_BENCH_DEVICE=1 cargo test -p apxinf-musa --release --lib \
+    ///  -- --ignored --nocapture bench_mqa_shapes`
+    #[test]
+    #[ignore = "needs a MUSA device; set APXINF_MUSA_BENCH_DEVICE"]
+    fn bench_mqa_shapes() {
+        let device = std::env::var("APXINF_MUSA_BENCH_DEVICE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let ctx = MusaContext::new(device).expect("MUSA device");
+        let iterations = 200usize;
+        for (tokens, capacity, key_tokens) in [
+            (10usize, 532usize, 532usize),
+            (10, 640, 640),
+            (10, 532, 500),
+            (522, 522, 522),
+        ] {
+            let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+            let q = upload(
+                &ctx,
+                &values(tokens * width, 0x9e37_79b9),
+                Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+            );
+            let k = upload(
+                &ctx,
+                &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
+                Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            );
+            let v = upload(
+                &ctx,
+                &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
+                Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            );
+            let mut out = zeros_as(
+                &ctx,
+                Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+                DType::BF16,
+            );
+            for _ in 0..5 {
+                mqa_bf16_into(&ctx, &q, &k, &v, &mut out, key_tokens).expect("mqa warm");
+            }
+            ctx.synchronize().expect("synchronise");
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                mqa_bf16_into(&ctx, &q, &k, &v, &mut out, key_tokens).expect("mqa");
+            }
+            ctx.synchronize().expect("synchronise");
+            let per_call = start.elapsed().as_secs_f64() * 1.0e6 / iterations as f64;
+            println!(
+                "  mqa tokens={tokens} capacity={capacity} keys={key_tokens}: \
+                 {per_call:.2} us/call"
+            );
+        }
+    }
+
+    /// The E4M3 contract on a geometry the MP31 native route does not cover:
+    /// BF16 attention into a workspace temporary, then the fixed-scale
+    /// quantizer. Byte-identical to the composed path by construction.
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn mqa_fp8_falls_back_to_bf16_then_the_fixed_quantizer() {
+        use crate::kernels::contracts::{bf16_tensor, e4m3_tensor};
+        use crate::kernels::quantization::quantize_fixed_e4m3;
+
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        // 20 KV rows is not the MP31 native geometry, so both calls must take
+        // the BF16 substitute.
+        let (tokens, capacity, key_tokens) = (10usize, 20usize, 20usize);
+        let dims = [tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM];
+        let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+        let q = upload(
+            &ctx,
+            &values(tokens * width, 0x9e37_79b9),
+            Shape::new(dims.to_vec()),
+        );
+        let k = upload(
+            &ctx,
+            &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
+            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+        );
+        let v = upload(
+            &ctx,
+            &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
+            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+        );
+
+        let inverse_scale = 0.125f32;
+        let mut got = e4m3_tensor(&ctx, &dims).expect("e4m3 output");
+        mqa_fp8_into_with_workspace(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &mut got,
+            key_tokens,
+            inverse_scale,
+            TacticDispatch::AllowFallback,
+            usize::MAX,
+        )
+        .expect("the BF16 fallback");
+
+        let mut merged = bf16_tensor(&ctx, &dims).expect("bf16 output");
+        mqa_bf16_into_with_workspace(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &mut merged,
+            key_tokens,
+            TacticDispatch::AllowFallback,
+            usize::MAX,
+        )
+        .expect("bf16 mqa");
+        let mut expected = e4m3_tensor(&ctx, &dims).expect("e4m3 reference");
+        quantize_fixed_e4m3(&ctx, &merged, &mut expected, 1.0 / inverse_scale)
+            .expect("reference quantize");
+        ctx.stream().synchronize().expect("synchronise");
+
+        let bytes = |tensor: &Tensor| {
+            crate::transfers::to_cpu(tensor)
+                .expect("to_cpu")
+                .as_f8_e4m3()
+                .expect("e4m3")
+                .to_vec()
+        };
+        assert_eq!(bytes(&got), bytes(&expected));
+        assert!(
+            bytes(&got).iter().any(|&byte| byte != 0),
+            "the fallback wrote nothing"
+        );
+
+        let mut exact = e4m3_tensor(&ctx, &dims).expect("e4m3 exact");
+        let error = mqa_fp8_into_with_workspace(
+            &ctx,
+            &q,
+            &k,
+            &v,
+            &mut exact,
+            key_tokens,
+            inverse_scale,
+            TacticDispatch::RequireExact,
+            usize::MAX,
+        )
+        .expect_err("RequireExact must not take the BF16 substitute");
+        assert!(error.to_string().contains("MP31 native route"), "{error}");
     }
 }
 
@@ -1796,5 +3326,17 @@ mod route_tests {
     #[test]
     fn allowing_fallback_accepts_the_mutlass_substitute() {
         assert!(require_mutlass_decode(20, 532, TacticDispatch::AllowFallback).is_ok());
+    }
+
+    #[test]
+    fn an_e4m3_output_is_refused_when_the_native_route_is_required() {
+        let error = require_fp8_native_route(TacticDispatch::RequireExact)
+            .expect_err("the BF16 substitute is not the MP31 native route");
+        assert!(error.to_string().contains("MP31 native route"), "{error}");
+    }
+
+    #[test]
+    fn an_e4m3_output_accepts_the_bf16_substitute_when_fallback_is_allowed() {
+        assert!(require_fp8_native_route(TacticDispatch::AllowFallback).is_ok());
     }
 }

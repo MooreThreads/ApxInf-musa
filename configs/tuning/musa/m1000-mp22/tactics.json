@@ -1,0 +1,89 @@
+{
+  "device_name": "M1000",
+  "mp": 22,
+  "kernel_build_id": "musa-kb3-08b62076af8fcc34c975e45e39b81a6b",
+  "library_versions": {
+    "musa": 50100,
+    "mublas_lt": 101200,
+    "binaries": {
+      "libmublas.so.1.12.0": "file-v1:229407960:1776964905000000000",
+      "libmublasLt.so.1.12.0": "file-v1:9207160:1776964905000000000",
+      "libmudnn_base.so": "file-v1:329912:1776964921000000000",
+      "libmudnn_ops.so": "file-v1:318509480:1776964921000000000",
+      "libmudnn_tensor.so": "file-v1:245960024:1776964921000000000",
+      "libmudnn_tensor_binary.so": "file-v1:464900528:1776964921000000000",
+      "libmudnn_tensor_reduce.so": "file-v1:976691800:1776964921000000000",
+      "libmudnn_tensor_unary.so": "file-v1:267473192:1776964921000000000",
+      "libmudnn_xmma.so": "file-v1:623656304:1776964921000000000",
+      "libmudnncxx.so.3.3.0.0": "file-v1:722904:1776964920000000000",
+      "libmusa.so.5.1.0": "file-v1:14360824:1776949056000000000",
+      "libmusart.so.5.1.0": "file-v1:1378536:1776964905000000000"
+    }
+  },
+  "records": [
+    {
+      "op": "bf16_gemm",
+      "m": 1,
+      "n": 1024,
+      "k": 1024,
+      "layout": "kn",
+      "backend": "mudnn"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 1,
+      "n": 3072,
+      "k": 1024,
+      "layout": "kn",
+      "backend": "mudnn"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 1152,
+      "k": 588,
+      "layout": "kn",
+      "backend": "mublas"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 3456,
+      "k": 1152,
+      "layout": "kn",
+      "backend": "mublas"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 1152,
+      "k": 1152,
+      "layout": "kn",
+      "backend": "mublas"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 4304,
+      "k": 1152,
+      "layout": "kn",
+      "backend": "mublas"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 1152,
+      "k": 4304,
+      "layout": "kn",
+      "backend": "mublas"
+    },
+    {
+      "op": "bf16_gemm",
+      "m": 512,
+      "n": 2048,
+      "k": 1152,
+      "layout": "kn",
+      "backend": "mublas"
+    }
+  ]
+}

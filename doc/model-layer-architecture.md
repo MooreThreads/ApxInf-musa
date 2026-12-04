@@ -178,6 +178,14 @@ only on image dimensions.
 
 ### Repacked GEMM weight ownership
 
+PI0.5 BF16 host preparation borrows an already-BF16 CPU tensor for a single
+projection or direct upload. Fused QKV and gate/up projections concatenate their
+output columns directly in BF16, after the same elementwise rounding for F32 or
+F16 inputs. These conversions read typed host slices directly instead of cloning
+an F32 staging vector. This avoids an intermediate F32 concatenation and redundant
+native BF16 conversion. The CUDA upload still creates and owns its device allocation;
+host borrowing does not extend into prepared executions or graph lifetimes.
+
 PI0.5 device linear weights retain cuda-new `RepackedWeight` layout state next
 to their allocation. INT8 row/channel W8A8 loading uses
 `RepackedWeight::upload_row_channel`: the backend checks compiled device capabilities and
@@ -362,7 +370,7 @@ renamed as part of unrelated work.
 | --- | --- |
 | PI0.5 / `VlaRuntime` | CUDA: `model/`, `model_runner/`, `weights/`; explicit preparation policy/status, stale-plan checks and retained-resource tests; `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic` |
 | PI0.5 CPU / `VlaRuntime` | Independent `cpu_pi05/{config,weights,model,runner,load}.rs`; concrete `CpuPi05Model` and `CpuPi05Runner`, FP32 eager reference. See [CPU contract](pi05-cpu-reference.md). |
-| PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto` (resolves to BF16), `bf16`, `int8_dynamic` or `int8_dynamic_no_encode`, while `fp8_static` is rejected before weights load; eager and captured execution, a prepared-shape ledger and a load-time tactic database. See [MUSA backend](musa-backend.md). |
+| PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic`, or `int8_dynamic_no_encode`. `auto` selects static FP8 on MP31 when activation scales are available and BF16 otherwise. Eager and captured execution, a prepared-shape ledger, and a load-time tactic database. See [MUSA backend](musa-backend.md). |
 | Cosmos Policy / `VlaRuntime` | `cuda_cosmos_policy/`; single `model/blocks/bf16.rs` behind `Bf16Blocks`, `weights/{host,bf16}`, and `model_runner/{runner,prepare}`; BF16 LIBERO direct profile, full joint action/future-state/image/value denoising, FP64 solver state and family-owned fixed-profile preparation. [Scope and validation status](cosmos-policy.md) |
 | MiniMax-H3-Image / `ImageRuntime` | `cuda_minimax_h3_image/`; `model/blocks/{int8,text,vae,refiner}`, `weights/{host,bf16,text,vae}`, and `model_runner/{runner,prepare}`; INT8 ConvRot DiT with graph-captured six-step PDD denoise, Qwen3-VL text encoder streamed by DMA from the page-locked checkpoint, and tiled ViT VAE decode. [Scope and validation status](minimax-h3-image.md) |
 | SmolVLA / `VlaRuntime` | `smolvla/`; native BF16 default with optional FP16 tensor-core GEMMs over a BF16 residual stream, two resized RGB views, native HF tokenizer in the Python policy, eager preparation and a 10-step flow schedule |
@@ -370,6 +378,7 @@ renamed as part of unrelated work.
 | WallOSS / `VlaRuntime` | `model/` (`WallossModel` + `ModelVariant` over BF16 and dynamic FP8, `blocks/`), `model_runner/` (`WallossModelRunner`, `prepare.rs`: explicit preparation policy/status, capture during preparation, one implicit plan replaced on shape change), `weights/`; per-request grids via `VlaMetadata::image_grid_thw` kept in the family's plan key; model-reported workspace backed by the config-only `workspace.rs` budget; rejected host requests preserve the cached plan; `check_walloss_module_boundaries.py`. See [WallOSS](walloss.md). |
 | GR00T / `VlaRuntime` | Existing `vla_runtime.rs`, `executor.rs`, precision runtime/executor files and private `backbone/`; not migrated to PI0.5's explicit preparation contract |
 | GR00T on HIP / `VlaRuntime` | `hip_gr00t/` in the PI0.5 layout (`model/`, `model_runner/`, `weights/`); `ModelVariant` dispatch over a `Blocks` seam, audited workspace requirements, `EmbodimentSource` outliving upload, execution-policy-driven capture with graph replay; `check_hip_gr00t_module_boundaries.py` applies the PI0.5 rule set. See [HIP port](hip-gr00t.md) |
+| GR00T / `VlaRuntime`, MUSA | Independent `musa_gr00t/` (`config.rs`, `load.rs`, `model/`, `model_runner/`, `backbone/`, `weights/`); BF16 on M1000/MP22 and S5000/MP31, calibrated static FP8 on MP31, prepared arena, single-active-plan contract. See [MUSA backend](musa-backend.md). |
 | Llama, Qwen3-VL / `LlmTrait` | Existing `general.rs` and family-specific state/decode graph paths; shared autoregressive generation remains in `LlmTrait`, not the VLA runner |
 | Qwen3 / `LlmTrait`, MLX | Independent `metal_qwen3/{config,weights,model}.rs`; exact 0.6B geometry/total context 40960, request-sized KV/RoPE and 256-token decode attention buckets; `bf16-public`, `bf16-compiled` (local functions and decoder blocks), `mixed-w8` (scoped projections, packed tied table, local functions and Q/K Metal fusion). |
 | MiniCPM5 / `LlmTrait`, MLX | Independent `metal_minicpm5/` with `model.rs`, `math.rs`, `weights.rs` and `dspark.rs`; official 2B/ordinary total context 65792, admitting 65536 prompt tokens plus 256 output tokens; request-sized KV/RoPE and 512-token long prefill; DSpark total context 4096; `bf16-public`, `bf16-compiled` (whole decode step and packed residual/norm), explicit `dspark` (compiled draft chain plus target verification). |
@@ -653,3 +662,5 @@ The generic loader only admits model names; it does not interpret variant names.
 CPU CI exercises each policy through AutoPolicy up to the actual native load
 signature and tests the Rust selection/adaptation rules. It does not establish
 GPU numerical or performance parity.
+CUDA GR00T retains its previous implementation; MUSA GR00T is an independent
+port under `musa_gr00t/`.

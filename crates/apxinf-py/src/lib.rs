@@ -172,6 +172,29 @@ fn parse_execution_policy(spec: &str) -> PyResult<ExecutionPolicy> {
     }
 }
 
+/// Split the `calibration` argument into a profile path or a uniform scale.
+///
+/// `PathBuf` (not `String`) so a `pathlib.Path` is accepted as well as a
+/// `str`; PyO3's `PathBuf` extractor goes through `os.fspath`.
+fn split_calibration_spec(
+    spec: Option<PathBuf>,
+    operation: &str,
+) -> PyResult<(Option<PathBuf>, Option<f32>)> {
+    let Some(spec) = spec else {
+        return Ok((None, None));
+    };
+    if let Some(text) = spec.to_str().and_then(|text| text.strip_prefix("uniform:")) {
+        let scale = text.parse::<f32>().map_err(|_| {
+            PyValueError::new_err(format!(
+                "apxinf_py.{operation}: invalid uniform FP8 scale in `{}`",
+                spec.display()
+            ))
+        })?;
+        return Ok((None, Some(scale)));
+    }
+    Ok((Some(spec), None))
+}
+
 fn parse_layout(spec: &str) -> PyResult<ImageLayout> {
     match spec {
         "nhwc" => Ok(ImageLayout::Nhwc),
@@ -885,6 +908,20 @@ struct PreprocessedVlaInput {
 }
 
 impl ModelRunner {
+    fn require_rgb_contract(&self, method: &str) -> PyResult<VlaContract> {
+        if !self.contract.accepts_rgb_u8 {
+            Err(PyValueError::new_err(format!(
+                "apxinf_py.{method}: loaded model accepts preprocessed patches, not RGB"
+            )))
+        } else if self.contract.num_views == 0 || self.contract.image_size == 0 {
+            Err(PyValueError::new_err(format!(
+                "apxinf_py.{method}: variable-grid RGB requires the model policy bridge"
+            )))
+        } else {
+            Ok(self.contract)
+        }
+    }
+
     /// Shared front half of every RGB entry point. Bytes are checked against
     /// the request grids when given (one still frame per view, any patch
     /// grid), otherwise against the fixed `num_views x image_size` contract.
@@ -1478,12 +1515,15 @@ impl ModelRunner {
     ///
     /// * `model` — model name, e.g. `"pi05"`.
     /// * `path` — checkpoint directory or index file.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
-    ///   The selected family and compiled features must support that backend.
+    /// * `device` — `cuda:N` (default), `hip:N`, `musa:N`, `metal:N`
+    ///   (`mlx:N` alias), or `cpu`. The selected family and compiled features
+    ///   must support that backend.
     /// * `model_variant` — family-owned implementation selection for every VLA policy;
-    ///   PI0.5 CPU accepts auto/fp32_reference.
+    ///   PI0.5 CPU accepts `auto`/`fp32_reference`. MUSA PI0.5 `auto` selects
+    ///   `fp8_static` on MP31 when activation scales are available, or `bf16` otherwise.
     /// * `precision` — legacy runtime compatibility; leave auto when using model_variant.
-    /// * `calibration` — optional FP8 calibration json.
+    /// * `calibration` — for FP8: `"uniform:<scale>"` for a uniform activation
+    ///   scale (no calibration file), or a path to a calibration json.
     /// * `tactics` — optional hardware-wide GEMM tactics json.
     /// * `autotune` — tune missing exact GEMM keys from the first real request.
     /// * `sampling_seed` — seed for the implicit device-side noise stream used
@@ -1567,12 +1607,14 @@ impl ModelRunner {
         } else {
             None
         };
+        let (calibration_path, uniform_fp8_scale) = split_calibration_spec(calibration, "load")?;
         let options = LoadOptions {
             model_name: Some(model.to_owned()),
             precision: parse_precision(precision)?,
             model_variant,
             weight_layout_budget_bytes,
-            calibration_path: calibration,
+            calibration_path,
+            uniform_fp8_scale,
             tuning_path: tactics,
             assets: assets.unwrap_or_default(),
             autotune,
@@ -1603,10 +1645,12 @@ impl ModelRunner {
     /// parameters, letting one call sweep 2/3-view, image size, horizon, etc.
     ///
     /// * `model` — model name, e.g. `"pi05"`.
-    /// * `device` — `cuda:N` (default), `metal:N` (`mlx:N` alias), or `cpu`.
-    ///   The selected family and compiled features must support that backend.
+    /// * `device` — `cuda:N` (default), `hip:N`, `musa:N`, `metal:N`
+    ///   (`mlx:N` alias), or `cpu`. The selected family and compiled features
+    ///   must support that backend.
     /// * `model_variant` — CUDA: `bf16` (default), `fp8_static`, or `int8_dynamic`;
-    ///   CPU: explicitly select `auto` or `fp32_reference`.
+    ///   CPU: explicitly select `auto` or `fp32_reference`; MUSA also supports
+    ///   `int8_dynamic_no_encode`.
     /// * `calibration` — for FP8: `"uniform:<scale>"` for a uniform activation
     ///   scale (no calibration file), or a path to a calibration json.
     /// * `tactics` - optional hardware-wide GEMM tactics json.
@@ -1643,7 +1687,7 @@ impl ModelRunner {
         num_flow_steps: usize,
         flow_start_time: f32,
         max_token_len: usize,
-        calibration: Option<String>,
+        calibration: Option<PathBuf>,
         tactics: Option<PathBuf>,
         autotune: bool,
         seed: u64,
@@ -1662,18 +1706,7 @@ impl ModelRunner {
         };
         config.validate().map_err(runtime_err)?;
 
-        let (calibration_path, uniform_fp8_scale) = match calibration {
-            Some(spec) if spec.starts_with("uniform:") => {
-                let scale = spec["uniform:".len()..].parse::<f32>().map_err(|_| {
-                    PyValueError::new_err(format!(
-                        "apxinf_py.random: invalid uniform FP8 scale in `{spec}`"
-                    ))
-                })?;
-                (None, Some(scale))
-            }
-            Some(spec) => (Some(PathBuf::from(spec)), None),
-            None => (None, None),
-        };
+        let (calibration_path, uniform_fp8_scale) = split_calibration_spec(calibration, "random")?;
 
         let options = LoadOptions {
             model_name: Some(model.to_owned()),
@@ -2099,6 +2132,100 @@ impl ModelRunner {
         }
     }
 
+    /// **L1** raw-RGB inference for stateful, fixed-view VLA runtimes.
+    ///
+    /// X-VLA consumes camera frames, a proprioceptive vector, an instruction
+    /// token sequence and a domain id. `rgb_u8` carries one complete frame per
+    /// supplied camera in view order (`1..=num_views` frames); the runtime pads
+    /// the missing views exactly as the reference processor does. `state` is a
+    /// `float32` `[proprio_dim]` vector and `embodiment_id` selects the domain
+    /// row of the checkpoint's domain-aware projections.
+    #[pyo3(name = "infer_rgb_state", signature = (rgb_u8, layout, token_ids, state, embodiment_id, noise=None))]
+    fn infer_rgb_state<'py>(
+        &self,
+        py: Python<'py>,
+        rgb_u8: PyReadonlyArray1<'py, u8>,
+        layout: &str,
+        token_ids: PyReadonlyArray1<'py, u32>,
+        state: PyReadonlyArray1<'py, f32>,
+        embodiment_id: usize,
+        noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let contract = self.require_rgb_contract("infer_rgb_state")?;
+        let layout = parse_layout(layout)?;
+        let frame_bytes = contract.image_size * contract.image_size * 3;
+        let bytes = rgb_u8
+            .as_slice()
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "apxinf_py.infer_rgb_state: rgb_u8 must be C-contiguous uint8",
+                )
+            })?
+            .to_vec();
+        if bytes.is_empty() || bytes.len() % frame_bytes != 0 {
+            return Err(PyValueError::new_err(format!(
+                "apxinf_py.infer_rgb_state: rgb_u8 must contain whole {}x{}x3 frames, got {} bytes",
+                contract.image_size,
+                contract.image_size,
+                bytes.len()
+            )));
+        }
+        let views = bytes.len() / frame_bytes;
+        if views > contract.num_views {
+            return Err(PyValueError::new_err(format!(
+                "apxinf_py.infer_rgb_state: got {views} camera views, model accepts at most {}",
+                contract.num_views
+            )));
+        }
+        let tokens = token_ids
+            .as_slice()
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "apxinf_py.infer_rgb_state: token_ids must be C-contiguous uint32",
+                )
+            })?
+            .to_vec();
+        self.validate_tokens(&tokens)?;
+        let state_data = state.as_slice().map_err(|_| {
+            PyValueError::new_err("apxinf_py.infer_rgb_state: state must be C-contiguous float32")
+        })?;
+        if state_data.is_empty() {
+            return Err(PyValueError::new_err(
+                "apxinf_py.infer_rgb_state: state must be non-empty",
+            ));
+        }
+        let state =
+            Tensor::from_f32(Shape::new(vec![state_data.len()]), state_data).map_err(runtime_err)?;
+        let observation = Observation {
+            vision: VisionObservation::RgbU8 { bytes, layout },
+            token_ids: tokens,
+            state: Some(state),
+            action_mask: None,
+        };
+        let metadata = VlaMetadata {
+            embodiment_id: Some(embodiment_id),
+            ..VlaMetadata::default()
+        };
+        match noise {
+            Some(noise) => {
+                let noise_tensor = self.noise_tensor(noise)?;
+                let request =
+                    VlaRequest::provided_with_metadata(&observation, &noise_tensor, metadata);
+                let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+                self.action_array(py, flat)
+            }
+            None => {
+                let request = VlaRequest::generated_with_metadata(
+                    &observation,
+                    self.next_sampling_rng()?,
+                    metadata,
+                );
+                let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
+                self.action_array(py, flat)
+            }
+        }
+    }
+
     /// Diagnostic variant of [`ModelRunner::infer_rgb`] with model-local phase
     /// timings. Currently only SmolVLA implements the profile.
     #[pyo3(name = "infer_rgb_profiled", signature = (rgb_u8, layout, token_ids, noise=None, action_mask=None, state=None, image_grid_thw=None))]
@@ -2347,7 +2474,9 @@ impl ModelRunner {
 
     #[getter]
     fn patches_per_view(&self) -> usize {
-        self.patch_rows() / self.num_views()
+        self.patch_rows()
+            .checked_div(self.num_views())
+            .unwrap_or(0)
     }
 
     #[getter]
