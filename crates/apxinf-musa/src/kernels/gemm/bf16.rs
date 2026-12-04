@@ -32,6 +32,18 @@ pub fn gemm_bf16(ctx: &MusaContext, activation: &Tensor, weight: &Tensor) -> Res
     Ok(output)
 }
 
+pub fn host_video_down(ctx: &MusaContext, a: &Tensor, w: &Tensor) -> Result<Tensor> {
+    #[cfg(apxinf_musa_available)]
+    if crate::MUSA_ARCH == "mp_22"
+        && require_contraction(ctx, a, w, "HOST FFN")? == (785, 14336, 3072)
+    {
+        let y = matrix_tensor(ctx, 785, 3072, bf16_output(ctx, 785, 3072)?);
+        super::assembly::launch_host_down(ctx, a, w, &y)?;
+        return Ok(y);
+    }
+    gemm_bf16(ctx, a, w)
+}
+
 /// Write `[M, K] @ [K, N] -> [M, N]` into a caller-provided output.
 pub fn gemm_bf16_into(
     ctx: &MusaContext,

@@ -21,6 +21,7 @@ inside ``from_pretrained``, so importing the package stays offline-friendly.
 from __future__ import annotations
 
 from .gr00t import Gr00tPolicy
+from .host import HOSTPolicy
 from .pi05 import Pi05Policy
 from .pi0fast import Pi0FastPolicy
 from .qwen_drive import QwenDrivePolicy
@@ -31,6 +32,7 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "HOSTPolicy",
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",

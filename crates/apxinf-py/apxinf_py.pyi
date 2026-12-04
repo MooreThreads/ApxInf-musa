@@ -15,6 +15,7 @@ class HfTokenizer:
     @staticmethod
     def from_file(path: str) -> "HfTokenizer": ...
     def encode(self, text: str) -> list[int]: ...
+    def encode_with_special_tokens(self, text: str, add_special_tokens: bool) -> list[int]: ...
     def decode(self, token_ids: list[int]) -> str: ...
     def add_tokens(self, tokens: list[str]) -> int: ...
     def token_to_id(self, token: str) -> int | None: ...
@@ -43,7 +44,7 @@ class ModelRunner:
         precision: str = ...,
         calibration: str | os.PathLike[str] | None = ...,
         tactics: str | None = ...,
-        autotune: bool = ...,
+        autotune: bool | None = ...,
         config_json: str | None = ...,
         action_horizon: int | None = ...,
         num_views: int | None = ...,
@@ -54,6 +55,7 @@ class ModelRunner:
         model_variant: str | None = ...,
         weight_layout_budget_bytes: int | None = ...,
         execution: str | None = ...,
+        host_optimize: bool | None = ...,
     ) -> "ModelRunner":
         """Load a checkpoint through the unified ``AutoModel`` frontend.
 
@@ -61,12 +63,16 @@ class ModelRunner:
         ``musa:N``, ``metal:N`` (alias ``mlx:N``), or ``cpu``. Model support
         depends on the selected backend.
         ``precision`` is ``auto`` (default), ``fp8``, ``bf16``, or ``int8``.
+        HOST enables BF16 GEMM autotuning by default. Pass tactics to select a cache directory.
+        host_optimize controls fixed-schedule conditioning, grouped attention
+        writes and the MP22 FFN tile.
+
         ``model_variant`` is the PI0.5 implementation choice: ``auto``,
         ``bf16``, ``fp8_static``, ``int8_dynamic``, or
         ``int8_dynamic_no_encode``; ``auto`` resolves per device (on MUSA:
         ``fp8_static`` on mp_31 when FP8 activation scales are supplied, else
         ``bf16``).
-        ``calibration`` is either a calibration JSON path (``str`` or
+        For PI0.5, ``calibration`` is either a calibration JSON path (``str`` or
         ``os.PathLike``) or ``"uniform:<scale>"`` for a uniform bring-up scale.
         It is consumed by ``model_variant="fp8_static"`` and ignored by the
         other variants.
@@ -173,6 +179,40 @@ class ModelRunner:
         action_mask: npt.NDArray[np.float32] | None = ...,
     ) -> npt.NDArray[np.float32]:
         """Private L0 path used by model-specific policies and parity tests."""
+        ...
+
+    def infer_host(
+        self,
+        current: npt.NDArray[np.float32],
+        task_video: npt.NDArray[np.float32],
+        state: npt.NDArray[np.float32],
+        token_ids: list[int],
+        num_video_frames: int = ...,
+        num_steps: int = ...,
+        seed: int | None = ...,
+        video_noise: npt.NDArray[np.float32] | None = ...,
+        action_noise: npt.NDArray[np.float32] | None = ...,
+        progress_noise: npt.NDArray[np.float32] | None = ...,
+        progress_steps: int | None = ...,
+    ) -> npt.NDArray[np.float32]:
+        """Infer a normalized 24 × 22 HOST action chunk."""
+        ...
+
+    def infer_host_rgb(
+        self,
+        current: npt.NDArray[np.uint8],
+        task_video: npt.NDArray[np.uint8],
+        state: npt.NDArray[np.float32],
+        token_ids: list[int],
+        num_video_frames: int = ...,
+        num_steps: int = ...,
+        seed: int | None = ...,
+        video_noise: npt.NDArray[np.float32] | None = ...,
+        action_noise: npt.NDArray[np.float32] | None = ...,
+        progress_noise: npt.NDArray[np.float32] | None = ...,
+        progress_steps: int | None = ...,
+    ) -> npt.NDArray[np.float32]:
+        """Infer from two uint8 RGB camera views and a two-view uint8 reference clip."""
         ...
 
     def infer_rgb(

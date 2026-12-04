@@ -246,6 +246,25 @@ __global__ void euler_update_bf16_kernel(const __mt_bfloat16* state,
   }
 }
 
+// Match the BF16 rounding between operations in the HOST PyTorch scheduler.
+__global__ void flow_step_bf16_kernel(const __mt_bfloat16* state,
+                                         const __mt_bfloat16* prediction,
+                                         __mt_bfloat16* output, int64_t count,
+                                         float sigma, float dt) {
+  int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (; index < count; index += stride) {
+    const float x = __bfloat162float(state[index]);
+    float v = __bfloat162float(prediction[index]);
+    if (sigma > 0.0f) {
+      const float difference = __bfloat162float(__float2bfloat16(x - v));
+      v = __bfloat162float(__float2bfloat16(difference / sigma));
+    }
+    const float update = __bfloat162float(__float2bfloat16(dt * v));
+    output[index] = __float2bfloat16(x + update);
+  }
+}
+
 // Position embedding: add a per-position row to a row-per-token projection,
 // plus an optional per-column bias, rounded once.
 //
@@ -289,8 +308,9 @@ __global__ void add_position_bf16_kernel(const __mt_bfloat16* projection,
 // never a 64-bit modulo (see `add_position_bf16_kernel`); every row-block with
 // the same `blockIdx.x` reads the same run of `channel_scale`, which
 // broadcasts out of L2.
+template <class Scale>
 __global__ void mul_channels_bf16_kernel(const __mt_bfloat16* input,
-                                         const float* channel_scale,
+                                         const Scale* channel_scale,
                                          __mt_bfloat16* output, int rows,
                                          int cols) {
   const int stride = blockDim.x * gridDim.x;
@@ -299,7 +319,7 @@ __global__ void mul_channels_bf16_kernel(const __mt_bfloat16* input,
     for (int col = blockIdx.x * blockDim.x + threadIdx.x; col < cols;
          col += stride) {
       output[base + col] = __float2bfloat16(
-          __bfloat162float(input[base + col]) * channel_scale[col]);
+          __bfloat162float(input[base + col]) * static_cast<float>(channel_scale[col]));
     }
   }
 }
