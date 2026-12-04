@@ -12,6 +12,13 @@ with an evolving agentic workflow that radically simplifies custom model develop
 - embodied AI is highest priority, VLA/WAM models on Jetson/DriveOS Thor/Orin
 - Agentically optimized CUDA Kernels
 
+This repository carries the Moore Threads MUSA backend (`apxinf-musa`) next to
+the CUDA, HIP and MLX backends: MUSA-native PI0.5, GR00T N1.7 and experimental
+Qwen3-VL runners, with BF16, INT8 and static FP8 inference on MTT M1000
+(`mp_22`) and MTT S5000 (`mp_31`). See the
+[MUSA backend guide](doc/musa-backend.md) for the build contract, generation
+selection and measurement boundaries.
+
 The first version of ApxInf ships with highly optimized PI-0.5 VLA model on Jetson Thor &
 Orin devices, and supports BF16, FP8 and INT8 precisions.
 
@@ -47,7 +54,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
       <td>
         <ul style="margin-left: 0; padding-left: 16px;">
           <li>Qwen3.8-27B ✅</li>
-          <li>Qwen3-VL ✅</li>
+          <li>Qwen3-VL (experimental, module-only) ⚠️</li>
         </ul>
       </td>
       <td>
@@ -65,17 +72,28 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
           </li>
           <li>Apple Metal
           </li>
-          <li>Moore Threads MUSA
-          </li>
         </ul>
       </td>
     </tr>
   </tbody>
 </table>
 
+### Moore Threads MUSA support
+
+| Model | MTT M1000 (`mp_22`) | MTT S5000 (`mp_31`) |
+|---|---|---|
+| PI0.5 | BF16, INT8 W8A8 | BF16, static FP8 |
+| GR00T N1.7 | BF16 | BF16, static FP8 |
+| Qwen3-VL 2B | BF16 (experimental, module-only) | BF16 (experimental, module-only) |
+
 ## Quick start
 
 Make sure you have ApxInf built and installed, see [Build ApxInf](#build-apxinf) for instructions.
+
+A device is `musa` or `musa:<index>` wherever a device string is taken (`cuda:N`
+and `metal:N` select the other backends). Use one card per process; the MUSA
+execution context belongs to the thread that created it. MUSA builds are
+described under [Build ApxInf](#build-apxinf).
 
 ### Native Apple Silicon text inference
 
@@ -183,6 +201,23 @@ and that model's tokenizer/normalizer assets); none ships with this package.
 Resize, tokenization, normalization, and the flow sampler all run inside `infer`
 — pass raw frames.
 
+On MUSA, pass the device explicitly and, for static FP8, the calibration:
+
+```python
+policy = AutoPolicy.from_pretrained(
+    "<path-to-model>",
+    model_variant="fp8_static",   # bf16 | int8_dynamic | fp8_static
+    device="musa:0",
+    calibration="<path-to-calibration.json>",
+)
+```
+
+For INT8 W8A8, set the equalization table before loading:
+
+```bash
+export APXINF_INT8_EQUALIZATION=configs/pi05_int8_equalization_q50_g60_d60.json
+```
+
 ### Run X-VLA
 
 X-VLA checkpoints dispatch through the same `AutoPolicy` entry point
@@ -237,6 +272,12 @@ from openpi_client import websocket_client_policy
 client = websocket_client_policy.WebsocketClientPolicy("127.0.0.1", 8000)
 actions = client.infer(observation)["actions"]
 ```
+
+On MUSA the server is serial (one request at a time) because the engine handle
+is thread-bound; run one server per card. A request that carries a fixed
+`"noise"` latent is reproducible within that server. See
+[MUSA serving](doc/musa-backend.md#serving-on-musa) for the load-bearing flags
+on OpenPI exports.
 
 ## Performance
 
@@ -312,11 +353,27 @@ One or two views, batch 1. Best recorded P50.
 
 ### Moore Threads MUSA
 
-On M1000, the measured two-view graph P50 is 304.96 ms for PI0.5 INT8
-and 266.735 ms for GR00T N1.7 BF16. On S5000, static FP8 reaches 21.92 ms
-for PI0.5 and 16.0896 ms for GR00T N1.7. These use MUSA-specific benchmark
-fixtures; see the [MUSA performance report](doc/musa-backend.md#performance)
-for measurement boundaries, accuracy and tactics provenance.
+Measured p50 on commit `7bca333`; PI0.5 is L0 model latency and GR00T is
+model-core latency, both with two camera views:
+
+| Model | Device | Precision | p50 |
+|---|---|---|---:|
+| PI0.5 | M1000 (`mp_22`) | BF16, graph | 456.41 ms |
+| PI0.5 | M1000 (`mp_22`) | INT8 W8A8, graph+tactics | **306.13 ms** |
+| PI0.5 | MTT S5000 (`mp_31`) | BF16, graph | 35.05 ms |
+| PI0.5 | MTT S5000 (`mp_31`) | static FP8, graph | **21.88 ms** |
+| GR00T N1.7 | M1000 (`mp_22`) | BF16, graph | 269.0079 ms |
+| GR00T N1.7 | MTT S5000 (`mp_31`) | BF16, graph | 21.8372 ms |
+| GR00T N1.7 | MTT S5000 (`mp_31`) | static FP8, graph | **16.0338 ms** |
+
+Conditions: PI0.5 warmup 5 / samples 20 (2026-12-05), GR00T warmup 10 /
+iterations 100, 3 repetitions (M1000 and S5000 2026-12-05). PI0.5 uses 10
+PaliGemma tokens, 10 flow steps and action horizon 10; GR00T uses the 145-token
+preprocessed fixture. Accuracy cosine: PI0.5 INT8
+0.99936157 / FP8 0.99931780; GR00T FP8 0.99994476 (gate 0.999). PI0.5 remains
+above 16.67 ms on both devices. M1000 data: MTT E300 64 GB module with
+compute-only high-performance mode enabled. Full matrix, tactics provenance and
+measurement commands: [MUSA backend](doc/musa-backend.md#performance).
 
 ### Qwen3.8-27B-NVFP4
 
@@ -445,9 +502,46 @@ toolchain. If `nvcc --version` or `cargo --version` fails, set them up first:
 - [NVIDIA build environment](#nvidia-build-environment)
 - [Rust toolchain](#rust-toolchain)
 
-For Moore Threads GPUs, use the `musa` feature and set `APXINF_MUSA_ARCH` to
-`mp_22` for M1000 or `mp_31` for S5000. The [MUSA backend guide](doc/musa-backend.md)
-lists toolkit setup, supported model variants, wheel builds, and launch examples.
+### Moore Threads MUSA build
+
+Prerequisites: a Linux x86_64 host, a MUSA driver and toolkit, and a Rust
+toolchain. `MUSA_PATH` selects the toolkit; without it `apxinf-musa` builds an
+inert no-device configuration and reports `MUSA_AVAILABLE = false`. The build
+targets one generation: set `APXINF_MUSA_ARCH=mp_22` for M1000 or `mp_31` for
+S5000; an unknown explicit value is refused rather than guessed.
+
+```bash
+export MUSA_PATH=<path-to-musa-toolkit>
+export APXINF_MUSA_ARCH=mp_22          # or mp_31
+cargo build --release --features musa  # CLI / Rust examples
+```
+
+Build and install the Python wheel:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install maturin
+CARGO_TARGET_DIR=target/wheel maturin build --release --features musa \
+  --auditwheel skip -m crates/apxinf-py/Cargo.toml
+pip install --force-reinstall --no-deps target/wheel/wheels/apxinf_py-*.whl
+pip install -e "python/apxinf[serving]"
+```
+
+Feature variants:
+
+- `musa-mttx` links the MTTX range markers for profiling; see
+  [MUSA profiling with MTTX](doc/pi05-mttx.md).
+- `musa-tilelang` generates the TileLang operators and requires the TileLang
+  toolchain; a missing toolchain with the feature on is a hard error.
+
+Confirm the build reaches the card without loading weights:
+
+```bash
+cargo run -p apxinf-musa --example device_report 0
+```
+
+The [MUSA backend guide](doc/musa-backend.md) lists the supported model
+variants, the INT8/FP8 routes, capture, tactics and launch examples.
 
 
 ## Using ApxInf from Python
@@ -621,6 +715,10 @@ during repository updates. To reproduce the officially reported performance,
 download OpenPI's LIBERO `norm_stats.json` separately as shown above and pass it
 explicitly with `--norm-stats`.
 
+On MUSA, evaluate in process with `--device musa:0`; FP8 evaluation uses
+`--precision fp8_static --calibration <profile>`. No MUSA LIBERO success-rate
+result is published here.
+
 ### Run
 
 The rollout needs LIBERO and MuJoCo:
@@ -779,6 +877,52 @@ synthetic observation or measurement layers.
 
 For one-step evaluation, please refer to `doc/run_warmstart_with_onestep.md`
 
+### Moore Threads MUSA
+
+Run MUSA benchmarks from the repository root so `configs/tuning` resolves. Use
+`--execution require-graph` for the published numbers and do not run two
+measurements on the same card concurrently.
+
+PI0.5, M1000, INT8 W8A8 (best):
+
+```bash
+APXINF_INT8_EQUALIZATION=configs/pi05_int8_equalization_q50_g60_d60.json \
+python scripts/bench_pi05_musa.py --layer l0,l1 \
+  --checkpoint <checkpoint> --device musa:0 --model-variant int8_dynamic \
+  --execution require-graph --tactics configs/tuning/musa/m1000-mp22 \
+  --warmup 5 --samples 20 --reference <gold-bundle> \
+  --out <out>/pi05-m1000-int8.json
+```
+
+PI0.5, MTT S5000, static FP8 (best):
+
+```bash
+python scripts/bench_pi05_musa.py --layer l0,l1 \
+  --checkpoint <checkpoint> --device musa:0 --model-variant fp8_static \
+  --calibration <calibration.json> --execution require-graph \
+  --warmup 5 --samples 20 --reference <gold-bundle> \
+  --out <out>/pi05-s5000-fp8.json
+```
+
+GR00T N1.7, MTT S5000, static FP8 (best; repeat three times and take the median):
+
+```bash
+APXINF_MUSA_ARCH=mp_31 cargo build --release -p apxinf-model --features musa \
+  --example gr00t_bench_musa
+
+python scripts/gr00t/bench_apxinf_musa_rust.py --precision fp8 \
+  --binary target/release/examples/gr00t_bench_musa --device 0 \
+  --checkpoint <checkpoint> --backbone <backbone> --fixture <fixture> \
+  --calibration <profile> --execution require-graph \
+  --warmup 10 --iterations 100 --reference <debug.npz> \
+  --output <out>/gr00t-s5000-fp8-r1.json
+```
+
+For M1000 use `APXINF_MUSA_ARCH=mp_22` and `--precision bf16`. The shared
+database at `configs/tuning/musa/` is loaded by default; pass `--tactics` only
+to name a different directory. The scripts write JSON reports; generated
+results are not part of this repository.
+
 
 ## NVIDIA build environment
 
@@ -810,6 +954,18 @@ rustup default stable
 
 Built with Rust 1.95 and 1.96; no minimum supported version is declared.
 
+## Documentation
+
+MUSA-specific authorities:
+
+- [MUSA backend](doc/musa-backend.md) — build, generations, BF16/INT8/FP8 routes, capture, tactics and performance.
+- [GR00T N1.7](doc/gr00t-n1.7.md) — model scope, MUSA runner, FP8 calibration and benchmark.
+- [PI0.5 FP8 calibration](doc/pi05-fp8-calibration.md) — calibration JSON, observation sampling and loading.
+- [TileLang kernels](doc/tilelang-kernels.md) — definitions, generation, inventory and dispatch.
+- [MUSA profiling with MTTX](doc/pi05-mttx.md) — markers, `msys` capture and known reading defects.
+- [apxinf-musa status](crates/apxinf-musa/README.md) — backend status summary.
+- [Tuning databases](configs/tuning/README.md) — layout, binding and autotune.
+
 ## Acknowledgement
 
 > [!TIP]
@@ -836,7 +992,8 @@ please open an issue or a pull request so we can properly credit you.
 
 ## License
 
-Apache 2.0. Vendored third-party components retain their own licenses.
+Apache 2.0. Vendored third-party components retain their own licenses; see
+`LICENSE` and `NOTICE`.
 
 
 ## Community

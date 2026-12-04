@@ -26,12 +26,10 @@ graph lifetime, and the flow schedule.
 Not validated: single-camera input, and sequence lengths other than the
 measured 145-token profile.
 
-`model_variant="auto"` selects BF16 on both platforms. Unsupported combinations
-fail at load time; they never silently fall back to another precision.
-For musa, `precision="auto"` selects BF16 on every platform. Unsupported combinations
-fail at load time; they never silently fall back to another precision. Static
-FP8 is an explicit deployment choice that also requires a calibration profile
-matching the weights and processor resources.
+`model_variant="auto"` selects BF16 on every supported platform. Unsupported
+combinations fail at load time; they never silently fall back to another
+precision. Static FP8 is an explicit deployment choice that also requires a
+calibration profile matching the weights and processor resources.
 
 AMD GPUs run the independent HIP port `hip_gr00t/` (registered as
 `Gr00tN1d7-hip`), not the CUDA executor pair below — the same accuracy
@@ -217,12 +215,12 @@ not copied into the read-only checkpoint and is not committed to this tree.
 | Orin | BF16 | 75.778 ms | 84.864 ms |
 | Orin | W8A8 | 56.711 ms | 64.924 ms |
 | gfx1151 (HIP, BF16, graph) | BF16 | — | 73.1 ms |
-| MTT M1000 (MUSA) | BF16 | — | 266.735 ms |
-| MTT S5000 (MUSA) | BF16 | — | 21.8226 ms |
-| MTT S5000 (MUSA) | static FP8 | — | **16.0896 ms** |
+| MTT M1000 (MUSA) | BF16 | — | 269.0079 ms |
+| MTT S5000 (MUSA) | BF16 | — | 21.8372 ms |
+| MTT S5000 (MUSA) | static FP8 | — | **16.0338 ms** |
 
 The MUSA rows are the 145-token preprocessed fixture, two views, `require-graph`,
-warmup 10 / iterations 100, 3 repetitions, on commit `8e0fac0`; the M1000 data
+warmup 10 / iterations 100, 3 repetitions, on commit `7bca333`; the M1000 data
 uses the MTT E300 64 GB module with compute-only high-performance mode enabled
 (the card held ~6.4 GiB), and the S5000 was idle. They are not the LIBERO simulator;
 see `doc/musa-backend.md#performance` for the route, tactics database, capture
@@ -280,8 +278,8 @@ grids, explicit processor-owned initial noise, and preprocessed tensors from
 the official processor. BF16 runs on every generation; calibrated static
 FP8 runs only on native-E4M3 hardware (`MP31`, S5000/S4000) and is rejected at
 load on `MP22` and on builds without the muDNN FP8 route. INT8 is rejected on
-MUSA. `precision="auto"` stays BF16; FP8 is an explicit choice that requires a
-calibration profile matching the weights and processor resources.
+MUSA. `model_variant="auto"` stays BF16; FP8 is an explicit choice that requires
+a calibration profile matching the weights and processor resources.
 
 Build the native runner for the target MUSA generation, then use the Python
 script only as a launcher and report/parity wrapper:
@@ -504,6 +502,10 @@ Minimum release gates are:
   (`--reference-noise`, for example the Orin `inputs.npz`);
   `--allow-missing-noise` is an explicit exemption.
 - Every output must be finite and have the exact expected shape.
+
+The current Orin gold parity on the 145-token fixture is cosine
+`0.9999962154`, relative L2 `0.0027513`, and maximum absolute error
+`0.01953125`.
 
 One-view constructed inputs are used for performance; they are never used
 for LIBERO closed-loop task evaluation. The

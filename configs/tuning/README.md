@@ -41,6 +41,16 @@ They contain only `tactics.json`; no `tuning_report.json` or version-qualified
 subdirectory is shipped. Records are bound to `kernel_build_id`, the MP
 generation, the device name and the toolkit version numbers; a stale database
 is ignored with a printed reason rather than silently used.
+
+The unversioned `<device-name-lowercased>-mp<mp>/` directory is the
+hardware-class baseline. Loaded through the default device path it is portable:
+the machine-local `library_versions.binaries` fingerprints are skipped, while
+`kernel_build_id`, the MP generation, the device name and the `musa`/`mublas_lt`
+version numbers are still checked. A version-qualified
+`musa<ver>-mublaslt<ver>/` directory and an explicit `--tactics`/`from_tactics`
+path are strict and also compare the binary fingerprints. Regenerate the
+database on the target machine after changing kernel sources or the toolkit
+installation.
 `scripts/bench_pi05_musa.py --autotune` writes a database, and `--tactics DIR`
 names one explicitly. Resolve `configs/tuning` from the repository root.
 
