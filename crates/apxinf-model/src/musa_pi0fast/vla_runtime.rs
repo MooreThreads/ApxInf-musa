@@ -15,15 +15,15 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use apxinf_core::{DType, Device, Error, Result, Tensor};
+use apxinf_core::{Device, Error, Result, Tensor};
 
 use crate::auto::{LoadOptions, LoadedModel, ModelPrecision};
 use crate::vla::{
-    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, ImageLayout, Observation,
-    PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaRequest, VlaRuntime,
+    Action, ExecutionMode, ExecutionPolicy, InferenceSpec, Observation, PreparationStatus,
+    PreparedInference, VlaContract, VlaRequest, VlaRuntime,
 };
 
-use super::backend::{ops, Context as MusaContext, DeviceBuffer as MusaBuffer};
+use super::backend::Context as MusaContext;
 use super::prepared::{self, Pi0FastPreparedInference};
 use super::{Pi0FastBf16Runtime, Pi0FastConfig, Pi0FastWeights, StaticBf16Pi0FastWeights};
 
@@ -42,10 +42,9 @@ pub struct Pi0FastVlaRuntime {
     backend: Arc<MusaContext>,
     config: Arc<Pi0FastConfig>,
     runtime: Arc<Pi0FastBf16Runtime>,
-    /// Implicit fixed-shape plans for `stop_token`-free calls, most recently
-    /// used first. A plan's shapes include the prompt length, so one plan
-    /// serves one length; a few are kept so alternating prompts do not rebuild
-    /// on every call.
+    /// Implicit fixed-shape plans, most recently used first. A plan's shapes
+    /// include the prompt length, so one plan serves one length; a few are kept
+    /// so alternating prompts do not rebuild on every call.
     prepared: RefCell<Vec<(InferenceSpec, Pi0FastPreparedInference)>>,
 }
 
@@ -61,91 +60,22 @@ impl Pi0FastVlaRuntime {
         ]
     }
 
-    fn device_tokens(&self, tokens: &[u32]) -> Result<MusaBuffer> {
-        let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_ne_bytes()).collect();
-        let buffer = MusaBuffer::alloc(bytes.len(), self.backend.device_id()).map_err(Error::Other)?;
-        buffer.copy_from_host(&bytes).map_err(Error::Other)?;
-        Ok(buffer)
-    }
-
-    /// Materialize the observation's camera input as device patches.
-    ///
-    /// π0-FAST's patch tensor is FP32 because PaliGemma runs the SigLIP patch
-    /// embedding at FP32 precision; see [`super::VisionPatchEmbeddingF32`].
-    /// Unlike PI0.5, the RGB gather here writes f32 directly rather than
-    /// rounding each pixel to BF16 first.
-    fn device_patches(&self, observation: &Observation) -> Result<Tensor> {
-        match &observation.vision {
-            VisionObservation::Patches(tensor) => {
-                if tensor.dtype() != DType::F32 {
-                    return Err(Error::Other(format!(
-                        "π0-FAST expects FP32 patches, got {}",
-                        tensor.dtype()
-                    )));
-                }
-                apxinf_musa::transfers::to_device(tensor, self.backend.device_id())
-            }
-            VisionObservation::RgbU8 { bytes, layout } => {
-                let config = &self.config;
-                let mut patches =
-                    apxinf_musa::transfers::to_device(
-                        &Tensor::zeros(self.patch_shape().to_vec(), DType::F32),
-                        self.backend.device_id(),
-                    )?;
-                // Stream-ordered: the gather below launches asynchronously and
-                // reads these bytes after this binding is dropped, so the free
-                // has to queue behind it rather than return the block at once.
-                let images = MusaBuffer::alloc_on(self.backend.as_ref(), bytes.len())
-                    .map_err(Error::Other)?;
-                images.copy_from_host(bytes).map_err(Error::Other)?;
-                let geometry = ops::GatherPatchGeometry {
-                    views: config.effective_views(),
-                    image_size: config.image_size,
-                    patch_size: config.patch_size,
-                    nhwc: matches!(layout, ImageLayout::Nhwc),
-                };
-                ops::gather(
-                    &self.backend,
-                    ops::GatherArgs::rgb_to_patches(&images, &mut patches, geometry),
-                )?;
-                Ok(patches)
-            }
-        }
-    }
-
-    /// Validate one Observation and materialize its device patches and tokens.
-    fn device_inputs(&self, observation: &Observation) -> Result<(Tensor, MusaBuffer)> {
-        observation.validate()?;
-        if observation.token_ids.len() > self.config.max_token_len {
-            return Err(Error::Other(format!(
-                "π0-FAST token count {} exceeds maximum {}",
-                observation.token_ids.len(),
-                self.config.max_token_len
-            )));
-        }
-        let patches = self.device_patches(observation)?;
-        let tokens = self.device_tokens(&observation.token_ids)?;
-        Ok((patches, tokens))
-    }
-
     fn run(&self, observation: &Observation, stop_token: Option<u32>) -> Result<Vec<u32>> {
-        if stop_token.is_none() {
-            return self.run_prepared(observation);
-        }
-        let (patches, tokens) = self.device_inputs(observation)?;
-        self.runtime
-            .infer(&patches, &tokens, observation.token_ids.len(), stop_token)
+        self.run_prepared(observation, stop_token)
     }
 
     /// Run the fixed-shape plan for this observation, building it on first use.
     ///
-    /// A request that carries a `stop_token` takes the eager runtime path
-    /// instead: the loop then reads one id per step and ends at the terminator,
-    /// which skips most of the 256-step budget on real prompts. The plan has no
-    /// such branch — replaying it always decodes the whole budget — so routing
-    /// a stop-token request through it would trade ~90% more decode steps for
-    /// the per-step readback it saves.
-    fn run_prepared(&self, observation: &Observation) -> Result<Vec<u32>> {
+    /// A `stop_token` changes only how long the host lets the decode go on: the
+    /// plan replays its one recorded step and reads a single id back after each
+    /// replay, so it ends at the terminator like the eager loop while a stop-free
+    /// request still runs the whole budget without a readback. Both take this
+    /// path; the difference is that one reads `n` ids and the other none.
+    fn run_prepared(
+        &self,
+        observation: &Observation,
+        stop_token: Option<u32>,
+    ) -> Result<Vec<u32>> {
         observation.validate()?;
         let spec = observation.inference_spec();
         let mut cache = self.prepared.borrow_mut();
@@ -164,7 +94,7 @@ impl Pi0FastVlaRuntime {
             let entry = cache.remove(index);
             cache.insert(0, entry);
         }
-        cache[0].1.run_tokens(observation)
+        cache[0].1.run_tokens(observation, stop_token)
     }
 
     fn token_tensor(&self, tokens: &[u32]) -> Result<Tensor> {

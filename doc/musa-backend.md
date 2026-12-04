@@ -29,16 +29,47 @@ which is why every figure here names the run it came from.
 
 π0-FAST is BF16 only: `auto` and `bf16` resolve to the same compute path, and
 the family refuses FP8 because its argmax decoder has no error budget for a
-guessed activation scale. A prepared plan captures the prefix and the entire
-decode loop — the argmax-to-embedding feedback stays on device — so the only
-host transfer in the captured path is the public token output. A request that
-asks for a `stop_token` uses the eager runtime path instead, which reads one id
-per step so it can end the stream early.
+guessed activation scale. A prepared plan records two graphs: the **prefix**
+(vision tower, prompt, first argmax) and **one decode step**. The step is
+recorded once and replayed at every depth, because no launch argument changes
+with the depth: the RoPE row is read from a device counter the recorded step
+advances itself, and the attention kernel reads the valid KV length from a
+device word and masks the rows past it. The KV caches are allocated to the
+longest sequence up front, so that length is the only thing that separates a
+valid row from an unwritten one. The argmax-to-embedding feedback stays on
+device, so the host transfer in the captured path is the public token output —
+plus one 4-byte read per replayed step when the request carries a `stop_token`,
+which is how the stream ends at the terminator without decoding the rest of the
+budget. With and without a stop token the request takes the same plan.
 
-The prepared plan captures the whole traversal, patchification and the FP32
-SigLIP patch GEMM included. MUSA 5.1 rejected stream capture of muBLAS's FP32
+The device-side KV length is the MP22 assembly attention's alone; on another
+route there is no step to record and the plan takes the eager fallback.
+
+Measured on M1000 (mp_22), π0-FAST BF16, 2 views, 40-token prompt, through the
+Python binding's policy entry point on a random frame. A random frame never
+emits the FAST terminator, so the stop rows use the stream's own ids:
+
+| | single-step graph | whole-stream graph | eager |
+|---|---|---|---|
+| first request after load (builds the plan) | 23.4 s | 61.4 s | — |
+| `stop_token` on the 1st id (prefix only), p50 of 20 | 0.389 s | not offered | 0.43 s |
+| `stop_token` on the 8th id, p50 of 20 | 0.754 s | not offered | 0.75 s |
+| whole 256-id budget, p50 of 5 | 13.79 s | 13.65 s | — |
+
+The two graph plans cost the same per step (about 53 ms): the recorded step
+always runs the attention over the full cache and masks, where the eager loop
+narrows the cache first. What the single-step plan changes is that a request
+with a `stop_token` now replays a graph and returns after as many steps as the
+stream is long, instead of running eager.
+
+The recorded prefix covers patchification and the FP32 SigLIP patch GEMM too.
+MUSA 5.1 rejected stream capture of muBLAS's FP32
 path; 5.2 accepts it, so the plan keeps no eager prologue (the probe in
 `kernels/gemm/f32.rs` pins the capability).
+
+`stop_token_ends_the_replayed_decode_early` in the same file checks that the
+plan stops on the first id and on a mid-stream id, after as many replays as
+there are ids before it.
 
 The decoded stream is checked against a PyTorch reference rather than only
 against a second run of the port. `scripts/pi0fast_torch_reference.py` loads the

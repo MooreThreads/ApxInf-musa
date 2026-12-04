@@ -134,7 +134,7 @@ fn matches_the_torch_eager_reference_token_for_token() {
     let decoded = ids(
         &runtime
             .infer_action_tokens(&request(&observation), Some(u32::MAX))
-            .expect("eager π0-FAST inference"),
+            .expect("π0-FAST inference"),
     );
     assert_eq!(decoded.len(), contract.action_shape[1]);
     let window = REFERENCE_TOKENS.len();
@@ -151,15 +151,39 @@ fn matches_the_torch_eager_reference_token_for_token() {
 fn prepared_graph_matches_the_eager_path_token_for_token() {
     let runtime = load();
     let contract = runtime.contract();
-    let observation = rgb_observation(&contract, true);
+    // The reference prompt: a four-token prompt decodes a run of pad ids whose
+    // near-tied logits are no basis for an exact comparison.
+    let observation = reference_observation(&contract);
     let spec = observation.inference_spec();
 
-    // A stop id that never occurs keeps the eager label but runs every step.
-    let eager = runtime
-        .infer_action_tokens(&request(&observation), Some(u32::MAX))
-        .expect("eager π0-FAST inference");
-    let eager_ids = ids(&eager);
+    // The reference is an explicitly eager plan: the implicit plan the public
+    // entry point builds is the path under test, not the reference.
+    let eager_plan = runtime
+        .prepare_with_policy(&spec, ExecutionPolicy::Eager)
+        .expect("π0-FAST eager plan");
+    assert!(
+        matches!(
+            eager_plan.status(),
+            PreparationStatus::Ready {
+                mode: ExecutionMode::Eager,
+                ..
+            }
+        ),
+        "ExecutionPolicy::Eager must produce an eager plan, got {:?}",
+        eager_plan.status()
+    );
+    let eager_ids = ids(
+        &eager_plan
+            .run(&request(&observation))
+            .expect("eager π0-FAST inference")
+            .tensor(),
+    );
     assert_eq!(eager_ids.len(), contract.action_shape[1]);
+    assert_eq!(
+        &eager_ids[..REFERENCE_TOKENS.len()],
+        REFERENCE_TOKENS.as_slice(),
+        "the eager plan must decode the PyTorch-eager reference's stream"
+    );
 
     let plan = runtime
         .prepare_with_policy(&spec, ExecutionPolicy::RequireGraph)
@@ -234,20 +258,37 @@ fn prepared_plan_reads_new_inputs_and_is_repeatable() {
 
 #[test]
 #[ignore = "needs a MUSA device and APXINF_PI0FAST_CKPT"]
-fn eager_stop_token_truncates_the_decoded_stream() {
+fn stop_token_ends_the_replayed_decode_early() {
     let runtime = load();
     let contract = runtime.contract();
-    let observation = rgb_observation(&contract, true);
+    let observation = reference_observation(&contract);
     let full = ids(
         &runtime
             .infer_action_tokens(&request(&observation), Some(u32::MAX))
-            .expect("eager π0-FAST inference"),
+            .expect("π0-FAST inference"),
     );
-    let stop = full[0];
-    let truncated = ids(
-        &runtime
-            .infer_action_tokens(&request(&observation), Some(stop))
-            .expect("eager π0-FAST inference with a stop token"),
+    assert_eq!(full.len(), contract.action_shape[1]);
+    // The no-stop entry point shares the plan and must decode the same stream.
+    assert_eq!(
+        ids(
+            &runtime
+                .infer(&request(&observation))
+                .expect("π0-FAST inference")
+                .tensor(),
+        ),
+        full
     );
-    assert_eq!(truncated, vec![stop]);
+    // Both plans reach this through the same implicit graph plan, stop token or
+    // not: one recorded step, replayed until the host reads the terminator.
+    let run = |stop| {
+        ids(
+            &runtime
+                .infer_action_tokens(&request(&observation), Some(stop))
+                .expect("π0-FAST inference with a stop token"),
+        )
+    };
+    // First id: the prefix's own sample, before any step is replayed.
+    assert_eq!(run(full[0]), vec![full[0]]);
+    // Mid-stream: several replays, then the stream stops on the id.
+    assert_eq!(run(full[7]), full[..8].to_vec());
 }
