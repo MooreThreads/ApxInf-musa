@@ -583,8 +583,8 @@ impl AutoModel {
         }
 
         if matches!(
-            model_name,
-            "gr00t" | "gr00t_n1_7" | "Gr00tN1d7" | "gr00t-musa"
+            family_name(model_name),
+            "gr00t" | "gr00t_n1_7" | "Gr00tN1d7"
         ) {
             #[cfg(feature = "musa")]
             if matches!(device, Device::Musa(_)) {
@@ -1196,6 +1196,35 @@ mod tests {
                     "Gr00tN1d7 on HIP did not resolve to the registered factory: {error}"
                 );
             }
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// On MUSA, the qualified spellings must reach `musa_gr00t::load` rather
+    /// than falling through to a registry lookup that has no MUSA GR00T entry.
+    #[cfg(feature = "musa")]
+    #[test]
+    fn gr00t_musa_resolves_from_config_json_through_the_loader() {
+        let path = temporary_directory("gr00t-musa-routing");
+        std::fs::write(path.join("config.json"), r#"{"model_type": "Gr00tN1d7"}"#).unwrap();
+        for name in ["gr00t-musa", "Gr00tN1d7-musa", "gr00t_n1_7-musa"] {
+            let options = LoadOptions {
+                model_name: Some(name.into()),
+                model_variant: Some("auto".into()),
+                ..LoadOptions::default()
+            };
+            let error = match AutoModel::load_model(Device::Musa(0), &path, &options) {
+                Ok(_) => panic!("an empty directory cannot load as GR00T"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                !error.contains("does not yet support model_variant"),
+                "model_variant was rejected before the GR00T loader for {name}: {error}"
+            );
+            assert!(
+                !error.contains("no model implementation"),
+                "{name} did not resolve to the MUSA GR00T loader: {error}"
+            );
         }
         std::fs::remove_dir_all(path).unwrap();
     }
