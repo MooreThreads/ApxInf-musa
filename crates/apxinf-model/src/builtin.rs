@@ -14,6 +14,11 @@ use crate::registry;
 /// Register every implementation shipped in this crate. Re-registering is
 /// harmless and keeps `AutoModel::load_model` self-contained for users.
 pub fn register_builtin_models() {
+    #[cfg(feature = "musa")]
+    {
+        registry::register_native("sla", crate::musa_sla::load);
+        registry::register_native("sla-musa", crate::musa_sla::load);
+    }
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
     registry::register("metal_clef", crate::metal_clef::load);
     #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]

@@ -22,12 +22,14 @@ from __future__ import annotations
 
 from .gr00t import Gr00tPolicy
 from .pi05 import Pi05Policy
+from .sla import SlaPolicy
 from .pi0fast import Pi0FastPolicy
 from .qwen_drive import QwenDrivePolicy
 from .smolvla import SmolVlaPolicy
 from .walloss import WallossPolicy
 
 __all__ = [
+    "SlaPolicy",
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
