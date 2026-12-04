@@ -672,6 +672,33 @@ pub fn contiguous_rows(
         .map_err(musa_error)
 }
 
+/// BF16 GELU with the tanh approximation (OpenWAM FFN activation).
+pub fn gelu_bf16(ctx: &MusaContext, input: &Tensor) -> Result<Tensor> {
+    require_dtype_on(ctx, input, DType::BF16, "elementwise.gelu_bf16", "input")?;
+    let output = output_tensor(
+        ctx,
+        input.shape().clone(),
+        DType::BF16,
+        crate::workspace::output_buffer(ctx, input.size_in_bytes())?,
+    );
+    #[cfg(apxinf_musa_available)]
+    {
+        let count = checked_i64("elementwise.gelu_bf16", "count", input.numel())?;
+        let status = unsafe {
+            ffi::custom::apxinf_musa_gelu_bf16(
+                tensor_ptr(input)?,
+                tensor_ptr(&output)?,
+                count,
+                ctx.stream().handle(),
+            )
+        };
+        check_native(status, "elementwise.gelu_bf16")?;
+    }
+    #[cfg(not(apxinf_musa_available))]
+    return Err(native_unavailable("elementwise::gelu_bf16"));
+    Ok(output)
+}
+
 #[cfg(all(test, apxinf_musa_available))]
 mod tests {
     //! Device tests for the elementwise kernels.

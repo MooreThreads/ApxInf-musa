@@ -7,6 +7,7 @@ members = [
     "crates/apxinf-loader",
     "crates/apxinf-model",
     "crates/apxinf-musa",
+    "crates/apxinf-openwam-c",
     "crates/apxinf-tokenizer",
     "crates/apxinf-py",
 ]

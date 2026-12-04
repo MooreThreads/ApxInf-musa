@@ -70,3 +70,7 @@ pub use vla::{
     PreparationStatus, PreparedInference, VisionObservation, VlaContract, VlaMetadata, VlaRequest,
     VlaRuntime,
 };
+
+/// Fixed-shape OpenWAM hybrid core; not a complete VLA policy.
+#[cfg(feature = "musa")]
+pub mod musa_openwam_hybrid;

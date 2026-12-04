@@ -1126,3 +1126,45 @@ extern "C" {
         tokens: i32, heads: i32, dim: i32, stream: *mut c_void,
     ) -> i32;
 }
+
+#[cfg(apxinf_musa_available)]
+extern "C" {
+    pub fn apxinf_musa_rms_norm_bf16_openwam(
+        input: *const c_void,
+        weight: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        cols: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_rope_precomputed_interleaved_bf16(
+        input: *const c_void,
+        cos_table: *const c_void,
+        sin_table: *const c_void,
+        output: *mut c_void,
+        tokens: i32,
+        heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_gelu_bf16(
+        input: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_add_mask_f32(
+        scores: *mut c_void,
+        mask: *const c_void,
+        query_tokens: i64,
+        key_tokens: i64,
+        heads: i64,
+        negative: f32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+    pub fn apxinf_musa_mudnn_bf16_gemm_bias(
+        a: *const c_void, w: *const c_void, y: *mut c_void, bias: *const c_void,
+        m: i32, n: i32, k: i32, stream: *mut c_void,
+    ) -> i32;
+}

@@ -2157,3 +2157,64 @@ extern "C" musaError_t apxinf_musa_quantize_f16_e4m3(
       inverse_scale);
   return musaGetLastError();
 }
+
+extern "C" musaError_t apxinf_musa_rms_norm_bf16_openwam(
+    const void* input, const void* weight, void* output, int rows, int cols,
+    float eps, musaStream_t stream) {
+  if (input == nullptr || weight == nullptr || output == nullptr || rows <= 0 ||
+      cols <= 0 || !(eps > 0.0f)) {
+    return musaErrorInvalidValue;
+  }
+  rms_norm_bf16_openwam_kernel<<<rows, kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const __mt_bfloat16*>(weight),
+      static_cast<__mt_bfloat16*>(output), rows, cols, eps);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_rope_precomputed_interleaved_bf16(
+    const void* input, const void* cos_table, const void* sin_table,
+    void* output, int tokens, int heads, int head_dim, musaStream_t stream) {
+  if (input == nullptr || cos_table == nullptr || sin_table == nullptr ||
+      output == nullptr || tokens <= 0 || heads <= 0 || head_dim <= 0 ||
+      head_dim % 2 != 0 || heads > INT_MAX / (head_dim / 2)) {
+    return musaErrorInvalidValue;
+  }
+  const int half_dim = head_dim / 2;
+  const int pairs = heads * half_dim;
+  constexpr int kThreads = 128;
+  const int blocks_y = (pairs + kThreads - 1) / kThreads;
+  rope_precomputed_interleaved_bf16_kernel<<<
+      dim3(static_cast<unsigned int>(tokens),
+           static_cast<unsigned int>(blocks_y)),
+      kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const float*>(cos_table),
+      static_cast<const float*>(sin_table),
+      static_cast<__mt_bfloat16*>(output), tokens, heads, head_dim);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_gelu_bf16(
+    const void* input, void* output, int64_t count, musaStream_t stream) {
+  if (input == nullptr || output == nullptr || count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  gelu_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<__mt_bfloat16*>(output), count);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_add_mask_f32(
+    float* scores, const int8_t* mask, int64_t query_tokens, int64_t key_tokens,
+    int64_t heads, float negative, musaStream_t stream) {
+  if (scores == nullptr || mask == nullptr || query_tokens <= 0 ||
+      key_tokens <= 0 || heads <= 0) {
+    return musaErrorInvalidValue;
+  }
+  const int64_t total = heads * query_tokens * key_tokens;
+  add_mask_f32_kernel<<<elementwise_grid(total), kThreads, 0, stream>>>(
+      scores, mask, query_tokens, key_tokens, heads, negative);
+  return musaGetLastError();
+}

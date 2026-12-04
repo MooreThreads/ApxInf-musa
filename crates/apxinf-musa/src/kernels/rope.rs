@@ -1192,3 +1192,77 @@ mod tests {
         }
     }
 }
+
+pub fn apply_precomputed_interleaved_bf16(
+    ctx: &MusaContext,
+    input: &Tensor,
+    cos_table: &MusaBuffer,
+    sin_table: &MusaBuffer,
+    heads: usize,
+    head_dim: usize,
+) -> Result<Tensor> {
+    let dims = input.shape().dims();
+    let tokens = dims.first().copied().unwrap_or(0);
+    if input.dtype() != DType::BF16
+        || input.device() != apxinf_core::Device::Musa(ctx.device_id())
+        || dims != [tokens, heads, head_dim]
+        || tokens == 0
+        || heads == 0
+        || head_dim == 0
+        || head_dim % 2 != 0
+    {
+        return Err(Error::Other(format!(
+            "MUSA precomputed interleaved RoPE expects BF16 [tokens, heads, even head_dim], got {} {:?} heads={heads} head_dim={head_dim}",
+            input.dtype(),
+            dims
+        )));
+    }
+    let table_bytes = tokens
+        .checked_mul(head_dim / 2)
+        .and_then(|count| count.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| Error::Other("MUSA RoPE table size overflow".into()))?;
+    for (name, table) in [("cos", cos_table), ("sin", sin_table)] {
+        if table.device() != ctx.device_id() || table.len() < table_bytes {
+            return Err(Error::Other(format!(
+                "MUSA precomputed interleaved RoPE needs {table_bytes} {name} bytes on MUSA{}, got {} bytes on MUSA{}",
+                ctx.device_id(),
+                table.len(),
+                table.device()
+            )));
+        }
+    }
+    let output = bf16_tensor(ctx, dims)?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let tokens = checked_i32("precomputed RoPE", "tokens", tokens)?;
+        let heads = checked_i32("precomputed RoPE", "heads", heads)?;
+        let head_dim = checked_i32("precomputed RoPE", "head_dim", head_dim)?;
+        // SAFETY: validation established a BF16 `[tokens, heads, head_dim]`
+        // input with a matching output, and FP32 tables covering every
+        // token/pair the kernel reads. All buffers outlive the asynchronous
+        // launch on `ctx.stream()`.
+        unsafe {
+            check_native(
+                ffi::custom::apxinf_musa_rope_precomputed_interleaved_bf16(
+                    tensor_ptr(input)?,
+                    cos_table.address().ptr(),
+                    sin_table.address().ptr(),
+                    tensor_ptr(&output)?,
+                    tokens,
+                    heads,
+                    head_dim,
+                    ctx.stream().handle(),
+                ),
+                "precomputed interleaved RoPE",
+            )?;
+        }
+        return Ok(output);
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        let _ = output;
+        Err(native_unavailable(
+            "rope::apply_precomputed_interleaved_bf16",
+        ))
+    }
+}

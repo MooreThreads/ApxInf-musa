@@ -237,10 +237,29 @@ struct Greedy {
     check(op.SetMode(md::Reduce::Mode::MAX)); check(op.SetDim({1}));
   }
 };
+struct Bf16BiasMatmul {
+  md::Tensor a, w, y, c, bias;
+  md::MatMul operation;
+  Scratch scratch;
+  Bf16BiasMatmul(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+    check(a.SetType(md::Tensor::Type::BFLOAT16));
+    check(w.SetType(md::Tensor::Type::BFLOAT16));
+    check(y.SetType(md::Tensor::Type::BFLOAT16));
+    check(c.SetType(md::Tensor::Type::BFLOAT16));
+    check(bias.SetType(md::Tensor::Type::BFLOAT16));
+    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n}));
+    check(y.SetNdInfo({m,n})); check(c.SetNdInfo({m,n}));
+    check(bias.SetNdInfo({n}));
+    check(operation.SetTranspose(false,false));
+    check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
+    check(operation.SetDeterministic(true));
+  }
+};
 struct Stream {
   md::Handle handle;
   std::unique_ptr<Greedy> greedy;
   std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
+  std::map<std::tuple<int,int,int>,std::unique_ptr<Bf16BiasMatmul>> bf16_bias_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
@@ -620,4 +639,49 @@ extern "C" void apxinf_musa_mudnn_release_stream(musaStream_t stream) {
    it=streams.erase(it);
   } else ++it;
  }
+}
+
+static int run_bf16_bias(const void* a,const void* w,void* y,
+ const void* bias,int m,int n,int k,float alpha,musaStream_t stream) {
+ const char* operation = "muDNN BF16 GEMM bias";
+ if(!a||!w||!y||!bias||m<=0||n<=0||k<=0||!std::isfinite(alpha)) {
+   record_failure(kStatusInvalidArgument, operation);
+   return kStatusInvalidArgument;
+ }
+ try {
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k);
+  auto& cache=s.bf16_bias_matmuls;
+  auto it=cache.find(key);
+  if(it==cache.end()) {
+    if(capturing(stream)) {
+      record_failure(kStatusCaptureInProgress, operation);
+      return kStatusCaptureInProgress;
+    }
+    it=cache.emplace(key,std::make_unique<Bf16BiasMatmul>(m,n,k,stream)).first;
+  }
+  auto& p=*it->second;
+  check(p.a.SetAddr(const_cast<void*>(a)));
+  check(p.w.SetAddr(const_cast<void*>(w)));
+  check(p.y.SetAddr(y));
+  check(p.c.SetAddr(y));
+  check(p.bias.SetAddr(const_cast<void*>(bias)));
+  check(p.operation.SetAlpha(static_cast<double>(alpha)));
+  check(p.operation.SetBeta(0.0));
+  check(p.operation.SetGamma(1.0));
+  p.scratch.cursor=0;
+  const int status = int(p.operation.RunWithBiasAdd(
+      s.handle,p.c,p.a,p.w,p.bias,[&](size_t n){return p.scratch.get(n);}));
+  if (status != 0) record_failure(status, operation);
+  return status;
+ } catch(const StatusError& e) {
+   record_failure(e.status, operation);
+   return e.status;
+ } catch(...) {
+   record_failure(kStatusUnknown, operation);
+   return kStatusUnknown;
+ }
+}
+extern "C" int apxinf_musa_mudnn_bf16_gemm_bias(const void* a,const void* w,void* y,
+ const void* bias,int m,int n,int k,musaStream_t stream) {
+ return run_bf16_bias(a,w,y,bias,m,n,k,1.0f,stream);
 }

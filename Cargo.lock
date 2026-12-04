@@ -170,6 +170,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apxinf-openwam-c"
+version = "0.1.0"
+dependencies = [
+ "apxinf-core",
+ "apxinf-model",
+]
+
+[[package]]
 name = "apxinf-py"
 version = "0.1.0"
 dependencies = [
