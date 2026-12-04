@@ -15,6 +15,7 @@ use std::ffi::{c_char, c_void};
 /// channel, so the string from [`mublasGetStatusString`] is the whole
 /// message.
 pub type mublasStatus_t = i32;
+pub const MUBLAS_STATUS_NOT_IMPLEMENTED: i32 = 2;
 
 extern "C" {
     /// `[m,k] @ [k,n] -> [m,n]`, BF16 in and out, f32 accumulators, one

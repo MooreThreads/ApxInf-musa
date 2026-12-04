@@ -580,9 +580,62 @@ extern "C" {
         stream: *mut c_void,
     ) -> musaError_t;
 
+    pub fn apxinf_musa_token_modulation_bf16(
+        input: *const c_void,
+        residual: *const c_void,
+        base: *const c_void,
+        step: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        width: i32,
+        groups: i32,
+        offset: i32,
+        per_token: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    pub fn apxinf_musa_interleaved_rope_bf16(
+        input: *const c_void,
+        table: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    pub fn apxinf_musa_sigmoid_group_gate_bf16(
+        input: *const c_void,
+        logits: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        group_width: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    pub fn apxinf_musa_flow_step_bf16(
+        state: *const c_void,
+        prediction: *const c_void,
+        output: *mut c_void,
+        count: i64,
+        sigma: f32,
+        dt: f32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
     /// Per-channel scale: a BF16 `[rows, cols]` matrix times an f32 `[cols]`
     /// vector, rounded once.
     pub fn apxinf_musa_mul_channels_bf16(
+        input: *const c_void,
+        channel_scale: *const c_void,
+        output: *mut c_void,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
+    /// Per-channel multiplication with a BF16 scale vector.
+    pub fn apxinf_musa_mul_channels_bf16_scale(
         input: *const c_void,
         channel_scale: *const c_void,
         output: *mut c_void,
@@ -692,6 +745,21 @@ extern "C" {
         dim: i32,
         stream: *mut c_void,
     ) -> musaError_t;
+    pub fn apxinf_musa_masked_sdpa(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        mask: *const c_void,
+        out: *mut c_void,
+        batch: i32,
+        queries: i32,
+        keys: i32,
+        heads: i32,
+        dim: i32,
+        scale: f32,
+        stream: *mut c_void,
+    ) -> musaError_t;
+
     /// In-place causal softmax over flattened `[heads, tokens, tokens]` f32
     /// scores. Entries above the diagonal become exact zeros.
     pub fn apxinf_musa_causal_row_softmax_f32(

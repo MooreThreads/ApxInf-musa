@@ -21,6 +21,8 @@ pub mod metal_qwen3;
 #[cfg(feature = "musa")]
 pub mod musa_gr00t;
 #[cfg(feature = "musa")]
+pub mod musa_host;
+#[cfg(feature = "musa")]
 pub mod musa_pi05;
 pub mod pi05;
 pub mod pi0fast;

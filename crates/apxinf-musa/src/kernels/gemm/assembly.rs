@@ -82,6 +82,63 @@ struct ExactGemvKernel {
 // official encode/decode or vendor-provider path.
 #[cfg(apxinf_musa_available)]
 const EXACT_KERNELS: &[ExactKernel] = &[
+    // HOST 21-frame reference, BF16, M1000. NN consumes the existing KN weight.
+    ExactKernel {
+        m_min: 687,
+        m_max: 687,
+        n: 9216,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn256_256x128WideNFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 785,
+        m_max: 785,
+        n: 9216,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn256_256x128,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 687,
+        m_max: 687,
+        n: 3072,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn256_256x128,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 687,
+        m_max: 687,
+        n: 14336,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn256_256x128,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 687,
+        m_max: 687,
+        n: 3072,
+        k: 14336,
+        kernel_id: KernelId::Mp22Bf16Nn256_256x128WideNFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 785,
+        m_max: 785,
+        n: 3072,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn128_128x128WideMFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 785,
+        m_max: 785,
+        n: 14336,
+        k: 3072,
+        kernel_id: KernelId::Mp22Bf16Nn128_128x128WideMFast,
+        transpose: false,
+    },
     ExactKernel {
         m_min: 1,
         m_max: 32,
@@ -476,6 +533,40 @@ pub(super) fn launch_exact(
     if !supports(m, n, k) {
         return Ok(false);
     }
+    launch_named_kernel(ctx, a, w, out, m, n, k, &kernel)
+}
+
+#[cfg(apxinf_musa_available)]
+pub(super) fn launch_host_down(
+    ctx: &MusaContext,
+    a: &Tensor,
+    w: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let kernel = ExactKernel {
+        m_min: 785,
+        m_max: 785,
+        n: 3072,
+        k: 14336,
+        kernel_id: KernelId::Mp22Bf16Nn128_128x128WideMFast,
+        transpose: false,
+    };
+    launch_named_kernel(ctx, a, w, out, 785, 3072, 14336, &kernel).map(|_| ())
+}
+
+#[cfg(apxinf_musa_available)]
+fn launch_named_kernel(
+    ctx: &MusaContext,
+    a: &Tensor,
+    w: &Tensor,
+    out: &Tensor,
+    m: usize,
+    n: usize,
+    k: usize,
+    kernel: &ExactKernel,
+) -> Result<bool> {
+    use super::super::contracts::tensor_ptr;
+    use crate::{error::musa_error, ffi};
     let prepared;
     let weight = if kernel.transpose {
         prepared = prepared_nt_weight(ctx, w, k, n)?;
@@ -493,7 +584,11 @@ pub(super) fn launch_exact(
             k as i32,
             Arch::Mp22 as i32,
             Precision::Bf16 as i32,
-            if kernel.transpose { Layout::Nt } else { Layout::Nn } as i32,
+            if kernel.transpose {
+                Layout::Nt
+            } else {
+                Layout::Nn
+            } as i32,
             kernel.kernel_id as i32,
             ctx.stream().handle(),
         )
@@ -581,7 +676,11 @@ fn launch_impl(
             k as i32,
             Arch::Mp22 as i32,
             Precision::Bf16 as i32,
-            if transposed.is_some() { Layout::Nt } else { Layout::Nn } as i32,
+            if transposed.is_some() {
+                Layout::Nt
+            } else {
+                Layout::Nn
+            } as i32,
             select_kernel(m, n, k, transposed.is_some()) as i32,
             ctx.stream().handle(),
         )

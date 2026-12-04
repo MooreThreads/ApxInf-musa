@@ -274,3 +274,48 @@ __global__ void qkv_split_bias_bf16_vector8_kernel(
     }
   }
 }
+
+// One 32-lane group owns one query/head. Online softmax avoids allocating a
+// score matrix and gives an all-masked query the SDPA-defined zero output.
+template<int kValuesPerLane>
+__global__ void masked_sdpa_kernel(const __mt_bfloat16* q, const __mt_bfloat16* k,
+    const __mt_bfloat16* v, const int8_t* mask, __mt_bfloat16* out,
+    int queries, int keys, int heads, int dim, float scale) {
+  const int row = blockIdx.x;
+  const int head = row % heads;
+  const int query = (row / heads) % queries;
+  const int batch = row / heads / queries;
+  const int lane = threadIdx.x;
+  float query_values[kValuesPerLane] = {}, acc[kValuesPerLane] = {};
+  for (int i = 0; i < kValuesPerLane; ++i) {
+    int d = lane + 32 * i;
+    if (d < dim) query_values[i] = __bfloat162float(q[int64_t(row) * dim + d]);
+  }
+  float maximum = -INFINITY, denominator = 0.f;
+  for (int key = 0; key < keys; ++key) {
+    if (mask && !mask[(int64_t(batch) * queries + query) * keys + key]) continue;
+    const int64_t base = ((int64_t(batch) * keys + key) * heads + head) * dim;
+    float score = 0.f;
+    for (int i = 0; i < kValuesPerLane; ++i) {
+      int d = lane + 32 * i;
+      if (d < dim) score += query_values[i] * __bfloat162float(k[base + d]);
+    }
+    for (int offset = 16; offset; offset >>= 1)
+      score += __shfl_xor_sync(0xffffffffu, score, offset);
+    score *= scale;
+    float next = fmaxf(maximum, score);
+    float keep = apxinf_exp_f(maximum - next);
+    float weight = apxinf_exp_f(score - next);
+    denominator = denominator * keep + weight;
+    for (int i = 0; i < kValuesPerLane; ++i) {
+      int d = lane + 32 * i;
+      if (d < dim) acc[i] = acc[i] * keep + weight * __bfloat162float(v[base + d]);
+    }
+    maximum = next;
+  }
+  for (int i = 0; i < kValuesPerLane; ++i) {
+    int d = lane + 32 * i;
+    if (d < dim)
+      out[int64_t(row) * dim + d] = __float2bfloat16(denominator ? acc[i] / denominator : 0.f);
+  }
+}

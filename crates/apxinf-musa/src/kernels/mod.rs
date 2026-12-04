@@ -19,10 +19,14 @@ pub mod elementwise;
 pub mod embedding;
 pub mod fused;
 pub mod gemm;
+pub mod host_vision;
+pub mod host_video;
+pub mod umt5;
 pub mod norm;
 pub mod preprocess;
 pub mod quantization;
 pub mod rope;
+pub mod modulation;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -97,3 +101,4 @@ pub fn scratch_buffer(ctx: &crate::MusaContext, bytes: usize) -> Result<crate::M
 pub fn scratch_buffer_zeroed(ctx: &crate::MusaContext, bytes: usize) -> Result<crate::MusaBuffer> {
     crate::workspace::output_buffer_zeroed(ctx, bytes)
 }
+pub mod host_vae;
