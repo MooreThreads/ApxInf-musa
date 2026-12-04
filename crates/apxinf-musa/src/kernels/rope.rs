@@ -214,6 +214,92 @@ pub fn apply_q_write_kv_bf16_into(
     )
 }
 
+/// [`apply_q_write_kv_bf16_into`] with the row read from device memory.
+///
+/// Both the position and the output row are `*row + row_bias`. A captured
+/// launch bakes its scalar arguments, so an autoregressive loop that writes one
+/// KV row per step needs the row to come from memory its graph can update
+/// between replays; this is that form, and `tokens == 1` is the only shape it
+/// accepts because the cache bounds cannot be checked on the host. The caller
+/// owns the invariant that `*row + row_bias` is a valid row of both caches.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_q_write_kv_bf16_cached_row_into(
+    ctx: &MusaContext,
+    qkv: &Tensor,
+    bias: Option<&Tensor>,
+    q: &mut Tensor,
+    q_heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    theta: f32,
+    row: &Tensor,
+    row_bias: usize,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+) -> Result<()> {
+    let tokens = require_packed_qkv(ctx, qkv, bias, q_heads, kv_heads, head_dim)?;
+    if kv_heads != 1 {
+        return Err(Error::Other(format!(
+            "MUSA rope cache write requires kv_heads == 1, got {kv_heads}"
+        )));
+    }
+    if tokens != 1 {
+        return Err(Error::Other(format!(
+            "MUSA rope cached-row write takes one token, got {tokens}"
+        )));
+    }
+    for (name, cache) in [("k_cache", k_cache), ("v_cache", v_cache)] {
+        let dims = cache.shape().dims();
+        if cache.dtype() != DType::BF16
+            || cache.device() != apxinf_core::Device::Musa(ctx.device_id())
+            || dims.len() != 2
+            || dims[1] != head_dim
+        {
+            return Err(Error::Other(format!(
+                "MUSA rope cache write expects a BF16 [rows, {head_dim}] {name} on MUSA{}, \
+                 got {} {:?} on {}",
+                ctx.device_id(),
+                cache.dtype(),
+                dims,
+                cache.device()
+            )));
+        }
+    }
+    require_output_tensor(ctx, q, &[tokens, q_heads, head_dim], "rope", "q")?;
+    let expected = apxinf_core::Device::Musa(ctx.device_id());
+    if row.dtype() != DType::I32 || row.device() != expected || row.numel() != 1 {
+        return Err(Error::Other(format!(
+            "MUSA rope cached-row write expects a one-element I32 row on {expected}, got {} {:?} on {}",
+            row.dtype(),
+            row.shape().dims(),
+            row.device()
+        )));
+    }
+    let row_bias = checked_i32("rope", "row_bias", row_bias)?;
+    // SAFETY: the same buffers `launch_rope` takes, plus `row`, which was
+    // checked to be a one-element I32 tensor on this device.
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_qkv_rope_bf16_cached_row(
+                tensor_ptr(qkv)?,
+                optional_tensor_ptr(bias)?,
+                tensor_ptr(q)?,
+                tensor_ptr(k_cache)?,
+                tensor_ptr(v_cache)?,
+                1,
+                checked_i32("rope", "q_heads", q_heads)?,
+                checked_i32("rope", "kv_heads", kv_heads)?,
+                checked_i32("rope", "head_dim", head_dim)?,
+                theta,
+                tensor_ptr(row)?.cast::<i32>(),
+                row_bias,
+                ctx.stream().handle(),
+            ),
+            "rope",
+        )
+    }
+}
+
 pub(super) fn require_kv_cache(
     ctx: &MusaContext,
     k_cache: &Tensor,
