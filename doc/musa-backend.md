@@ -438,3 +438,9 @@ python3 scripts/check_musa_fast_math.py
 The MP31 barrier protocol passed a 60-second, four-process stress run on two
 S5000 cards with no errors or output drift. That is a stability check, not the
 60 Hz acceptance; GR00T N1.7 FP8 meets 60 Hz, PI0.5 does not.
+
+## SLA Base
+
+Standard non-Memory SLA supports native MUSA BF16 inference and optional MLP
+INT8 on M1000. See [SLA on MUSA](sla.md) for checkpoint, calibration,
+benchmark and validation instructions.

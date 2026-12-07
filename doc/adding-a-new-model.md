@@ -310,6 +310,10 @@ Complete these steps in the new family's own code and the existing registries:
    checkpoint identifies as `llama`; a `d3-code-readout-v1` package detects as
    `d3` and resolves to `metal_d3` on Metal (its CUDA-only intercept is gated
    to non-Metal devices).
+   A native family that owns its concrete context can use
+   `registry::NativeModelFactory` / `register_native` (SLA on MUSA). `AutoModel`
+   resolves that factory before constructing a portable backend; do not supply
+   a dummy CPU backend to satisfy the portable factory signature.
 2. For LLM/VLM, return `LoadedModel::text(Box<dyn LlmTrait>)` and exercise shared
    generation. For VLA, implement `VlaRuntime` on the family runner and return
    `LoadedModel::Vla(Box::new(runner))`. Required methods include `contract`,

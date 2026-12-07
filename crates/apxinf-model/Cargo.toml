@@ -54,11 +54,19 @@ pi05-only = ["cuda"]
 hip = ["dep:apxinf-hip"]
 # Moore Threads MUSA inference, independent of the CUDA and HIP features.
 # `musa` enables the backend; `musa-mttx` adds its profiling markers.
-musa = ["dep:apxinf-musa"]
+musa = ["dep:apxinf-musa", "dep:sha2"]
 musa-mttx = ["musa", "apxinf-musa/mttx"]
 # `musa-tilelang` additionally links the TileLang-generated operators; their
 # generation runs in apxinf-musa's build.rs and needs the TileLang toolchain.
 musa-tilelang = ["musa", "apxinf-musa/tilelang"]
+
+[[example]]
+name = "sla_validate_weights"
+required-features = ["musa"]
+
+[[example]]
+name = "sla_smoke"
+required-features = ["musa"]
 
 [[example]]
 name = "pi05_bench"

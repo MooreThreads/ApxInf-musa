@@ -41,6 +41,7 @@ from .registry import available_policies, get_policy, register_policy
 
 # Concrete model policies (importing registers them under their model_type).
 from .impls import (
+    SlaPolicy,
     CosmosPolicy,
     Pi05Policy,
     Pi0FastPolicy,
@@ -53,6 +54,7 @@ from .impls import (
 )
 
 __all__ = [
+    "SlaPolicy",
     "CosmosPolicy",
     "Policy",
     "ModelRunnerProtocol",

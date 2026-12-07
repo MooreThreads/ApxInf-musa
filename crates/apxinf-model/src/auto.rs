@@ -627,14 +627,21 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            // No family registers a `<family>-musa` suffix yet; PI0.5 and
-            // GR00T resolve through the seams above.
+            // Native registered families (SLA) resolve below; PI0.5 and GR00T
+            // retain their existing concrete seams above.
             Device::Musa(_) => Some("musa"),
             // Metal owns its own admission below; CPU has no registry suffix.
             Device::Metal(_) | Device::Cpu => None,
         };
 
         let specific_name = device_name.map(|suffix| format!("{model_name}-{suffix}"));
+        if let Some(factory) = specific_name
+            .as_deref()
+            .and_then(registry::get_native)
+            .or_else(|| registry::get_native(model_name))
+        {
+            return factory(path, device, options);
+        }
         let factory = if matches!(device, Device::Metal(_)) {
             // Only a Metal-owned factory can admit this device. Resolve once
             // during loading; model execution remains concrete native MLX.
@@ -886,6 +893,9 @@ fn family_name(model_name: &str) -> &str {
 // each family loader, not a second central implementation registry. A Metal
 // request reaches only a registered `metal_` factory, which parses its variant.
 fn supports_model_variant(model_name: &str, device: Device) -> bool {
+    if matches!(model_name, "sla" | "sla-musa") {
+        return matches!(device, Device::Musa(_));
+    }
     matches!(
         family_name(model_name),
         "pi05"
@@ -937,6 +947,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn native_registry_loader_does_not_construct_a_portable_backend() {
+        fn native(_: &Path, device: Device, _: &LoadOptions) -> Result<LoadedModel> {
+            assert_eq!(device, Device::Musa(0));
+            Err(Error::Other("native loader reached".into()))
+        }
+        registry::register_native("native_registry_probe-musa", native);
+        let options = LoadOptions {
+            model_name: Some("native_registry_probe".into()),
+            ..Default::default()
+        };
+        let result = AutoModel::load_model(Device::Musa(0), ".", &options);
+        assert!(matches!(result, Err(Error::Other(message)) if message == "native loader reached"));
     }
 
     #[test]

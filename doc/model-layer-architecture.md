@@ -368,6 +368,7 @@ renamed as part of unrelated work.
 
 | Family / contract | Current organization and limits |
 | --- | --- |
+| SLA / `VlaRuntime`, MUSA | Independent `musa_sla/`, BF16-default computation with optional calibrated MLP-only W8A8 linear weights and family-owned preparation. Standard non-Memory SLA checkpoints; eager and whole-model graph execution, pooled workspace ladder, `SlaPolicy` / `AutoPolicy`. See [SLA](sla.md) for the accepted checkpoint, precision and observation contract. |
 | PI0.5 / `VlaRuntime` | CUDA: `model/`, `model_runner/`, `weights/`; explicit preparation policy/status, stale-plan checks and retained-resource tests; `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic` |
 | PI0.5 CPU / `VlaRuntime` | Independent `cpu_pi05/{config,weights,model,runner,load}.rs`; concrete `CpuPi05Model` and `CpuPi05Runner`, FP32 eager reference. See [CPU contract](pi05-cpu-reference.md). |
 | PI0.5 / `VlaRuntime`, MUSA | Independent `musa_pi05/` (`config.rs`, `math.rs`, `load.rs`, `model/`, `model_runner/`, `weights/`); `model_variant` selects `auto`, `bf16`, `fp8_static`, `int8_dynamic`, or `int8_dynamic_no_encode`. `auto` selects static FP8 on MP31 when activation scales are available and BF16 otherwise. Eager and captured execution, a prepared-shape ledger, and a load-time tactic database. See [MUSA backend](musa-backend.md). |

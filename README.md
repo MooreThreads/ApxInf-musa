@@ -995,6 +995,11 @@ please open an issue or a pull request so we can properly credit you.
 Apache 2.0. Vendored third-party components retain their own licenses; see
 `LICENSE` and `NOTICE`.
 
+## SLA Base
+
+Standard non-Memory SLA supports native MUSA BF16 inference and optional MLP
+INT8 on M1000. See [SLA on MUSA](doc/sla.md) for checkpoint, calibration,
+benchmark and validation instructions.
 
 ## Community
 
