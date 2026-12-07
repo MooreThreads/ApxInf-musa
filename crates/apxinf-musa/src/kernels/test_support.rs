@@ -86,10 +86,7 @@ pub fn read_back(tensor: &Tensor) -> Vec<f32> {
 pub const GATE_FRACTION: f32 = 1e-2;
 
 pub fn gate_for(output: &[f32]) -> f32 {
-    output
-        .iter()
-        .fold(0.0f32, |acc, v| acc.max(v.abs()))
-        * GATE_FRACTION
+    output.iter().fold(0.0f32, |acc, v| acc.max(v.abs())) * GATE_FRACTION
 }
 
 /// Run `operation` against an explicit arena, the way a captured traversal
@@ -127,10 +124,10 @@ pub fn capture_with_output<T>(
 ///
 /// `GATE_FRACTION` above is an absolute 1%-of-peak bound: right for a
 /// reduction-order difference in a fused kernel, and too loose to see a
-/// fast-transcendental substitution. The 5b7d172 sites (`__musa_exp_f`,
-/// `__musa_tanh_f`, `__sincosf`) passed the 1% gate while PI0.5 produced NaN
-/// and GR00T fell to 0.9611 cosine, because a broken transcendental moves the
-/// value by far less than 1% of the row maximum but by whole bf16 ulps.
+/// fast-transcendental substitution. The earlier sites (`__musa_exp_f`,
+/// `__musa_tanh_f`, `__sincosf`) passed the 1% gate while the model produced
+/// NaN, because a broken transcendental moves the value by far less than 1% of
+/// the row maximum but by whole bf16 ulps.
 ///
 /// These helpers compare against a host reference that reproduces the kernel's
 /// own rounding chain, so a change of implementation shows up in bf16 ulp
@@ -194,7 +191,11 @@ pub fn max_bf16_ulp(got: &[f32], expected: &[f32]) -> u32 {
 }
 
 pub fn assert_all_finite(what: &str, values: &[f32]) {
-    if let Some((index, value)) = values.iter().enumerate().find(|(_, value)| !value.is_finite()) {
+    if let Some((index, value)) = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
         panic!("{what}: non-finite value {value} at index {index}");
     }
 }

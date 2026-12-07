@@ -12,8 +12,7 @@
 // here, `warp_sum_all` is not, because nothing here reaches it.
 //
 // The 32-lane contract below is the reason this file needs no rewriting for
-// MUSA. M1000's hardware warp is 128 lanes, but `__shfl_*_sync` groups are 32,
-// which was measured on an M1000
+// MUSA. M1000's hardware warp is 128 lanes, but `__shfl_*_sync` groups are 32
 // (`__shfl_xor_sync(mask, t, 32)` is the identity there). So `threadIdx.x & 31`
 // and `threadIdx.x >> 5` mean the same thing they mean on CUDA, and a
 // 256-thread block is 8 software warps.

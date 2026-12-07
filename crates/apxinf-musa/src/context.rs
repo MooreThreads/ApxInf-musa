@@ -38,7 +38,7 @@ fn library_fingerprints() -> std::collections::BTreeMap<String, String> {
         else {
             continue;
         };
-        if !["libmublas", "libmudnn", "libmusart", "libmusa.so"]
+        if !["libmublas", "libmusart", "libmusa.so"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || result.contains_key(name)
@@ -102,7 +102,6 @@ pub struct MusaContext {
     pub(crate) native_attention: std::sync::Mutex<crate::kernels::attention::mp31::State>,
     pub(crate) native_fp8_weights:
         std::sync::Mutex<crate::kernels::gemm::mp31_fp8::PreparedWeights>,
-    pub(crate) asm_weights: std::sync::Mutex<crate::kernels::gemm::assembly::PreparedWeights>,
     device_id: usize,
     caps: MusaDeviceCaps,
     stream: MusaStream,
@@ -192,7 +191,6 @@ impl MusaContext {
         }
         warn_unmeasured_generation(&caps);
         Ok(Self {
-            asm_weights: Default::default(),
             native_attention: Default::default(),
             native_fp8_weights: Default::default(),
             device_id,

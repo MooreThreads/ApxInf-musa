@@ -1,10 +1,9 @@
 // Shared surface of the adapters that allocate on first use.
 //
-// `mubin_fa_adapter.mu` (the MP22 assembly), `mutlass_fa_adapter.mu` (the
-// vendored mp_31 FMHA) and `mudnn_adapter.mu` are mutually independent: the two
-// FA adapters are mutually exclusive targets -- a build has at most one -- and
-// their metadata tables are deliberately separate, because those kernels take
-// different arguments (see `adapters/README.md`). What all of them share is the
+// `mutlass_fa_adapter.mu` (the vendored mp_31 FMHA) and `mudnn_adapter.mu` are
+// mutually independent: their metadata tables are deliberately separate,
+// because those kernels take different arguments (see `adapters/README.md`).
+// What all of them share is the
 // bookkeeping that has nothing to do with any of their ABIs: the per-thread
 // failure message, the capture guard each one asks before its first allocation
 // for a shape, and the two device questions below.

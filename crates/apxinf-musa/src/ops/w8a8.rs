@@ -4,16 +4,15 @@
 //! through the generic GEMM contract's `GemmQuantization::W8A8` arm, because
 //! the operand contract differs in one place that costs time on every call:
 //! upstream's typed GEMM carries f32 row scales of `[rows]`, while this
-//! device's `s8mma` tiles read FP16 and index a vector with [`W8A8_SCALE_PAD`]
+//! backend reads FP16 scales and indexes a vector with [`W8A8_SCALE_PAD`]
 //! trailing zeros. Serving the generic arm would convert scales per GEMM —
 //! over a thousand calls per traversal — so the quantizer here writes exactly
-//! the padded FP16 vector the tile reads, and the GEMM consumes it as produced.
+//! the padded FP16 vector the consumer reads.
 //!
-//! Everything else is the CUDA route's shape: weights are output-major INT8
-//! with one f32 dequantization scale per output channel, an FP16 rendering of
-//! those scales is packed once at load, and the result is BF16. [`W8A8WeightView`]
-//! borrows the values, both scale vectors and the dimensions together so a call
-//! site cannot mismatch them.
+//! The quantizer surface is retained, but this build has no native INT8 GEMM:
+//! [`tile_serves`] answers false for every shape, and a checkpoint that reaches
+//! the GEMM directly reports a named gap. Model code keeps every projection's
+//! BF16 copy and runs the BF16 path instead.
 
 use apxinf_core::{Result, Tensor};
 
@@ -22,8 +21,7 @@ use crate::kernels::gemm as gemm_kernels;
 use crate::MusaContext;
 
 pub use crate::kernels::gemm::{
-    w8a8_decode_scope as decode_scope, w8a8_decode_supported as decode_supported, W8A8Activation,
-    W8A8DecodeScope, W8A8Layout, W8A8ScaleMode, W8A8WeightView, W8A8_SCALE_PAD,
+    W8A8Activation, W8A8Layout, W8A8ScaleMode, W8A8WeightView, W8A8_SCALE_PAD,
 };
 
 /// Row-quantize a BF16 `[rows, input_dim]` activation.
@@ -79,11 +77,8 @@ pub fn gemm_geglu(
     weight: W8A8WeightView<'_>,
     out: &mut Tensor,
 ) -> Result<()> {
-    let quantized = gemm_kernels::quantize_w8a8_geglu_activation(
-        ctx,
-        gate_up,
-        weight.equalization_inv_c,
-    )?;
+    let quantized =
+        gemm_kernels::quantize_w8a8_geglu_activation(ctx, gate_up, weight.equalization_inv_c)?;
     gemm_quantized(ctx, &quantized, weight, out)
 }
 
@@ -124,14 +119,13 @@ pub fn gemm_quantized_alloc(
     gemm_kernels::gemm_quantized_w8a8(ctx, activation, weight)
 }
 
-/// Whether a tile serves a `[rows, k] @ [k, n]` contraction.
+/// Whether this build serves a native INT8 contraction of `[rows, k] @ [k, n]`.
 ///
-/// `rows` is not consulted: the tiles mask a partial row tile, so only `n` and
-/// `k` decide eligibility. The model asks this before committing a projection
-/// to INT8 — π0.5's patch embedding, action input and action head reach shapes
-/// no tile serves and must keep BF16 arithmetic.
-pub fn tile_serves(n: usize, k: usize) -> bool {
-    gemm_kernels::w8a8_tile_serves(n, k)
+/// No tile is linked in this tree, so every shape answers false. The model asks
+/// this before committing a projection to INT8 and keeps a BF16 copy when the
+/// answer is false.
+pub fn tile_serves(_n: usize, _k: usize) -> bool {
+    false
 }
 
 /// Multiply a BF16 matrix by a per-channel f32 scale vector.
@@ -153,18 +147,19 @@ mod tests {
     use super::tile_serves;
 
     #[test]
-    fn tiles_serve_columns_and_contractions_only_where_one_exists() {
-        // π0.5's ViT and language projections: tile widths are 64/128/256 and
-        // the contraction must be a multiple of 64.
-        assert!(tile_serves(1152, 1152));
-        assert!(tile_serves(4352, 4352));
-        assert!(tile_serves(2048, 64));
-        // The ViT patch embedding (`k = 588`) and the action head (`k = 32`,
-        // `n = 32`) reach shapes no tile serves; the model keeps them BF16.
-        assert!(!tile_serves(1152, 588));
-        assert!(!tile_serves(32, 32));
-        // An unpadded ViT MLP is 4304 wide, which is not a tile multiple.
-        assert!(!tile_serves(4304, 4304));
-        assert!(!tile_serves(0, 64));
+    fn no_shape_claims_a_native_int8_tile() {
+        // The quantizers remain, but this build links no INT8 GEMM, so every
+        // projection keeps its BF16 copy.
+        for (n, k) in [
+            (1152, 1152),
+            (4352, 4352),
+            (2048, 64),
+            (1152, 588),
+            (32, 32),
+            (4304, 4304),
+            (0, 64),
+        ] {
+            assert!(!tile_serves(n, k));
+        }
     }
 }

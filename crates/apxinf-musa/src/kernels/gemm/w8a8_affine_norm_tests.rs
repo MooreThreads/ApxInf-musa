@@ -63,40 +63,44 @@ fn encode_norm_quant_matches_split_and_graph_replay() {
                 let nb = layer.then_some(&nb);
                 let aw = crate::workspace::GraphWorkspace::new(32 * 1024 * 1024, 0).unwrap();
                 let bw = crate::workspace::GraphWorkspace::new(32 * 1024 * 1024, 0).unwrap();
-                let (ag, (expected_hidden, expected)) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                    crate::kernels::test_support::with_workspace(aw, || {
-                        let (h, n) = match (r, nb) {
-                            (Some((r, b)), Some(nb)) => {
-                                let o = crate::kernels::fused::bias_residual_layer_bf16(
-                                    &ctx, &input, b, r, &weight, nb, 1e-6,
-                                )?;
-                                (Some(o.hidden), o.normalized)
-                            }
-                            (Some((r, b)), None) => {
-                                let o = crate::kernels::fused::bias_residual_rms_bf16(
-                                    &ctx, &input, b, r, &weight, 1e-6,
-                                )?;
-                                (Some(o.hidden), o.normalized)
-                            }
-                            (None, Some(nb)) => (
-                                None,
-                                crate::kernels::norm::layer_bf16(&ctx, &input, &weight, nb, 1e-6)?,
-                            ),
-                            (None, None) => (
-                                None,
-                                crate::kernels::norm::rms_bf16(&ctx, &input, &weight, 1e-6)?,
-                            ),
-                        };
-                        Ok((h, quantize_w8a8_activation(&ctx, &n, inv)?))
+                let (ag, (expected_hidden, expected)) =
+                    crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                        crate::kernels::test_support::with_workspace(aw, || {
+                            let (h, n) = match (r, nb) {
+                                (Some((r, b)), Some(nb)) => {
+                                    let o = crate::kernels::fused::bias_residual_layer_bf16(
+                                        &ctx, &input, b, r, &weight, nb, 1e-6,
+                                    )?;
+                                    (Some(o.hidden), o.normalized)
+                                }
+                                (Some((r, b)), None) => {
+                                    let o = crate::kernels::fused::bias_residual_rms_bf16(
+                                        &ctx, &input, b, r, &weight, 1e-6,
+                                    )?;
+                                    (Some(o.hidden), o.normalized)
+                                }
+                                (None, Some(nb)) => (
+                                    None,
+                                    crate::kernels::norm::layer_bf16(
+                                        &ctx, &input, &weight, nb, 1e-6,
+                                    )?,
+                                ),
+                                (None, None) => (
+                                    None,
+                                    crate::kernels::norm::rms_bf16(&ctx, &input, &weight, 1e-6)?,
+                                ),
+                            };
+                            Ok((h, quantize_w8a8_activation(&ctx, &n, inv)?))
+                        })
                     })
-                })
-                .unwrap();
-                let (bg, (hidden, actual)) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                    crate::kernels::test_support::with_workspace(bw, || {
-                        norm_quantize_w8a8_activation(&ctx, &input, r, &weight, nb, 1e-6, inv)
+                    .unwrap();
+                let (bg, (hidden, actual)) =
+                    crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                        crate::kernels::test_support::with_workspace(bw, || {
+                            norm_quantize_w8a8_activation(&ctx, &input, r, &weight, nb, 1e-6, inv)
+                        })
                     })
-                })
-                .unwrap();
+                    .unwrap();
                 for iteration in 0..6 {
                     let mut data = values(rows * cols, iteration + 40);
                     if iteration == 0 {

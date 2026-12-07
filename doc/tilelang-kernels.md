@@ -1,11 +1,10 @@
 # TileLang Operators in the MUSA Backend
 
-TileLang is the MUSA backend's fourth operator source, alongside hand-written
-assembly (`kernels/asm`), MUSA-C kernels (`kernels/custom`) and the vendor
-libraries. An operator whose tile-language description beats every
+TileLang is the MUSA backend's fourth operator source, alongside MUSA-C
+kernels (`kernels/custom`) and the vendor libraries. An operator whose tile-language description beats every
 hand-written candidate is written once in TileLang; the build compiles it into
 the same kernel static library as everything else. The first operators are the
-two INT8 decode GEMMs the migration experiment validated (the action MLP down
+two INT8 decode GEMMs validated for this backend (the action MLP down
 projection and the attention output); the skeleton is operator-generic.
 
 This document is the contract between the definitions, the generator, the
@@ -73,7 +72,7 @@ cannot mistake one kernel set for another.
 
 ## Runtime: dispatch, weights, escape hatch
 
-`launch_quantized` consults the table before the assembly tiles. The model loader
+`launch_quantized` consults the table before the native GEMM routes. The model loader
 uses the `(n, k)` capability query early to prepare a possible KN weight before
 the runtime batch is known; dispatch later requires an exact `(m, n, k)` match.
 For the current π0.5 `m=10` decode shapes these conditions align. A served
@@ -85,8 +84,8 @@ run's route adoption is visible in its log.
 
 ## Adding an operator
 
-Write the definition, build (nothing else changes), and bring to the MR: the
-end-to-end L1 p50 and the gold-bundle accuracy comparison. If a new operator
+Write the definition, build (nothing else changes), and open a pull request with
+the end-to-end L1 p50 and the reference-bundle accuracy comparison. If a new operator
 needs isolated performance evidence, include a reproducible measurement command;
 the repository currently has no standalone microbenchmark harness. A device test
 comparing the kernel against a CPU reference bit for bit lives in

@@ -14,8 +14,8 @@ with an evolving agentic workflow that radically simplifies custom model develop
 
 This repository carries the Moore Threads MUSA backend (`apxinf-musa`) next to
 the CUDA, HIP and MLX backends: MUSA-native PI0.5, GR00T N1.7 and experimental
-Qwen3-VL runners, with BF16, INT8 and static FP8 inference on MTT M1000
-(`mp_22`) and MTT S5000 (`mp_31`). See the
+Qwen3-VL runners, with BF16 and static FP8 inference on MTT M1000 (`mp_22`) and
+MTT S5000 (`mp_31`). See the
 [MUSA backend guide](doc/musa-backend.md) for the build contract, generation
 selection and measurement boundaries.
 
@@ -82,7 +82,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
 
 | Model | MTT M1000 (`mp_22`) | MTT S5000 (`mp_31`) |
 |---|---|---|
-| PI0.5 | BF16, INT8 W8A8 | BF16, static FP8 |
+| PI0.5 | BF16 | BF16, static FP8 |
 | GR00T N1.7 | BF16 | BF16, static FP8 |
 | Qwen3-VL 2B | BF16 (experimental, module-only) | BF16 (experimental, module-only) |
 
@@ -353,27 +353,23 @@ One or two views, batch 1. Best recorded P50.
 
 ### Moore Threads MUSA
 
-Measured p50 on commit `7bca333`; PI0.5 is L0 model latency and GR00T is
+Measured p50 on the build shipped with this revision; PI0.5 is L0 model latency and GR00T is
 model-core latency, both with two camera views:
 
 | Model | Device | Precision | p50 |
 |---|---|---|---:|
-| PI0.5 | M1000 (`mp_22`) | BF16, graph | 456.41 ms |
-| PI0.5 | M1000 (`mp_22`) | INT8 W8A8, graph+tactics | **306.13 ms** |
 | PI0.5 | MTT S5000 (`mp_31`) | BF16, graph | 35.05 ms |
 | PI0.5 | MTT S5000 (`mp_31`) | static FP8, graph | **21.88 ms** |
-| GR00T N1.7 | M1000 (`mp_22`) | BF16, graph | 269.0079 ms |
 | GR00T N1.7 | MTT S5000 (`mp_31`) | BF16, graph | 21.8372 ms |
 | GR00T N1.7 | MTT S5000 (`mp_31`) | static FP8, graph | **16.0338 ms** |
 
-Conditions: PI0.5 warmup 5 / samples 20 (2026-12-05), GR00T warmup 10 /
-iterations 100, 3 repetitions (M1000 and S5000 2026-12-05). PI0.5 uses 10
-PaliGemma tokens, 10 flow steps and action horizon 10; GR00T uses the 145-token
-preprocessed fixture. Accuracy cosine: PI0.5 INT8
-0.99936157 / FP8 0.99931780; GR00T FP8 0.99994476 (gate 0.999). PI0.5 remains
-above 16.67 ms on both devices. M1000 data: MTT E300 64 GB module with
-compute-only high-performance mode enabled. Full matrix, tactics provenance and
-measurement commands: [MUSA backend](doc/musa-backend.md#performance).
+Conditions: PI0.5 warmup 5 / samples 20, GR00T warmup 10 /
+iterations 100, 3 repetitions (S5000). PI0.5 uses 10 PaliGemma
+tokens, 10 flow steps and action horizon 10; GR00T uses the 145-token
+preprocessed fixture. Accuracy cosine: PI0.5 FP8 0.99931780; GR00T FP8
+0.99994476 (gate 0.999). Full matrix,
+tactics provenance and measurement commands:
+[MUSA backend](doc/musa-backend.md#performance).
 
 ### Qwen3.8-27B-NVFP4
 

@@ -40,7 +40,7 @@
 // is not a tuning choice. The eager bridge this replaced computed
 // `_f32(activation) @ _f32(weight)` and rounded once on the way out
 // (a torch bridge that is not part of this tree), and that is the contract the
-// recorded golden tensors were produced under. A bf16-input algorithm with any
+// reference model produces. A bf16-input algorithm with any
 // other accumulator rounds per K-step and moves the numbers.
 //
 // Threading and lifetime
@@ -134,20 +134,12 @@ extern "C" int apxinf_musa_bf16_gemm(const void* activation, const void* weight,
   const float beta = 0.0f;
 
   // Rows not on a 256 boundary are padded, and on M=522 that padding is a third
-  // of the last tile. `msplit_probe.mu` measures what recovering it is worth:
-  // `m x k x n = 522 x 2048 x 32768` runs 11.52 ms as one call and 9.91 as
-  // 512 + 10 (a full two tiles plus a narrow remainder), which is 27 ms a pass
-  // over its 17 calls. But the same split *loses* on `m x k x n = 522 x 16384 x
-  // 2048` (4.89 -> 5.87) and
-  // on the 2048-column shapes, because the narrow call re-reads the whole
-  // weight and its grid is only `N / 256` blocks -- 128 blocks read 134 MB in
-  // ~3 ms, 8 blocks read 67 MB in ~8.6 ms (`weight_read_bw.mu` measures that
-  // block-count curve: 8 blocks 7.8 GB/s, 32 blocks 26.8, 256 blocks 53.8).
-  //
-  // So the split is taken only where the remainder's grid is wide enough to
-  // carry its own weight read. `kSplitMinColumns` is where the measured curve
-  // crosses the threshold that makes the trade positive: at 128 blocks the
-  // remainder pass costs about `weight / 45 GB/s` against a padding saving of
+  // of the last tile. Splitting the call recovers the padding work, but the
+  // narrow remainder re-reads the whole weight and its grid is only
+  // `N / 256` blocks; the split wins only when that grid is wide enough to
+  // carry its own weight read. `kSplitMinColumns` is the threshold where the
+  // trade becomes positive: at 128 blocks the remainder pass costs about
+  // `weight / 45 GB/s` against a padding saving of
   // `pad * 2 * K * N / 8.55 TFLOPS`, and that is only a win for N this wide.
   constexpr int kTileRows = 256;
   constexpr int kSplitMinColumns = 8192;
@@ -198,10 +190,9 @@ extern "C" int apxinf_musa_bf16_gemm(const void* activation, const void* weight,
 // scores product, whose inputs arrive BF16 from the QKV split.
 //
 // **BF16 in with an f32 out is not in this library's documented type table.**
-// The `mublasGemmStridedBatchedEx` supported-types list (`mublas_functions.h`,
-// this toolkit's `internal/`) has `a = b = c` for bf16 and BF16 operands with
-// an f32 C for f16 inputs, not this pairing. It is measured working
-// (the port's vision-attention probe), and a rejection would come back as a
+// The `mublasGemmStridedBatchedEx` documented supported-types list has
+// `a = b = c` for bf16 and BF16 operands with an f32 C for f16 inputs, not this
+// pairing. It works in this port, and a rejection would come back as a
 // nonzero status through `check_mublas`, so the loud failure mode is covered;
 // the quiet one -- a toolkit that accepts the combination and misreads `C` --
 // is the end-to-end cosine gate's to catch.

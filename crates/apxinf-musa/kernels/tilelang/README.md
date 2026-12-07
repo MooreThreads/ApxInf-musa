@@ -1,7 +1,7 @@
 # TileLang 算子目录
 
 本目录是 TileLang 算子定义的作者入口——TileLang 是 APxInf 的第四种算子实现来源
-（与 `kernels/asm` 手写汇编、`kernels/custom` MUSA-C、厂商库并列）。设计方案见
+（与 `kernels/custom` MUSA-C、厂商库并列）。设计方案见
 `doc/tilelang-kernels.md` 与 `../../tools/tilelang/gen.py` 的 docstring。
 
 ## 目录约定
@@ -28,7 +28,7 @@
 
 1. 新建 `.py`，按上述接口写 `OPS` + `build`；
 2. 构建时显式启用 `tilelang` feature 会自动发现并编译它；默认构建不启用 TileLang；
-3. MR 必须附带端到端 L1 P50 和 gold bundle 精度对比；如新增算子需要独立性能
+3. Pull request 必须附带端到端 L1 P50 和 reference bundle 精度对比；如新增算子需要独立性能
    证据，应同时提供可复现的单算子测量命令。当前仓库尚未提供独立 microbenchmark harness。
 
 ## 注意

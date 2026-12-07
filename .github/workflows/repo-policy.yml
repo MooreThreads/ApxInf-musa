@@ -1,0 +1,20 @@
+name: repo-policy
+
+on:
+  pull_request:
+  push:
+    branches: [musa-dev, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject assembly kernel sources
+        run: |
+          hits=$(git ls-files '*.asm' '*.s' '*.S')
+          if [ -n "$hits" ]; then
+            echo "Assembly kernel source files are not allowed in this repository:"
+            echo "$hits"
+            exit 1
+          fi

@@ -3,8 +3,8 @@
 use apxinf_core::{DType, Error, Result, Tensor};
 
 use super::contracts::{
-    bf16_output, matrix_tensor, require_matrix_bf16, require_optional_vector_bf16,
-    output_tensor, require_dtype_on, require_output_dtype_tensor, require_output_matrix,
+    bf16_output, matrix_tensor, output_tensor, require_dtype_on, require_matrix_bf16,
+    require_optional_vector_bf16, require_output_dtype_tensor, require_output_matrix,
 };
 #[cfg(apxinf_musa_available)]
 use super::contracts::{checked_i32, optional_tensor_ptr, tensor_ptr};
@@ -122,11 +122,7 @@ fn launch(
 }
 
 /// Bias plus GELU.
-pub fn bias_gelu_bf16(
-    ctx: &MusaContext,
-    input: &Tensor,
-    value: Option<&Tensor>,
-) -> Result<Tensor> {
+pub fn bias_gelu_bf16(ctx: &MusaContext, input: &Tensor, value: Option<&Tensor>) -> Result<Tensor> {
     bias_activation(ctx, input, value, ACTIVATION_GELU)
 }
 
@@ -259,11 +255,7 @@ fn launch_e4m3(
 }
 
 /// Bias plus SiLU.
-pub fn bias_silu_bf16(
-    ctx: &MusaContext,
-    input: &Tensor,
-    value: Option<&Tensor>,
-) -> Result<Tensor> {
+pub fn bias_silu_bf16(ctx: &MusaContext, input: &Tensor, value: Option<&Tensor>) -> Result<Tensor> {
     bias_activation(ctx, input, value, ACTIVATION_SILU)
 }
 
@@ -367,11 +359,7 @@ pub fn geglu_bf16(ctx: &MusaContext, gate_up: &Tensor) -> Result<Tensor> {
 }
 
 /// Write gated GELU into a caller-provided `[rows, cols / 2]` output.
-pub fn geglu_bf16_into(
-    ctx: &MusaContext,
-    gate_up: &Tensor,
-    output: &mut Tensor,
-) -> Result<()> {
+pub fn geglu_bf16_into(ctx: &MusaContext, gate_up: &Tensor, output: &mut Tensor) -> Result<()> {
     let (rows, cols) = require_matrix_bf16(ctx, gate_up, "geglu", "gate_up")?;
     if cols % 2 != 0 {
         return Err(Error::Other(format!(
@@ -442,31 +430,14 @@ pub fn geglu_bf16_e4m3_into(
         )));
     }
     let half = cols / 2;
-    if pair_width != 0
-        && (pair_width % 4 != 0 || pair_width > half || half % pair_width != 0)
-    {
+    if pair_width != 0 && (pair_width % 4 != 0 || pair_width > half || half % pair_width != 0) {
         return Err(Error::Other(format!(
             "MUSA geglu pair width {pair_width} must divide {half}, be a multiple of 4, and not exceed it"
         )));
     }
-    require_output_dtype_tensor(
-        ctx,
-        output,
-        &[rows, half],
-        DType::F8E4M3,
-        "geglu",
-        "out",
-    )?;
+    require_output_dtype_tensor(ctx, output, &[rows, half], DType::F8E4M3, "geglu", "out")?;
     let inverse_scale = super::quantization::checked_inverse_scale(scale)?;
-    launch_geglu_e4m3(
-        ctx,
-        gate_up,
-        output,
-        rows,
-        half,
-        pair_width,
-        inverse_scale,
-    )
+    launch_geglu_e4m3(ctx, gate_up, output, rows, half, pair_width, inverse_scale)
 }
 
 #[cfg(apxinf_musa_available)]
@@ -604,11 +575,7 @@ pub fn bias_silu_quant_f16_e4m3(
 }
 
 /// Gated GELU whose output is quantized to E4M3.
-pub fn geglu_quant_f16_e4m3(
-    _ctx: &MusaContext,
-    _gate_up: &Tensor,
-    _scale: f32,
-) -> Result<Tensor> {
+pub fn geglu_quant_f16_e4m3(_ctx: &MusaContext, _gate_up: &Tensor, _scale: f32) -> Result<Tensor> {
     Err(not_ported("activation::geglu_quant_f16_e4m3"))
 }
 
@@ -637,8 +604,8 @@ mod tests {
     };
     use crate::kernels::elementwise::bias_bf16;
     use crate::kernels::test_support::{
-        assert_all_finite, assert_tight, from_bf16_bits, gate_for, read_back, to_bf16_bits,
-        upload, values, zeros_as,
+        assert_all_finite, assert_tight, from_bf16_bits, gate_for, read_back, to_bf16_bits, upload,
+        values, zeros_as,
     };
 
     /// The kernel's own spellings, in f32, so the reference differs only where
@@ -700,8 +667,11 @@ mod tests {
                 // The bias goes in *before* the activation, which is what the
                 // kernel does; getting this order wrong is a mistake worth
                 // having caught here rather than in a diff downstream.
-                let expected =
-                    reference(kind, &rounded_input[index..index + 1], Some(rounded_bias[col]))[0];
+                let expected = reference(
+                    kind,
+                    &rounded_input[index..index + 1],
+                    Some(rounded_bias[col]),
+                )[0];
                 let error = (got[index] - expected).abs();
                 worst = worst.max(error);
                 assert!(
@@ -779,7 +749,10 @@ mod tests {
             .map(|v| from_bf16_bits(to_bf16_bits(*v)))
             .collect();
         assert_eq!(got, expected, "bias-less activation must copy the input");
-        println!("  bias-less identity over {} elements: bit-identical", got.len());
+        println!(
+            "  bias-less identity over {} elements: bit-identical",
+            got.len()
+        );
     }
 
     /// `geglu_bf16`: `gelu_tanh(gate) * up`, gate from the first half.
@@ -807,7 +780,8 @@ mod tests {
                 let index = row * cols + col;
                 let gate = round(gate_up_values[index]);
                 let up = round(gate_up_values[index + inner]);
-                let gelu = 0.5 * gate * (1.0 + (alpha * (gate + 0.044715 * gate * gate * gate)).tanh());
+                let gelu =
+                    0.5 * gate * (1.0 + (alpha * (gate + 0.044715 * gate * gate * gate)).tanh());
                 let expected = round(gelu * up);
                 let error = (got[row * inner + col] - expected).abs();
                 worst = worst.max(error);
@@ -839,7 +813,10 @@ mod tests {
         let ctx = MusaContext::new(0).expect("MUSA device 0");
         let gate_up = upload(&ctx, &values(3 * 5, 0x1357_9bdf), Shape::new(vec![3, 5]));
         let error = geglu_bf16(&ctx, &gate_up).expect_err("an odd width has no gate/up split");
-        assert!(error.to_string().contains("even inner dimension"), "{error}");
+        assert!(
+            error.to_string().contains("even inner dimension"),
+            "{error}"
+        );
         println!("  geglu refused: {error}");
     }
 
@@ -959,13 +936,8 @@ mod tests {
             let mut bf16 = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::BF16);
             bias_gelu_bf16_into(&ctx, &input, Some(&bias), &mut bf16).expect("bf16 gelu");
             let mut composed = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::F8E4M3);
-            crate::kernels::quantization::quantize_fixed_e4m3(
-                &ctx,
-                &bf16,
-                &mut composed,
-                scale,
-            )
-            .expect("standalone quantizer");
+            crate::kernels::quantization::quantize_fixed_e4m3(&ctx, &bf16, &mut composed, scale)
+                .expect("standalone quantizer");
             let mut fused = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::F8E4M3);
             bias_gelu_bf16_e4m3_into(&ctx, &input, Some(&bias), &mut fused, scale)
                 .expect("fused bias gelu");
@@ -997,7 +969,7 @@ mod tests {
         rounded(value / (1.0 + (-value).exp()))
     }
 
-    /// The tight SiLU test the 5b7d172 fast-intrinsic substitution escaped:
+    /// The tight SiLU test an earlier fast-intrinsic substitution escaped:
     /// the existing 1%-of-peak gate cannot see a changed `expf`.
     #[test]
     #[ignore = "needs a MUSA device"]
@@ -1007,7 +979,10 @@ mod tests {
             let input_values = values(rows * cols, 0x5eed_1234);
             let input = upload(&ctx, &input_values, Shape::new(vec![rows, cols]));
             let got = read_back(&silu_bf16(&ctx, &input).expect("native silu"));
-            let expected: Vec<f32> = input_values.iter().map(|value| silu_reference(*value)).collect();
+            let expected: Vec<f32> = input_values
+                .iter()
+                .map(|value| silu_reference(*value))
+                .collect();
             assert_tight(&format!("silu [{rows}x{cols}]"), &got, &expected);
         }
     }
@@ -1041,14 +1016,12 @@ mod tests {
             let bias_values = values(cols, 0x0bad_c0de);
             let input = upload(&ctx, &input_values, Shape::new(vec![rows, cols]));
             let bias = upload(&ctx, &bias_values, Shape::new(vec![cols]));
-            let got = read_back(
-                &bias_silu_bf16(&ctx, &input, Some(&bias)).expect("native bias silu"),
-            );
+            let got =
+                read_back(&bias_silu_bf16(&ctx, &input, Some(&bias)).expect("native bias silu"));
             let mut expected = Vec::with_capacity(rows * cols);
             for row in 0..rows {
                 for col in 0..cols {
-                    let value = rounded(input_values[row * cols + col])
-                        + rounded(bias_values[col]);
+                    let value = rounded(input_values[row * cols + col]) + rounded(bias_values[col]);
                     expected.push(rounded(value / (1.0 + (-value).exp())));
                 }
             }

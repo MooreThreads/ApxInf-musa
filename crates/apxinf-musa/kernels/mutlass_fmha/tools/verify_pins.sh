@@ -37,7 +37,7 @@ git -C "$MUTLASS_SRC" rev-parse --git-dir >/dev/null 2>&1 || die "MUTLASS_SRC is
 git -C "$MATE_SRC" cat-file -e "${MAT_REV}^{commit}" 2>/dev/null || die "MATE_SRC has no revision $MAT_REV"
 git -C "$MUTLASS_SRC" cat-file -e "${MUT_REV}^{commit}" 2>/dev/null || die "MUTLASS_SRC has no revision $MUT_REV"
 
-# The vendored tree mirrors the wheel's `mate/data/`, not the source layout:
+# The vendored tree mirrors the MATE package's `mate/data/`, not the source layout:
 # `mate/data/include/**` is `include/**` of the two repositories.
 #
 #   label   source checkout   revision       vendored root   upstream subtrees...

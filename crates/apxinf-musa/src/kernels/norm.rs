@@ -2,21 +2,20 @@
 
 use apxinf_core::{DType, Result, Shape, Tensor};
 
-#[cfg(apxinf_musa_available)]
-use super::contracts::{checked_i32, tensor_ptr};
 use super::contracts::{
     bf16_output, matrix_tensor, require_matrix_bf16, require_output_dtype_tensor,
-    require_output_matrix, require_positive_eps, require_vector_at_least_bf16,
-    require_vector_bf16,
+    require_output_matrix, require_positive_eps, require_vector_at_least_bf16, require_vector_bf16,
 };
+#[cfg(apxinf_musa_available)]
+use super::contracts::{checked_i32, tensor_ptr};
 use crate::context::MusaContext;
 #[cfg(apxinf_musa_available)]
 use crate::ffi;
-use crate::kernels::not_ported;
 #[cfg(apxinf_musa_available)]
 use crate::kernels::check_native;
 #[cfg(not(apxinf_musa_available))]
 use crate::kernels::native_unavailable;
+use crate::kernels::not_ported;
 
 /// BF16 RMS normalization over the last axis.
 ///
@@ -1045,7 +1044,9 @@ mod tests {
         let mut worst = 0.0f32;
         for row in 0..rows {
             let base = row * cols;
-            let sum: f32 = (0..cols).map(|c| input_values[base + c] * input_values[base + c]).sum();
+            let sum: f32 = (0..cols)
+                .map(|c| input_values[base + c] * input_values[base + c])
+                .sum();
             let inverse_rms = 1.0 / (sum / cols as f32 + EPS).sqrt();
             for col in 0..cols {
                 let expected = round(input_values[base + col] * inverse_rms * weight_values[col]);
@@ -1058,7 +1059,9 @@ mod tests {
                 );
             }
         }
-        println!("  rms_norm [{rows:>4} x {cols:>4}]  worst abs {worst:.3e} (gate {tolerance:.3e})");
+        println!(
+            "  rms_norm [{rows:>4} x {cols:>4}]  worst abs {worst:.3e} (gate {tolerance:.3e})"
+        );
     }
 
     #[test]
@@ -1104,11 +1107,14 @@ mod tests {
         let mut worst = 0.0f32;
         for row in 0..rows {
             let base = row * cols;
-            let sum: f32 = (0..cols).map(|c| input_values[base + c] * input_values[base + c]).sum();
+            let sum: f32 = (0..cols)
+                .map(|c| input_values[base + c] * input_values[base + c])
+                .sum();
             let inverse_rms = 1.0 / (sum / cols as f32 + EPS).sqrt();
             for col in 0..cols {
                 let normalized = input_values[base + col] * inverse_rms;
-                let expected = round(normalized * (1.0 + style_values[col]) + style_values[cols + col]);
+                let expected =
+                    round(normalized * (1.0 + style_values[col]) + style_values[cols + col]);
                 let error = (got[base + col] - expected).abs();
                 worst = worst.max(error);
                 assert!(
@@ -1150,12 +1156,16 @@ mod tests {
             let base = row * cols;
             let row_values = &input_values[base..base + cols];
             let mean = row_values.iter().sum::<f32>() / cols as f32;
-            let variance =
-                row_values.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / cols as f32;
+            let variance = row_values
+                .iter()
+                .map(|v| (v - mean) * (v - mean))
+                .sum::<f32>()
+                / cols as f32;
             let inverse_std = 1.0 / (variance + EPS).sqrt();
             for col in 0..cols {
-                let expected =
-                    round((row_values[col] - mean) * inverse_std * weight_values[col] + bias_values[col]);
+                let expected = round(
+                    (row_values[col] - mean) * inverse_std * weight_values[col] + bias_values[col],
+                );
                 let error = (got[base + col] - expected).abs();
                 worst = worst.max(error);
                 assert!(
@@ -1174,7 +1184,9 @@ mod tests {
         // the *recorded* output -- torch's own reduction, not this one -- is
         // what bounds the kernel itself, and it lands at 7.6e-6 against a 9.7e-2
         // gate.
-        println!("  layer_norm [{rows:>4} x {cols:>4}]  worst abs {worst:.3e} (gate {tolerance:.3e})");
+        println!(
+            "  layer_norm [{rows:>4} x {cols:>4}]  worst abs {worst:.3e} (gate {tolerance:.3e})"
+        );
     }
 
     #[test]
@@ -1227,8 +1239,7 @@ mod tests {
         let mut bf16 = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::BF16);
         rms_bf16_into(&ctx, &input, &weight, &mut bf16, eps).expect("bf16 rms");
         let mut fused_out = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::F8E4M3);
-        rms_bf16_e4m3_into(&ctx, &input, &weight, &mut fused_out, eps, scale)
-            .expect("fused rms");
+        rms_bf16_e4m3_into(&ctx, &input, &weight, &mut fused_out, eps, scale).expect("fused rms");
         assert_eq!(
             fused_bytes(&ctx, &fused_out),
             quantized_bytes(&ctx, &bf16, scale),
@@ -1340,7 +1351,11 @@ mod tests {
             &values(rows * cols, 0x2468_ace0),
             Shape::new(vec![rows, cols]),
         );
-        let style = upload(&ctx, &values(3 * cols, 0x1357_9bdf), Shape::new(vec![3 * cols]));
+        let style = upload(
+            &ctx,
+            &values(3 * cols, 0x1357_9bdf),
+            Shape::new(vec![3 * cols]),
+        );
         let mut bf16 = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::BF16);
         adaptive_rms_bf16_into(&ctx, &input, &style, &mut bf16, eps).expect("bf16 ada rms");
         let mut fused_out = zeros_as(&ctx, Shape::new(vec![rows, cols]), DType::F8E4M3);

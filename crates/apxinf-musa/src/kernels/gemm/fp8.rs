@@ -177,7 +177,9 @@ pub fn gemm_fp8_bias_into(
         n: cols,
         k: inner,
     })?;
-    launch_bias(ctx, activation, weight, output, bias, rows, inner, cols, alpha)
+    launch_bias(
+        ctx, activation, weight, output, bias, rows, inner, cols, alpha,
+    )
 }
 
 /// `[M, K] @ [K, N] + residual + bias -> [M, N]` through muDNN's bias and
@@ -367,9 +369,7 @@ fn launch_bias_residual(
     _cols: usize,
     _alpha: f32,
 ) -> Result<()> {
-    Err(crate::kernels::native_unavailable(
-        "gemm_fp8_bias_residual",
-    ))
+    Err(crate::kernels::native_unavailable("gemm_fp8_bias_residual"))
 }
 
 /// Skip a device test when this build/device has no native FP8 route.
@@ -708,7 +708,14 @@ mod device_tests {
             )
             .unwrap();
             gemm_fp8_bias_residual_into(
-                &ctx, &activation, &weight, &mut fused, &bias, &residual, 0.5, "bench",
+                &ctx,
+                &activation,
+                &weight,
+                &mut fused,
+                &bias,
+                &residual,
+                0.5,
+                "bench",
             )
             .unwrap();
             ctx.synchronize().unwrap();
@@ -741,7 +748,14 @@ mod device_tests {
             let start = Instant::now();
             for _ in 0..iterations {
                 gemm_fp8_bias_residual_into(
-                    &ctx, &activation, &weight, &mut fused, &bias, &residual, 0.5, "bench",
+                    &ctx,
+                    &activation,
+                    &weight,
+                    &mut fused,
+                    &bias,
+                    &residual,
+                    0.5,
+                    "bench",
                 )
                 .unwrap();
             }

@@ -8,7 +8,7 @@
 // A port of the parts of `crates/apxinf-cuda/kernels/custom/quantization.cuh` the
 // MUSA W8A8 GEMM consumes, in the place the two backends differ:
 //
-// * the MUSA `s8mma` tile reads its dequantization scales as **FP16**, not f32,
+// * the MUSA INT8 consumer reads its dequantization scales as **FP16**, not f32,
 //   and pads them by 512 entries, so `quantize_rows_bf16_int8_kernel` writes the
 //   row scales half-precision and this file zero-fills the pad.
 //
@@ -47,9 +47,8 @@
 #include "normalization.cuh"
 #include "reduction.cuh"
 
-// The FP16 zero pad both scale vectors carry past their length. Must match
-// `kScalePad` in `adapters/qint8_gemm_adapter.mu` and the reference launcher's
-// `scale_pad`.
+// The FP16 zero pad both scale vectors carry past their length. Must match the
+// Rust `SCALE_PAD` and the reference launcher's `scale_pad`.
 constexpr int kW8A8ScalePad = 512;
 
 // One row's FP16 dequantization scale. The caller keeps its thread guard.
@@ -77,9 +76,8 @@ __device__ __forceinline__ void w8a8_scale_pad(__half* scales, int rows) {
 // to its own ulp first, so a quotient within an ulp below an exact half can
 // truncate to the neighbouring odd integer. The smallest such quotient is
 // `0.5 - 2**-25`, which no BF16 value and scale in this file's domain reaches:
-// a one-off host probe over 41.3 million BF16 pairs finds no divergence, and a
-// device run of both forms over 12.6 million elements of the encode shapes
-// quantizes them identically. The clamp is applied to the sum, which keeps a
+// host and device checks find no divergence on the shapes this file serves. The
+// clamp is applied to the sum, which keeps a
 // quotient outside `[-128, 127]` inside it exactly as clamping the rounded
 // value does.
 __device__ inline int8_t quantize_rows_value(float value, float scale) {

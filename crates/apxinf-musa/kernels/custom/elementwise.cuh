@@ -28,9 +28,8 @@ __global__ void concat_rows_bf16_kernel(const __mt_bfloat16* first,
 //
 // `concat_rows_bf16_kernel` moves two bytes per lane, which is half a 128-byte
 // sector per 32-lane warp on M1000 -- a scalar bf16 grid-stride copy is
-// sector-limited and measures 30.1 GB/s on `[10, 512] ++ [512, 2048]`. Widening
-// the lane to 16 bytes fills the sector and measures 113.1 GB/s for the same
-// bytes.
+// sector-limited. Widening the lane to 16 bytes fills the sector and moves the
+// same bytes substantially faster.
 //
 // Only reachable when every pointer and the source boundary are 16-byte
 // aligned; `first_count % 8 == 0` keeps `second`'s offset a multiple of the

@@ -16,12 +16,10 @@
 // the attention operators rather than in `fused.cuh` with the fused ones.
 //
 // The attention operator itself is **not here**. `attention::mqa_bf16` runs the
-// MP22 assembly in `kernels/asm/` — a different kind of artifact, assembled by
-// `llvm-mc` and loaded as a driver module rather than compiled by `mcc` into
-// this archive. What lives in this file is the QKV split, which shares the
-// facade's attention module but not the assembly's mechanism, and
-// `attention::mha_bf16`, whose 16 heads of dimension 72 are a shape that
-// assembly family does not cover.
+// D256 kernel supplied by the vendored mp_31 FMHA. What lives in this file is
+// the QKV split, which shares the facade's attention module but not that
+// mechanism, and `attention::mha_bf16`, whose 16 heads of dimension 72 use the
+// vision path.
 
 // ── Vision attention's data-movement helpers ────────────────────────────────
 //
@@ -60,8 +58,7 @@ __global__ void permute_heads_kernel(const In* in, Out* out, int tokens,
   // ever doing work; a flat index over `heads * dim` -- every lane busy, head
   // from a division -- measured no better (and neither did giving each block
   // several rows). A warp per head keeps all 32 lanes busy with no division,
-  // and each lane moves `ceil(dim/32)` elements. `permute_fix.cu`: 0.143 ->
-  // 0.094 ms per call on the vision shape, 1.5x.
+  // and each lane moves `ceil(dim/32)` elements.
   const int64_t row = blockIdx.x;
   const int batch = static_cast<int>(row / tokens_per_batch);
   const int token = static_cast<int>(row % tokens_per_batch);
@@ -97,11 +94,8 @@ constexpr int kPermuteThreads = 128;
 //
 // This used to be one 256-thread block per row with shared-memory reduction
 // trees: one element per thread, and ~18 `__syncthreads()` per row over 8192
-// rows. `softmax_variants.cu` measured three shapes of the same work --
-//
-//   block tree, 256 threads/row   0.866 ms   29.1 GB/s
-//   warp shuffle, 256 threads/row 1.012 ms   24.9 GB/s
-//   one warp per row, no barriers 0.331 ms   76.0 GB/s
+// rows. The warp-per-row form avoids the shared-memory reduction and barrier
+// traffic of the block-tree and warp-shuffle variants.
 //
 // -- so the barriers were not the whole cost; giving each lane eight elements
 // and dropping shared memory altogether was. The maximum is unchanged

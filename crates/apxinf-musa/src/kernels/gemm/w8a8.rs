@@ -1,49 +1,23 @@
 //! W8A8 (INT8) operator contracts.
 //!
-//! Native: the rendered `s8mma` GEMM tiles in `kernels/asm/qint8_*.asm`, driven
-//! through `adapters/qint8_gemm_adapter.mu`, together with the row quantizer and
-//! the widening pass in `kernels/custom/quantization.cuh`. The operand contract
-//! is the CUDA backend's: an activation quantized per row, output-major INT8
-//! weights carrying one f32 dequantization scale per output channel, and a BF16
-//! result.
+//! The quantizer and fused producer surface is retained: an activation is
+//! quantized per row and weights are output-major INT8 carrying one f32
+//! dequantization scale per output channel. The consumer reads FP16 scales with
+//! [`SCALE_PAD`] trailing zeros, so the model stores that copy once at pack
+//! time and [`W8A8WeightView::scales_f16`] borrows it.
 //!
-//! One structural difference follows from the MUSA templates, documented at
-//! the kernels that carry it:
-//!
-//! * the tiles read their scales as **FP16**, so the quantizer writes the
-//!   per-row activation scale half-precision and the weights' f32 column
-//!   scales are converted **once at pack time**: the model stores an FP16
-//!   copy with [`SCALE_PAD`] trailing zeros and [`W8A8WeightView::scales_f16`]
-//!   borrows it, so no conversion kernel runs on the GEMM path. Both scale
-//!   vectors carry the 512-entry zero pad the guarded scale load may read.
-//!
-//! The tiles write the BF16 result directly: the vendored `s8mma` templates
-//! carry a local patch that narrows the f32 accumulator to BF16 in the
-//! epilogue, so the widening pass the upstream FP16-only templates needed is
-//! gone. That changes the rounding from two steps (f32->f16 in the tile, then
-//! f16->bf16 in the widening pass) to one (f32->bf16 in the tile) -- closer to
-//! the exact product, not bitwise-identical to the old chain.
-//!
-//! Only a shape whose `n` is a positive multiple of a tile width (64, 128 or
-//! 256) and whose `k` is a positive multiple of 64 has a tile. A shape outside
-//! that
-//! -- the ViT's `k = 588` and `n = 4304`, for example -- reports the gap rather
-//! than running a different arithmetic. The model may instead pad such a shape
-//! to a tile multiple at pack time (the MUSA INT8 weights pad `4304` to
-//! `4352`); that is a model-side choice made before the operator is called, not
-//! part of this contract. GeGLU plus row quantization is a
-//! MUSA-specific fused producer, as are Adaptive RMSNorm and gated residual
-//! RMSNorm plus quantization. SiLU/multiply and adaptive layer norm
-//! quantization entry points remain [`not_ported`].
+//! This tree links no native INT8 GEMM. A caller that reaches the GEMM directly
+//! receives a named gap; model code asks [`crate::ops::w8a8::tile_serves`]
+//! first, gets false for every shape, and keeps the projection's BF16 copy.
 //!
 //! Signatures mirror `apxinf-cuda/src/kernels/gemm/w8a8.rs`, including the
 //! private fields on [`W8A8Activation`]: a caller cannot fabricate one, which
 //! is what keeps the quantized buffer, its row scales and its dimensions
 //! agreeing with each other.
 
-use apxinf_core::{Result, Tensor};
 #[cfg(apxinf_musa_available)]
 use apxinf_core::{DType, Device, Error, Shape};
+use apxinf_core::{Result, Tensor};
 #[cfg(apxinf_musa_available)]
 use std::ffi::c_void;
 
@@ -68,8 +42,7 @@ pub use affine_norm_quant::norm_quantize_w8a8_activation;
 #[path = "w8a8_norm.rs"]
 mod norm_quant;
 pub use norm_quant::{
-    adaptive_gate_residual_rms_quantize_w8a8_activation,
-    adaptive_rms_quantize_w8a8_activation,
+    adaptive_gate_residual_rms_quantize_w8a8_activation, adaptive_rms_quantize_w8a8_activation,
 };
 
 #[cfg(all(test, apxinf_musa_available))]
@@ -79,70 +52,6 @@ mod action_norm_tests;
 #[cfg(all(test, apxinf_musa_available))]
 #[path = "w8a8_affine_norm_tests.rs"]
 mod encode_norm_tests;
-
-thread_local! {
-    static DECODE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Marks quantized decode without changing BF16 fallback dispatch.
-///
-/// The decode images below serve short rows, and only the action traversal has
-/// them; marking the traversal is what lets the dispatcher pick them without
-/// the model naming a kernel. A nested scope restores on drop, including
-/// through an unwind, and cannot cross threads. In particular an INT8 model's
-/// BF16 action heads have no assembly registration, so this must not be
-/// confused with the BF16 decode scope — hence a counter of its own.
-#[must_use]
-pub struct W8A8DecodeScope {
-    _scope: super::ThreadScope,
-}
-
-#[cfg(test)]
-mod scope_tests {
-    use super::*;
-
-    #[test]
-    fn decode_scope_is_nested_thread_local_and_independent_of_bf16() {
-        assert_eq!(DECODE_DEPTH.with(|depth| depth.get()), 0);
-        {
-            let _outer = decode_scope();
-            assert!(!super::super::in_decode_scope());
-            let _ = std::panic::catch_unwind(|| {
-                let _inner = decode_scope();
-                assert_eq!(DECODE_DEPTH.with(|depth| depth.get()), 2);
-                std::thread::spawn(|| assert_eq!(DECODE_DEPTH.with(|depth| depth.get()), 0))
-                    .join()
-                    .unwrap();
-                panic!("scope unwind probe");
-            });
-            assert_eq!(DECODE_DEPTH.with(|depth| depth.get()), 1);
-        }
-        assert_eq!(DECODE_DEPTH.with(|depth| depth.get()), 0);
-    }
-}
-
-pub fn decode_scope() -> W8A8DecodeScope {
-    W8A8DecodeScope {
-        _scope: super::ThreadScope::enter(&DECODE_DEPTH),
-    }
-}
-
-#[cfg(apxinf_musa_available)]
-fn use_decode_tiles(rows: usize, n: usize, k: usize) -> bool {
-    DECODE_DEPTH.with(|depth| depth.get() != 0)
-        && decode_tiles_supported()
-        && rows > 0
-        && rows <= 32
-        && n > 0
-        && n % 128 == 0
-        && k > 0
-        && k % 64 == 0
-}
-
-/// Whether this build targets the architecture supported by the NN/NT decode images.
-pub fn decode_tiles_supported() -> bool {
-    crate::MUSA_ARCH == crate::ASSEMBLY_ARCH
-}
 
 /// How the activation's scales are produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,12 +87,6 @@ pub struct W8A8WeightView<'a> {
     /// into the quantizer costs one cached vector load per lane instead of a
     /// separate elementwise pass. `None` quantizes the activation as-is.
     pub equalization_inv_c: Option<&'a Tensor>,
-    /// KN copy of [`Self::values_i8`] for short-row decode: the decode image
-    /// reads gate/up weights contiguous in the input dimension, and packing
-    /// that copy once at load is what keeps a transpose off the GEMM path. The
-    /// NK original stays for encode and for row counts the decode images do not
-    /// serve.
-    pub decode_nn_values_i8: Option<&'a MusaBuffer>,
 }
 
 impl<'a> W8A8WeightView<'a> {
@@ -210,14 +113,7 @@ impl<'a> W8A8WeightView<'a> {
             scale_mode,
             layout,
             equalization_inv_c,
-            decode_nn_values_i8: None,
         }
-    }
-
-    /// Offer the KN copy the short-row decode image reads.
-    pub fn with_decode_nn_weight(mut self, values: Option<&'a MusaBuffer>) -> Self {
-        self.decode_nn_values_i8 = values;
-        self
     }
 }
 
@@ -226,7 +122,7 @@ impl<'a> W8A8WeightView<'a> {
 ///
 /// The fields are private so that only this module can build the triple and the
 /// quantized buffer, its scales and its dimensions cannot disagree. `row_scales`
-/// is **FP16**, not f32 as on CUDA, because the `s8mma` tile reads it that way,
+/// is **FP16**, not f32 as on CUDA, because the consumer reads it that way,
 /// and it carries [`SCALE_PAD`] trailing zeros; `quantized` is `rows *
 /// input_dim` INT8.
 #[cfg_attr(not(apxinf_musa_available), allow(dead_code))]
@@ -307,8 +203,8 @@ impl ProducerBuffers {
 
 /// The FP16 zero pad both scale vectors carry past their length.
 ///
-/// Must match `kScalePad` in `adapters/qint8_gemm_adapter.mu` and
-/// `kW8A8ScalePad` in `kernels/custom/quantization.cuh`. Public and
+/// Must match `kW8A8ScalePad` in `kernels/custom/quantization.cuh` and the
+/// model's packer. Public and
 /// toolkit-independent because the model's packer sizes the FP16 weight-scale
 /// copy by it (`musa_pi05/weights/int8_dynamic.rs`).
 pub const SCALE_PAD: usize = 512;
@@ -575,311 +471,26 @@ pub fn quantize_w8a8_bias_gelu_activation(
 }
 
 /// INT8 GEMM over an already-quantized activation.
-#[cfg(apxinf_musa_available)]
-pub fn gemm_quantized_w8a8(
-    ctx: &MusaContext,
-    activation: &W8A8Activation,
-    weight: W8A8WeightView<'_>,
-) -> Result<Tensor> {
-    let plan = plan_quantized(ctx, activation, weight)?;
-    let output = crate::workspace::output_buffer(ctx, plan.output_bytes()?)?;
-    launch_quantized(ctx, &plan, activation, weight, output.ptr())?;
-    Ok(output.into_tensor(Shape::new(vec![plan.rows, plan.n]), DType::BF16))
-}
-
-/// INT8 GEMM into a caller-provided BF16 `[rows, output_dim]` output.
 ///
-/// The allocating entry point above is for a caller that owns the result's
-/// lifetime. The typed operator contract hands every operator a caller-owned
-/// `&mut Tensor` instead, because a captured graph keeps the addresses it baked
-/// and the arena owns them for the traversal.
-#[cfg(apxinf_musa_available)]
-pub fn gemm_quantized_w8a8_into(
-    ctx: &MusaContext,
-    activation: &W8A8Activation,
-    weight: W8A8WeightView<'_>,
-    output: &mut Tensor,
-) -> Result<()> {
-    let plan = plan_quantized(ctx, activation, weight)?;
-    super::super::contracts::require_output_matrix(
-        ctx,
-        output,
-        plan.rows,
-        plan.n,
-        "gemm::w8a8",
-        "out",
-    )?;
-    let target = MusaBuffer::from_tensor(output).map_err(musa_error)?;
-    launch_quantized(ctx, &plan, activation, weight, target.ptr())
-}
-
-/// What operand validation established, in the form the launch needs.
-#[cfg(apxinf_musa_available)]
-struct QuantizedPlan {
-    rows: usize,
-    n: usize,
-    k: usize,
-    tile: u8,
-    /// Whether this call runs the short-row decode images rather than the
-    /// convolution tiles.
-    decode: bool,
-    a_scale_bytes: u32,
-    b_scale_bytes: u32,
-}
-
-#[cfg(apxinf_musa_available)]
-impl QuantizedPlan {
-    fn output_bytes(&self) -> Result<usize> {
-        self.rows
-            .checked_mul(self.n)
-            .and_then(|elements| elements.checked_mul(DType::BF16.size_in_bytes()))
-            .ok_or_else(|| Error::Other("MUSA gemm::w8a8 output size overflow".into()))
-    }
-}
-
-#[cfg(apxinf_musa_available)]
-fn plan_quantized(
-    ctx: &MusaContext,
-    activation: &W8A8Activation,
-    weight: W8A8WeightView<'_>,
-) -> Result<QuantizedPlan> {
-    let operation = "gemm::w8a8";
-    if weight.scale_mode != W8A8ScaleMode::DynamicRowPerOutputChannel
-        || weight.layout != W8A8Layout::OutputMajor
-    {
-        return Err(Error::Other(
-            "MUSA gemm::w8a8 received an unsupported scale mode or layout".into(),
-        ));
-    }
-    if activation.input_dim != weight.input_dim {
-        return Err(Error::Other(format!(
-            "MUSA gemm::w8a8 activation width mismatch: expected {}, got {}",
-            weight.input_dim, activation.input_dim
-        )));
-    }
-    let device = ctx.device_id();
-    let (rows, k, n) = (activation.rows, weight.input_dim, weight.output_dim);
-    let activation_bytes = rows
-        .checked_mul(k)
-        .ok_or_else(|| Error::Other(format!("MUSA {operation} activation size overflow")))?;
-    if activation.quantized.device() != device || activation.quantized.len() != activation_bytes {
-        return Err(Error::Other(format!(
-            "MUSA {operation} activation buffer is {} bytes on MUSA{}, expected {activation_bytes} on MUSA{device}",
-            activation.quantized.len(),
-            activation.quantized.device()
-        )));
-    }
-    let row_scale_bytes = padded_scale_bytes(rows, operation)?;
-    if activation.row_scales.device() != device || activation.row_scales.len() < row_scale_bytes {
-        return Err(Error::Other(format!(
-            "MUSA {operation} row scales are {} bytes on MUSA{}, expected at least {row_scale_bytes} on MUSA{device}",
-            activation.row_scales.len(),
-            activation.row_scales.device()
-        )));
-    }
-    let weight_bytes = k
-        .checked_mul(n)
-        .ok_or_else(|| Error::Other(format!("MUSA {operation} weight size overflow")))?;
-    if weight.values_i8.device() != device || weight.values_i8.len() != weight_bytes {
-        return Err(Error::Other(format!(
-            "MUSA {operation} weight buffer is {} bytes on MUSA{}, expected {weight_bytes} on MUSA{device}",
-            weight.values_i8.len(),
-            weight.values_i8.device()
-        )));
-    }
-    let weight_scale_bytes = padded_scale_bytes(n, operation)?;
-    if weight.scales_f16.device() != device || weight.scales_f16.len() < weight_scale_bytes {
-        return Err(Error::Other(format!(
-            "MUSA {operation} weight scales must be at least {weight_scale_bytes} bytes (FP16 [{n}] plus pad) on MUSA{device}, got {} on MUSA{}",
-            weight.scales_f16.len(),
-            weight.scales_f16.device()
-        )));
-    }
-    let tile = super::qint8_tiles::select(rows, n, k).ok_or_else(|| {
-        Error::Other(format!(
-            "MUSA {operation} has no INT8 tile for [{rows}x{k}] @ [{k}x{n}]: the s8mma tiles mask \
-             a partial row tile but neither a partial column tile nor a partial contraction, so n \
-             must be a positive multiple of a tile width (64, 128 or 256) and k a positive multiple of 64"
-        ))
-    })?;
-
-    let decode = use_decode_tiles(rows, n, k);
-    if decode {
-        if let Some(values) = weight.decode_nn_values_i8 {
-            if values.device() != device || values.len() != weight_bytes {
-                return Err(Error::Other(format!(
-                    "MUSA {operation} NN weight must be {weight_bytes} bytes on MUSA{device}"
-                )));
-            }
-        }
-    }
-    let a_scale_bytes = u32::try_from(row_scale_bytes).map_err(|_| {
-        Error::Other(format!(
-            "MUSA {operation} activation scale size {row_scale_bytes} does not fit in u32"
-        ))
-    })?;
-    let b_scale_bytes = u32::try_from(weight_scale_bytes).map_err(|_| {
-        Error::Other(format!(
-            "MUSA {operation} weight scale size does not fit in u32"
-        ))
-    })?;
-    Ok(QuantizedPlan {
-        rows,
-        n,
-        k,
-        tile,
-        decode,
-        a_scale_bytes,
-        b_scale_bytes,
-    })
-}
-
-#[cfg(apxinf_musa_available)]
-fn launch_quantized(
-    ctx: &MusaContext,
-    plan: &QuantizedPlan,
-    activation: &W8A8Activation,
-    weight: W8A8WeightView<'_>,
-    output: *mut c_void,
-) -> Result<()> {
-    static TILELANG_ROUTE_LOGGED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static TILELANG_KN_FALLBACK_LOGGED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    if let Some(entry) = super::tilelang::serves(plan.rows, plan.n, plan.k) {
-        if let Some(kn) = weight.decode_nn_values_i8.as_ref() {
-            let operation = "gemm::w8a8";
-            if !TILELANG_ROUTE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
-                    "MUSA {operation} TileLang route: {}x{}x{} (split-K scratch {} bytes)",
-                    entry.m,
-                    entry.n,
-                    entry.k,
-                    entry.scratch
-                );
-            }
-            let weight_bytes = plan
-                .n
-                .checked_mul(plan.k)
-                .ok_or_else(|| Error::Other(format!("MUSA {operation} weight size overflow")))?;
-            if kn.device() != ctx.device_id() || kn.len() != weight_bytes {
-                return Err(Error::Other(format!(
-                    "MUSA {operation} TileLang KN weight must be {weight_bytes} bytes on MUSA{}",
-                    ctx.device_id()
-                )));
-            }
-            return super::tilelang::launch(
-                ctx,
-                entry,
-                activation.quantized.ptr(),
-                kn.ptr(),
-                activation.row_scales.ptr(),
-                weight.scales_f16.ptr(),
-                output,
-            );
-        }
-        // A served shape whose weight arrived without the KN prepack: the
-        // loader and the dispatcher key on the same table, so this is a
-        // divergence to surface, not a call to fail — warn once, stay native.
-        if !TILELANG_KN_FALLBACK_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "MUSA gemm::w8a8: TileLang serves {}x{}x{} but the weight lacks the KN prepack; staying on the native route",
-                entry.m,
-                entry.n,
-                entry.k
-            );
-        }
-    }
-    let operation = "gemm::w8a8";
-    // A captured graph may only replay shapes the prepare traversal already
-    // ran, and these tiles have no descriptor state of their own to prepare;
-    // recording them keeps the session's shape ledger describing the workload.
-    crate::workspace::note_shape(crate::workspace::OperationShape::Gemm {
-        m: plan.rows,
-        n: plan.n,
-        k: plan.k,
-    })?;
-    let m_i32 = checked_i32(operation, "rows", plan.rows)?;
-    let n_i32 = checked_i32(operation, "output_dim", plan.n)?;
-    let k_i32 = checked_i32(operation, "input_dim", plan.k)?;
-
-    // SAFETY: `plan_quantized` established that every operand is a live
-    // allocation on this context's device with the exact byte length its role
-    // needs: the INT8 activation `[rows,k]` and its padded FP16 row scales, the
-    // output-major INT8 weight `[n,k]` and its padded FP16 column scales.
-    // `output` is a BF16 `rows * n` allocation on the same device -- the arena
-    // slice the caller owns, or the buffer this module just allocated -- that
-    // the tile writes directly. The launch is asynchronous on `ctx.stream()`,
-    // and every buffer it touches outlives the call.
-    unsafe {
-        let nn_values = if plan.decode {
-            weight.decode_nn_values_i8
-        } else {
-            None
-        };
-        let status = if plan.decode {
-            ffi::qint8_gemm::apxinf_musa_asm_qint8_decode(
-                activation.quantized.ptr() as *const c_void,
-                nn_values.unwrap_or(weight.values_i8).ptr() as *const c_void,
-                output,
-                activation.row_scales.ptr() as *const c_void,
-                weight.scales_f16.ptr() as *const c_void,
-                plan.a_scale_bytes,
-                plan.b_scale_bytes,
-                m_i32,
-                n_i32,
-                k_i32,
-                i32::from(nn_values.is_some()),
-                ctx.stream().handle(),
-            )
-        } else {
-            ffi::qint8_gemm::apxinf_musa_asm_qint8_gemm(
-                activation.quantized.ptr() as *const c_void,
-                weight.values_i8.ptr() as *const c_void,
-                output,
-                activation.row_scales.ptr() as *const c_void,
-                weight.scales_f16.ptr() as *const c_void,
-                plan.a_scale_bytes,
-                plan.b_scale_bytes,
-                m_i32,
-                n_i32,
-                k_i32,
-                i32::from(plan.tile),
-                ctx.stream().handle(),
-            )
-        };
-        ffi::qint8_gemm::check_qint8_gemm(status, || {
-            if plan.decode {
-                format!("{operation} decode nn={}", nn_values.is_some())
-            } else {
-                format!("{operation} tile {}", plan.tile)
-            }
-        })
-        .map_err(musa_error)?;
-    }
-    Ok(())
-}
-
-/// No toolkit: report the gap, do not fall back.
-#[cfg(not(apxinf_musa_available))]
+/// This tree links no native INT8 GEMM; a caller that reaches the operator
+/// directly gets a named gap. Model code keeps the projection's BF16 copy and
+/// uses the BF16 path instead.
 pub fn gemm_quantized_w8a8(
     _ctx: &MusaContext,
     _activation: &W8A8Activation,
     _weight: W8A8WeightView<'_>,
 ) -> Result<Tensor> {
-    Err(native_unavailable("gemm::gemm_quantized_w8a8"))
+    Err(not_ported("gemm::gemm_quantized_w8a8"))
 }
 
-/// No toolkit: report the gap, do not fall back.
-#[cfg(not(apxinf_musa_available))]
+/// INT8 GEMM into a caller-provided BF16 `[rows, output_dim]` output.
 pub fn gemm_quantized_w8a8_into(
     _ctx: &MusaContext,
     _activation: &W8A8Activation,
     _weight: W8A8WeightView<'_>,
     _output: &mut Tensor,
 ) -> Result<()> {
-    Err(native_unavailable("gemm::gemm_quantized_w8a8_into"))
+    Err(not_ported("gemm::gemm_quantized_w8a8_into"))
 }
 
 /// Fused `silu(gate) * up`, then row quantization.
@@ -930,7 +541,10 @@ mod tests {
 
     /// A device f32 vector: the equalization factors, which are f32 by contract.
     fn upload_f32(ctx: &MusaContext, values: &[f32]) -> Tensor {
-        let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate factors");
         buffer.copy_from_host(&bytes).expect("upload factors");
         buffer
@@ -945,7 +559,14 @@ mod tests {
     #[ignore = "needs a MUSA device"]
     fn geglu_quantization_matches_the_materialized_chain_byte_for_byte() {
         let ctx = MusaContext::new(0).expect("MUSA device 0");
-        for (rows, width) in [(10, 4096), (522, 16384), (3, 4104), (3, 8192), (3, 150), (3, 16392)] {
+        for (rows, width) in [
+            (10, 4096),
+            (522, 16384),
+            (3, 4104),
+            (3, 8192),
+            (3, 150),
+            (3, 16392),
+        ] {
             for case in 0..4 {
                 let mut data = values(rows * width * 2, 41);
                 if case == 1 {
@@ -1010,7 +631,9 @@ mod tests {
                 .collect();
             let factor_storage =
                 MusaBuffer::alloc_on(&ctx, factor_bytes.len() + factor_offset).unwrap();
-            let factor_view = factor_storage.view(factor_offset, factor_bytes.len()).unwrap();
+            let factor_view = factor_storage
+                .view(factor_offset, factor_bytes.len())
+                .unwrap();
             factor_view.copy_from_host(&factor_bytes).unwrap();
             let factors = factor_view
                 .as_tensor(Shape::new(vec![64]), DType::F32)
@@ -1162,7 +785,7 @@ mod tests {
     #[test]
     #[ignore = "needs MP22"]
     fn bias_gelu_quantization_graph_replays_changed_inputs() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             return;
         }
         use std::sync::Arc;
@@ -1177,20 +800,22 @@ mod tests {
                 crate::workspace::GraphWorkspace::new(rows * width * 4 + 8192, 0).unwrap();
             let b_workspace =
                 crate::workspace::GraphWorkspace::new(rows * width + 8192, 0).unwrap();
-            let (a_graph, expected) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                crate::kernels::test_support::with_workspace(a_workspace, || {
-                    let activated =
-                        crate::kernels::activation::bias_gelu_bf16(&ctx, &input, Some(&bias))?;
-                    super::quantize_w8a8_activation(&ctx, &activated, inv)
+            let (a_graph, expected) =
+                crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                    crate::kernels::test_support::with_workspace(a_workspace, || {
+                        let activated =
+                            crate::kernels::activation::bias_gelu_bf16(&ctx, &input, Some(&bias))?;
+                        super::quantize_w8a8_activation(&ctx, &activated, inv)
+                    })
                 })
-            })
-            .unwrap();
-            let (b_graph, actual) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                crate::kernels::test_support::with_workspace(b_workspace, || {
-                    super::quantize_w8a8_bias_gelu_activation(&ctx, &input, Some(&bias), inv)
+                .unwrap();
+            let (b_graph, actual) =
+                crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                    crate::kernels::test_support::with_workspace(b_workspace, || {
+                        super::quantize_w8a8_bias_gelu_activation(&ctx, &input, Some(&bias), inv)
+                    })
                 })
-            })
-            .unwrap();
+                .unwrap();
             for sign in [1.0, -1.0, 0.0, -1.0].into_iter().cycle().take(16) {
                 let bytes: Vec<u8> = data
                     .iter()
@@ -1235,12 +860,11 @@ mod tests {
         }
     }
 
-    /// Whether this build's assembly is the generation the device runs. The five
-    /// INT8 images are [`crate::ASSEMBLY_ARCH`] assembly, so on another
-    /// generation they are not assembled and these cases skip rather than
-    /// reporting a device-less build as a failure.
-    fn asm_tiles_built() -> bool {
-        crate::MUSA_ARCH == crate::ASSEMBLY_ARCH
+    /// Whether this build links native INT8 tiles. This tree links none, so the
+    /// cases that need them skip rather than reporting a device-less build as a
+    /// failure.
+    fn int8_tiles_built() -> bool {
+        false
     }
 
     /// Deterministic INT8 values spread over `[-127, 127]`.
@@ -1389,19 +1013,17 @@ mod tests {
     #[test]
     #[ignore = "needs a MUSA device"]
     fn w8a8_quantized_gemm_matches_an_integer_reference() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             eprintln!(
-                "skipping: this build's tiles are {} assembly, the device is {}",
-                crate::ASSEMBLY_ARCH,
+                "skipping: this build links no native INT8 tile; the device is {}",
                 crate::MUSA_ARCH
             );
             return;
         }
         let ctx = MusaContext::new(0).expect("MUSA device 0");
-        // The last two are the `(n, k)` pairs `qint8_gemm_adapter.mu`'s
-        // `kTailOverrides` names, at the `m = 522` row split that reaches the
-        // remainder they apply to. The first-but-one is the action expert's
-        // bare `m = 10` qkv, which `qint8_tiles`' `MEASURED` routes to 32x128.
+        // The last two are the `(n, k)` pairs the removed tail override table
+        // named, at the `m = 522` row split. The first-but-one is the action
+        // expert's bare `m = 10` qkv.
         for (m, k, n) in [
             (10, 2560, 2560),
             (128, 1152, 1152),
@@ -1421,7 +1043,7 @@ mod tests {
     #[test]
     #[ignore = "needs MP22"]
     fn w8a8_encode_down_graph_replays_changed_inputs() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             return;
         }
         let ctx = std::sync::Arc::new(MusaContext::new(0).unwrap());
@@ -1459,7 +1081,9 @@ mod tests {
             .prepare(|| gemm_quantized_w8a8(&ctx, &activation, weight))
             .unwrap();
         let run = || arena.run(|| gemm_quantized_w8a8(&ctx, &activation, weight));
-        let (graph, out) = crate::kernels::test_support::capture_with_output(std::sync::Arc::clone(&ctx), run).unwrap();
+        let (graph, out) =
+            crate::kernels::test_support::capture_with_output(std::sync::Arc::clone(&ctx), run)
+                .unwrap();
         for sign in [1i8, -1, 0, -1].into_iter().cycle().take(16) {
             let changed: Vec<u8> = av.iter().map(|value| (*value * sign) as u8).collect();
             activation.quantized.copy_from_host(&changed).unwrap();
@@ -1478,7 +1102,13 @@ mod tests {
     /// the kernel row-quantizes it, so the reference quantizes it the same way.
     /// `equalization` is the per-channel `1/c` fold the quantizer applies, or
     /// `None`.
-    fn check_full_gemm(ctx: &MusaContext, m: usize, k: usize, n: usize, equalization: Option<&[f32]>) {
+    fn check_full_gemm(
+        ctx: &MusaContext,
+        m: usize,
+        k: usize,
+        n: usize,
+        equalization: Option<&[f32]>,
+    ) {
         let activation_values = values(m * k, 0x5eed_1234);
         let activation = upload(ctx, &activation_values, Shape::new(vec![m, k]));
         let b_values = int8_values(n * k, 0x0bad_c0de);
@@ -1486,8 +1116,7 @@ mod tests {
         let b_buffer = upload_int8(ctx, &b_values);
         let b_scale_tensor = upload_f32_scales(ctx, &b_scales);
         let b_scales_f16 = upload_f16_scales(ctx, &b_scales);
-        let inv_c_tensor =
-            equalization.map(|factors| upload_f32_scales(ctx, factors));
+        let inv_c_tensor = equalization.map(|factors| upload_f32_scales(ctx, factors));
         let weight = W8A8WeightView::new(
             &b_buffer,
             &b_scale_tensor,
@@ -1561,10 +1190,9 @@ mod tests {
     #[test]
     #[ignore = "needs a MUSA device"]
     fn w8a8_gemm_quantizes_the_activation_like_the_reference() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             eprintln!(
-                "skipping: this build's tiles are {} assembly, the device is {}",
-                crate::ASSEMBLY_ARCH,
+                "skipping: this build links no native INT8 tile; the device is {}",
                 crate::MUSA_ARCH
             );
             return;
@@ -1587,10 +1215,9 @@ mod tests {
     #[test]
     #[ignore = "needs a MUSA device"]
     fn w8a8_gemm_applies_the_equalization_factors() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             eprintln!(
-                "skipping: this build's tiles are {} assembly, the device is {}",
-                crate::ASSEMBLY_ARCH,
+                "skipping: this build links no native INT8 tile; the device is {}",
                 crate::MUSA_ARCH
             );
             return;
@@ -1612,10 +1239,9 @@ mod tests {
     #[test]
     #[ignore = "needs a MUSA device"]
     fn w8a8_gemm_encode_shapes_throughput() {
-        if !asm_tiles_built() {
+        if !int8_tiles_built() {
             eprintln!(
-                "skipping: this build's tiles are {} assembly, the device is {}",
-                crate::ASSEMBLY_ARCH,
+                "skipping: this build links no native INT8 tile; the device is {}",
                 crate::MUSA_ARCH
             );
             return;
@@ -1664,9 +1290,8 @@ mod tests {
                  (tile mode {:?})",
                 elapsed * 1.0e3,
                 flops / elapsed / 1.0e12,
-                super::super::qint8_tiles::select(m, n, k)
+                "unavailable"
             );
         }
     }
 }
-

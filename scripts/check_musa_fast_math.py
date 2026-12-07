@@ -3,9 +3,9 @@
 
 `__musa_exp_f`, `__musa_tanh_f` and `__sincosf` are the MP31 (S5000/S4000)
 fast paths. They are not a faster spelling of the same function on MP22
-(M1000): commit 5b7d172 substituted them unguarded in `kernels/custom/` and
-PI0.5 BF16 produced NaN, its INT8 graph fell to cosine 0.1329 and GR00T BF16
-to 0.9611. Reverting the four substitutions restored the Orin gate.
+(M1000): an earlier revision substituted them unguarded in `kernels/custom/`
+and PI0.5 BF16 produced NaN. Reverting the four substitutions restored the
+accuracy gate.
 
 Shared kernels must therefore route them through the `apxinf_exp_f`,
 `apxinf_tanh_f` and `apxinf_sincosf` helpers in `kernels/custom/math.cuh`,

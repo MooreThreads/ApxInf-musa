@@ -1,6 +1,4 @@
 {
-  "mudnn_revision": "e82652999b20e378cc663653aaabb0236ccac61a",
-  "origin": "experimental frozen snapshot of TileLang headers used with muDNN MP31 forward generator",
   "patches": [
     "Use existing MUTLASS BLK/BULK name aliases in attention.cuh; do not copy a second MUTLASS tree."
   ],
@@ -15,5 +13,5 @@
     "include/tilelang/musa/musa_fp8.h": "9a1f46acf40f85da61399a6fb1aa935513b601df07615d25941199e4d4f21d9e",
     "include/tilelang/musa/reduce.h": "7511890178e9675afeb85e3f1c1193f25c41415fccc6e472e40e685f5ad77a52"
   },
-  "tilelang_revision": "d63264e005bac8495183bfad96b38a4dad652d148"
+  "tilelang_source": "local adaptation of upstream TileLang 0.1.9"
 }

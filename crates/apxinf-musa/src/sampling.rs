@@ -109,9 +109,12 @@ mod tests {
         let (horizon, dim) = (10usize, 32usize);
         let draws = apxinf_core::standard_normal_f32(horizon * dim, rng);
 
-        let mut generator =
-            create_normal_generator(&ctx, ctx.allocate_output(Shape::new(vec![horizon, dim]), DType::BF16).unwrap())
-                .unwrap();
+        let mut generator = create_normal_generator(
+            &ctx,
+            ctx.allocate_output(Shape::new(vec![horizon, dim]), DType::BF16)
+                .unwrap(),
+        )
+        .unwrap();
         let produced = generator.output().clone();
         generator.generate(rng).unwrap();
         let expected: Vec<u8> = draws

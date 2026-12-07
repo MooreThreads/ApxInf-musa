@@ -191,7 +191,11 @@ impl TuningDb {
             // Rebuilt from `bf16` once the records below are in.
             bf16_buckets: HashMap::new(),
         };
-        if !self.records.iter().any(|record| record["op"] == "bf16_gemm") {
+        if !self
+            .records
+            .iter()
+            .any(|record| record["op"] == "bf16_gemm")
+        {
             return store;
         }
         if let Some(reason) = self.stale_reason(caps, versions) {
@@ -267,8 +271,8 @@ impl TuningDb {
         // where both sides have that name**. `library_fingerprints` reads
         // `/proc/self/maps`, so it describes what this process loaded, and two
         // processes on one host do not load the same set: importing torch maps
-        // `libmudnn.so.3.4.0.0`, a serving process that never imports it does
-        // not. Comparing the two documents whole would therefore reject every
+        // another vendor DNN library, a serving process that never imports it
+        // does not. Comparing the two documents whole would therefore reject every
         // database across exactly the boundary a database has to cross to be
         // worth writing -- measured by the benchmark, consumed by the server.
         // A name this process has not mapped cannot take part in the run, so
@@ -289,7 +293,9 @@ impl TuningDb {
 }
 
 /// One BF16 record as a `(m, n, k)` key and the provider it names.
-fn parse_record(record: &serde_json::Value) -> std::result::Result<((usize, usize, usize), Bf16Provider), &'static str> {
+fn parse_record(
+    record: &serde_json::Value,
+) -> std::result::Result<((usize, usize, usize), Bf16Provider), &'static str> {
     let dimension = |name: &str| {
         record[name]
             .as_u64()
@@ -544,13 +550,11 @@ impl TacticStore {
         let below = bucket.range(..=m).next_back();
         let above = bucket.range(m..).next();
         match (below, above) {
-            (Some((&lower, &p)), Some((&upper, &q))) => {
-                Some(if m - lower <= upper - m {
-                    (lower, p)
-                } else {
-                    (upper, q)
-                })
-            }
+            (Some((&lower, &p)), Some((&upper, &q))) => Some(if m - lower <= upper - m {
+                (lower, p)
+            } else {
+                (upper, q)
+            }),
             (Some((&lower, &p)), None) => Some((lower, p)),
             (None, Some((&upper, &q))) => Some((upper, q)),
             (None, None) => None,
@@ -903,7 +907,10 @@ mod cache_tests {
     #[test]
     fn a_matching_database_selects_its_provider() {
         let store = database(vec![record()]).build_store(&caps(), &versions());
-        assert_eq!(store.bf16.get(&(10, 8192, 1024)), Some(&Bf16Provider::Mudnn));
+        assert_eq!(
+            store.bf16.get(&(10, 8192, 1024)),
+            Some(&Bf16Provider::Mudnn)
+        );
     }
 
     /// Every rejection is a fallback to muBLAS, never a failure to load: the
@@ -926,7 +933,10 @@ mod cache_tests {
 
         let mut unknown_provider = database(vec![record()]);
         unknown_provider.records[0]["backend"] = serde_json::json!("cublas");
-        assert!(unknown_provider.build_store(&caps, &versions()).bf16.is_empty());
+        assert!(unknown_provider
+            .build_store(&caps, &versions())
+            .bf16
+            .is_empty());
 
         let duplicate = database(vec![record(), record()]);
         assert!(duplicate.build_store(&caps, &versions()).bf16.is_empty());
@@ -1392,10 +1402,12 @@ mod shipped_tests {
         Ok(MusaLibraryVersions {
             musa: stored["musa"]
                 .as_i64()
-                .ok_or_else(|| "the database carries no MUSA version".to_string())? as i32,
+                .ok_or_else(|| "the database carries no MUSA version".to_string())?
+                as i32,
             mublas_lt: stored["mublas_lt"]
                 .as_u64()
-                .ok_or_else(|| "the database carries no muBLASLt version".to_string())? as usize,
+                .ok_or_else(|| "the database carries no muBLASLt version".to_string())?
+                as usize,
             binaries: binaries
                 .iter()
                 .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
@@ -1425,7 +1437,6 @@ mod shipped_tests {
             ));
         }
 
-        let versions = recorded_versions(&db)?;
         let mut shapes = HashSet::new();
         for record in &db.records {
             if record["op"] != "bf16_gemm" {
@@ -1442,6 +1453,15 @@ mod shipped_tests {
         if shapes.is_empty() {
             return Err(format!("{tactics:?} carries no records"));
         }
+
+        // A database may intentionally carry no library fingerprint: the
+        // shipped hardware-class baselines do. The runtime treats those as
+        // stale and falls back, so structural validation is all this policy
+        // allows.
+        if db.fingerprint.library_versions.is_none() {
+            return Ok(());
+        }
+        let versions = recorded_versions(&db)?;
 
         if Some(caps.mp) != built_mp()
             || linked_toolkit() != Some((versions.musa, versions.mublas_lt))
@@ -1479,13 +1499,13 @@ mod shipped_tests {
     }
 
     #[test]
-    fn every_shipped_database_is_one_this_build_can_load() {
+    fn every_shipped_database_is_structurally_valid() {
         let root = tuning_root();
         let musa = root.join("musa");
-        // A clean checkout ships no MUSA database: `--autotune` writes one under
-        // `configs/tuning/musa`, which is a local artifact. Validate whatever is
-        // present, and say so when there is nothing to validate, rather than
-        // failing a checkout that has never been tuned.
+        // The shipped MUSA databases are hardware-class baselines. They carry
+        // no library fingerprint by policy, so the runtime ignores them and
+        // falls back; this test still checks that each file parses, is filed
+        // where the resolver looks, and has unique valid records.
         //
         // The same test covers a future shipped database (S5000, for example):
         // a `tactics.json` that appears here is checked by the rules below.
@@ -1538,7 +1558,11 @@ mod shipped_tests {
     /// build, where `check_shipped_database` deliberately lets another
     /// generation's file through. A no-toolkit build has no generation to
     /// match and keeps the historical M1000 shape for the parse/path checks.
-    fn write_fixture_database(root: &Path, kernel_build_id: &str, toolkit: (i32, usize)) -> PathBuf {
+    fn write_fixture_database(
+        root: &Path,
+        kernel_build_id: &str,
+        toolkit: (i32, usize),
+    ) -> PathBuf {
         let mp = built_mp().unwrap_or(22);
         let device_name = match mp {
             22 => "M1000".to_string(),

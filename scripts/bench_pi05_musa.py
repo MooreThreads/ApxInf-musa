@@ -118,7 +118,7 @@ PROMPT_T10 = "put both moka pots on the stove"
 # `env::var` reads plus the one that decides whether a trace is labelled.
 ENV_WATCH = (
     "APXINF_MUSA_ALLOC_CACHE", "APXINF_MUSA_ALLOC_CACHE_MB", "APXINF_MUSA_ARCH",
-    "APXINF_MUSA_ASSEMBLY_ARCH", "APXINF_MUSA_BF16_MHA",
+    "APXINF_MUSA_BF16_MHA",
     "APXINF_MUSA_BF16_RMS", "APXINF_MUSA_D256_ROUTE",
     "APXINF_MUSA_FA_REPLAY_DIR", "APXINF_MUSA_OUTPUT_FILL",
     "APXINF_MUSA_POISON_ALLOC", "APXINF_MUSA_VENDOR_FMHA_ARCH", "APXINF_MUSA_WORKSPACE_SLACK",
@@ -171,11 +171,10 @@ def parse_args() -> argparse.Namespace:
                         choices=("bf16", "fp8_static", "int8_dynamic", "int8_dynamic_no_encode"),
                         help="PI0.5 variant. `fp8_static` is the mp_31 E4M3 route and needs "
                              "`--calibration` (or a calibration.json beside the checkpoint); "
-                             "`int8_dynamic` quantizes every projection an embedded s8mma tile "
-                             "can serve (the ViT patch embedding and the action head stay BF16) "
-                             "and needs APXINF_INT8_EQUALIZATION for the language layers to "
-                             "clear the gate; `int8_dynamic_no_encode` keeps those four language "
-                             "projections in BF16 instead")
+                             "`int8_dynamic` loads but every projection runs through its BF16 "
+                             "copy in this tree (no native INT8 GEMM); "
+                             "`int8_dynamic_no_encode` is the same fallback for the language "
+                             "layers")
     parser.add_argument("--calibration", default=None,
                         help="FP8 calibration profile path, or `uniform:<scale>` for a "
                              "scale-only bring-up run (default: the checkpoint's "
@@ -197,7 +196,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tactics", type=pathlib.Path, default=None,
                         help="tactic-store DIRECTORY (the loader appends tactics.json); "
                              "selects BF16 GEMM providers only -- the fp8_static route "
-                             "uses the vendor muDNN GEMM and is not tuned")
+                             "uses the vendor GEMM and is not tuned")
     parser.add_argument("--autotune", action="store_true",
                         help="measure missing exact BF16 GEMM shapes and persist them under "
                              "configs/tuning/musa/<device>-mp<N>/; the fp8_static route is "

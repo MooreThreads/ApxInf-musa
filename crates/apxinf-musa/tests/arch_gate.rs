@@ -31,13 +31,12 @@ mod build_side;
 use build_side::D256Route;
 use build_side::Fp8Route;
 
-/// The generations the build script gates on are the ones the library compares
-/// against. These are read from `build.rs` through `rustc-env`, so a build that
+/// The generation the build script gates on is the one the library compares
+/// against. It is read from `build.rs` through `rustc-env`, so a build that
 /// compiled one generation's kernel while the launcher asked about another's is
 /// the state this rules out.
 #[test]
-fn the_published_arches_are_the_build_scripts() {
-    assert_eq!(build_side::ASSEMBLY_ARCH, apxinf_musa::ASSEMBLY_ARCH);
+fn the_published_arch_is_the_build_scripts() {
     assert_eq!(build_side::VENDOR_FMHA_ARCH, apxinf_musa::VENDOR_FMHA_ARCH);
 }
 
@@ -70,13 +69,18 @@ fn the_published_route_is_the_rules_answer_for_this_build() {
 /// claim one it cannot launch.
 #[test]
 fn the_build_side_rule_routes_by_arch_and_vendor_gate() {
-    let assembly = build_side::ASSEMBLY_ARCH;
     let vendor = build_side::VENDOR_FMHA_ARCH;
 
-    assert_eq!(build_side::d256_route(assembly, false), D256Route::Assembly);
-    // The assembly is not gated on the vendored tree, so the argument cannot
-    // change its answer.
-    assert_eq!(build_side::d256_route(assembly, true), D256Route::Assembly);
+    // The D256 kernel this tree ships is mp_31 device code, so mp_22 has no
+    // route whatever the gate says.
+    assert_eq!(
+        build_side::d256_route("mp_22", false),
+        D256Route::Unsupported
+    );
+    assert_eq!(
+        build_side::d256_route("mp_22", true),
+        D256Route::Unsupported
+    );
     assert_eq!(build_side::d256_route(vendor, true), D256Route::Mutlass);
     assert_eq!(
         build_side::d256_route(vendor, false),
@@ -96,18 +100,14 @@ fn the_build_side_rule_routes_by_arch_and_vendor_gate() {
 /// The names the build script publishes are the ones the library parses.
 ///
 /// `kernels::attention` maps the string to an enum whose catch-all is
-/// `Unsupported`, and `lib.rs` asserts at compile time that only these three can
+/// `Unsupported`, and `lib.rs` asserts at compile time that only these two can
 /// arrive — so an added variant that nobody renamed here would be a `build.rs`
 /// that cannot compile, rather than a route that silently became a gap.
 #[test]
 fn the_routes_the_library_understands_are_the_build_scripts_names() {
-    for route in [
-        D256Route::Assembly,
-        D256Route::Mutlass,
-        D256Route::Unsupported,
-    ] {
+    for route in [D256Route::Mutlass, D256Route::Unsupported] {
         assert!(
-            matches!(route.as_str(), "assembly" | "mutlass" | "unsupported"),
+            matches!(route.as_str(), "mutlass" | "unsupported"),
             "{route:?} publishes a name lib.rs would reject"
         );
     }

@@ -19,19 +19,17 @@
 // **Deliberately not bit-identical to the bridge.** The port started with CUDA's
 // shape dispatch here: a single-warp `rms_vector_square_mean_bf16` for
 // `rows >= 16 && cols > 128 && cols % 4 == 0`, a block reduction otherwise.
-// That reproduced the reference's bits on `[522, 2048]`, at a price measured
-// with the port's rms-variant sweep: the reduction was **89% of the
-// kernel** (0.686 ms of 0.773), and the same reduction over all 256 threads
-// instead of 32 ran it in 0.108 ms -- **6.4x**. On `[522, 2048]` that is
-// 10.5 ms of a pass.
+// That reproduced the reference's bits on `[522, 2048]`, but the reduction
+// dominated the kernel: widening it to all 256 threads instead of 32 was
+// substantially faster.
 //
 // The two branches summed in different orders, which is the only reason the
 // dispatch existed; the reference is a `mean`, not a hand-rolled tree, so
 // neither order is *the* reference order. Collapsing to one block reduction
-// costs the bit-identity the ledger recorded for #1 and moves the statistic by
+// costs the bit-identity of the original dispatch and moves the statistic by
 // well under a bf16 ulp -- the same trade `layer_norm_bf16_kernel` and
 // `bias_residual_rms_norm_bf16_kernel` already make, and both remain in the
-// gate. It is recorded in the port's latency-reduction notes rather than here.
+// gate.
 __global__ void rms_norm_bf16_kernel(const __mt_bfloat16* input,
                                      const __mt_bfloat16* weight,
                                      __mt_bfloat16* output, int rows, int cols,
@@ -365,10 +363,9 @@ __global__ void rms_norm_bf16_e4m3_vector_kernel(
 }
 
 // Static-E4M3 output for the two-row form. The sibling above launches one block
-// per row -- 522 blocks for `[522, 2048]` -- and its per-block prologue plus
-// barrier made that 3.2 MB pass cost 9.01 us. Two rows per 512-thread block
-// (261 launches, each half reducing into its own scratch behind one barrier)
-// costs 7.64 us with a bit-identical output. Measured on an idle S5000.
+// per row; its per-block prologue and barrier dominate that pass. Two rows per
+// 512-thread block, each half reducing into its own scratch behind one barrier,
+// is faster with a bit-identical output.
 __global__ void rms_norm_bf16_e4m3_block2_kernel(
     const __mt_bfloat16* input, const __mt_bfloat16* weight, uint8_t* output,
     int rows, int cols, float eps, float inverse_scale) {

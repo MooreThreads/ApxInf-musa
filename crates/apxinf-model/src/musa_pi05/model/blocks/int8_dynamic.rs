@@ -45,7 +45,7 @@ fn int8_stats_requested() -> bool {
 /// `127 * mean|row| / max|row|` says how much of a row survives the scale, which
 /// is the quantity the per-row contract can and cannot afford. The channel
 /// maxima it can also write are what
-/// `scripts/build_pi05_int8_equalization.py` turns into the per-channel
+/// the deployment pipeline turns into the per-channel
 /// equalization vectors.
 ///
 /// Off unless `APXINF_PI05_INT8_STATS` is set, and it reads the tensor back to
@@ -142,17 +142,9 @@ fn residual_normalized(
     }
 }
 
-fn l3_rms_bf16(
-    ctx: &Context,
-    input: &Tensor,
-    weight: &Tensor,
-    eps: f32,
-) -> Result<Tensor> {
+fn l3_rms_bf16(ctx: &Context, input: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
     let mut output = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
-    ops::rms_norm(
-        ctx,
-        ops::RmsNormArgs::new(input, weight, &mut output, eps),
-    )?;
+    ops::rms_norm(ctx, ops::RmsNormArgs::new(input, weight, &mut output, eps))?;
     Ok(output)
 }
 
@@ -172,8 +164,7 @@ fn l3_geglu_bf16(ctx: &Context, input: &Tensor) -> Result<Tensor> {
             "PI0.5 INT8 GeGLU expects BF16 [rows,2*cols]".into(),
         ));
     }
-    let mut output =
-        ctx.allocate_output(Shape::new(vec![shape[0], shape[1] / 2]), DType::BF16)?;
+    let mut output = ctx.allocate_output(Shape::new(vec![shape[0], shape[1] / 2]), DType::BF16)?;
     let args = ops::PointwiseArgs::new(ops::PointwiseSemantic::Geglu, input, &mut output);
     ops::pointwise(ctx, args)?;
     Ok(output)
@@ -186,8 +177,7 @@ fn l3_euler_update_bf16(
     dt: f32,
 ) -> Result<Tensor> {
     let mut output = ctx.allocate_output(state.shape().clone(), DType::BF16)?;
-    let mut args =
-        ops::PointwiseArgs::new(ops::PointwiseSemantic::EulerUpdate, state, &mut output);
+    let mut args = ops::PointwiseArgs::new(ops::PointwiseSemantic::EulerUpdate, state, &mut output);
     args.secondary = Some(velocity);
     args.dt = dt;
     ops::pointwise(ctx, args)?;
@@ -230,19 +220,13 @@ fn l3_mqa_bf16(
     let key = DeviceBuffer::from_tensor(key)
         .and_then(|buffer| buffer.view(0, kv_bytes))
         .and_then(|buffer| {
-            buffer.as_tensor(
-                Shape::new(vec![1, key_tokens, kv_heads, q[2]]),
-                DType::BF16,
-            )
+            buffer.as_tensor(Shape::new(vec![1, key_tokens, kv_heads, q[2]]), DType::BF16)
         })
         .map_err(Error::Other)?;
     let value = DeviceBuffer::from_tensor(value)
         .and_then(|buffer| buffer.view(0, kv_bytes))
         .and_then(|buffer| {
-            buffer.as_tensor(
-                Shape::new(vec![1, key_tokens, kv_heads, q[2]]),
-                DType::BF16,
-            )
+            buffer.as_tensor(Shape::new(vec![1, key_tokens, kv_heads, q[2]]), DType::BF16)
         })
         .map_err(Error::Other)?;
     let query_shape = Shape::new(vec![1, q[0], q[1], q[2]]);
@@ -296,10 +280,7 @@ fn l3_split_qkv_bias_bf16(
     head_dim: usize,
 ) -> Result<QkvTensors> {
     let shape = qkv.shape().dims();
-    if qkv.dtype() != DType::BF16
-        || shape.len() != 2
-        || shape[1] != 3 * heads * head_dim
-    {
+    if qkv.dtype() != DType::BF16 || shape.len() != 2 || shape[1] != 3 * heads * head_dim {
         return Err(Error::Other(
             "PI0.5 INT8 vision QKV shape/dtype mismatch".into(),
         ));
@@ -348,10 +329,7 @@ fn l3_split_qkv_rope_bf16(
             "PI0.5 INT8 rotary QKV shape/dtype mismatch".into(),
         ));
     }
-    let mut q = ctx.allocate_output(
-        Shape::new(vec![shape[0], q_heads, head_dim]),
-        DType::BF16,
-    )?;
+    let mut q = ctx.allocate_output(Shape::new(vec![shape[0], q_heads, head_dim]), DType::BF16)?;
     let kv_shape = Shape::new(vec![shape[0], kv_heads, head_dim]);
     let mut k = ctx.allocate_output(kv_shape.clone(), DType::BF16)?;
     let mut v = ctx.allocate_output(kv_shape, DType::BF16)?;
@@ -398,10 +376,7 @@ fn l3_split_qkv_rope_into_cache_bf16(
             "PI0.5 INT8 cached rotary QKV shape/dtype mismatch".into(),
         ));
     }
-    let mut q = ctx.allocate_output(
-        Shape::new(vec![shape[0], q_heads, head_dim]),
-        DType::BF16,
-    )?;
+    let mut q = ctx.allocate_output(Shape::new(vec![shape[0], q_heads, head_dim]), DType::BF16)?;
     let mut key_cache = key_cache.clone();
     let mut value_cache = value_cache.clone();
     ops::rope(
@@ -464,8 +439,7 @@ fn l3_bias_position_bf16(
     tokens_per_view: usize,
 ) -> Result<Tensor> {
     let mut output = ctx.allocate_output(projection.shape().clone(), DType::BF16)?;
-    let mut args =
-        ops::GatherArgs::new(ops::GatherSemantic::BiasPosition, projection, &mut output);
+    let mut args = ops::GatherArgs::new(ops::GatherSemantic::BiasPosition, projection, &mut output);
     args.bias = bias;
     args.position = Some(position);
     args.tokens_per_view = tokens_per_view;
@@ -589,12 +563,7 @@ fn language_layer_int8_dynamic_with_policies(
     } else {
         weights.down.gemm_geglu(ctx, &gate_up, &policies.gemm)?
     };
-    let hidden = l3_bias_residual_bf16(
-        ctx,
-        &projected,
-        weights.down.bias.as_ref(),
-        &residual,
-    )?;
+    let hidden = l3_bias_residual_bf16(ctx, &projected, weights.down.bias.as_ref(), &residual)?;
     Ok(Int8DynamicLanguageLayerOutput {
         hidden,
         key: qkv.key_2d(tokens, config.head_dim)?,
@@ -660,7 +629,9 @@ fn action_layer_int8_dynamic_with_policies(
             &first_normalized
         }
     };
-    let qkv = weights.qkv.gemm_normalized(ctx, normalized, &policies.gemm)?;
+    let qkv = weights
+        .qkv
+        .gemm_normalized(ctx, normalized, &policies.gemm)?;
     let q = l3_split_qkv_rope_into_cache_bf16(
         ctx,
         &qkv,
@@ -718,9 +689,7 @@ fn action_layer_int8_dynamic_with_policies(
     let gate_up = weights
         .gate_up
         .gemm_normalized(ctx, &mlp_normalized, &policies.gemm)?;
-    let projected = weights
-        .down
-        .gemm_geglu(ctx, &gate_up, &policies.gemm)?;
+    let projected = weights.down.gemm_geglu(ctx, &gate_up, &policies.gemm)?;
     let (hidden, next_normalized) = residual_normalized(
         next_projection.is_quantized(),
         || {
@@ -857,13 +826,7 @@ fn vision_layer_int8_dynamic_with_policies(
     let qkv = weights
         .qkv
         .gemm_normalized(ctx, &first_normalized, &policies.gemm)?;
-    let qkv = l3_split_qkv_bias_bf16(
-        ctx,
-        &qkv,
-        weights.qkv.bias.as_ref(),
-        heads,
-        head_dim,
-    )?;
+    let qkv = l3_split_qkv_bias_bf16(ctx, &qkv, weights.qkv.bias.as_ref(), heads, head_dim)?;
     let attention = l3_mha_bf16(
         ctx,
         &qkv.q,
@@ -872,7 +835,7 @@ fn vision_layer_int8_dynamic_with_policies(
         patches_per_view,
         &policies.attention,
     )?
-        .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
+    .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
     let projection = weights
         .output
         .gemm_with_policies(ctx, &attention, &policies.gemm)?;
@@ -905,18 +868,11 @@ fn vision_layer_int8_dynamic_with_policies(
     let activation = weights
         .fc1
         .gemm_normalized(ctx, &normalized, &policies.gemm)?;
-    let projection = weights.fc2.gemm_bias_gelu(
-        ctx,
-        &activation,
-        weights.fc1.bias.as_ref(),
-        &policies.gemm,
-    )?;
-    l3_bias_residual_bf16(
-        ctx,
-        &projection,
-        weights.fc2.bias.as_ref(),
-        &residual,
-    )
+    let projection =
+        weights
+            .fc2
+            .gemm_bias_gelu(ctx, &activation, weights.fc1.bias.as_ref(), &policies.gemm)?;
+    l3_bias_residual_bf16(ctx, &projection, weights.fc2.bias.as_ref(), &residual)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,11 +1095,8 @@ pub(in crate::musa_pi05::model) mod backbone {
             conditioning: &Tensor,
             weights: &Int8DynamicLinearWeights,
         ) -> Result<Tensor> {
-            let projected = weights.gemm_with_policies(
-                self.ctx(),
-                conditioning,
-                &self.policies.gemm,
-            )?;
+            let projected =
+                weights.gemm_with_policies(self.ctx(), conditioning, &self.policies.gemm)?;
             let modulation = l3_bias_activation_bf16(
                 self.ctx(),
                 &projected,
@@ -1197,11 +1150,6 @@ pub(in crate::musa_pi05::model) mod backbone {
             prefix: &Int8DynamicPrefixKvCache,
             dt: f32,
         ) -> Result<Tensor> {
-            // The action traversal is the quantized decode this route is built
-            // around: the short-row NN/NT images serve it and nothing outside
-            // this scope takes them. Warm-up and capture run through here too,
-            // so a captured graph records the same dispatch.
-            let _decode_scope = ops::w8a8::decode_scope();
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
                 || modulation.attention.len() != self.config.action_expert.depth
@@ -1290,9 +1238,7 @@ impl crate::musa_pi05::model::PrepareBlocks for backbone::Int8DynamicBlocks {
         tokens: usize,
     ) -> apxinf_core::Result<crate::musa_pi05::model::WorkspaceRequirements> {
         Ok(crate::musa_pi05::model::WorkspaceRequirements {
-            bytes: self
-                .config
-                .graph_workspace_bytes_int8_dynamic(tokens)?,
+            bytes: self.config.graph_workspace_bytes_int8_dynamic(tokens)?,
         })
     }
 }

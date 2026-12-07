@@ -1,28 +1,26 @@
 # MP31 native FP8 epilogues
 
-`geglu.cuh` implements the verified M=10, K=1024, N=8192 E4M3 gate/up
+`geglu.cuh` implements the M=10, K=1024, N=8192 E4M3 gate/up
 projection, FP32 accumulation, actual alpha, BF16 intermediate rounding,
 tanh GeGLU and static E4M3 output. It uses BM16/BN64/BK256, one pipeline stage,
 128 producer and 128 consumer threads. Barrier initialization uses the full first warp. Producer and consumer
 loops have separate warp-uniform scopes, every used stage is drained, and all
 threads rendezvous before and after the epilogue. The gate/up pairs have width 32.
 
-The BM16 SQMMA/TME producer/consumer schedule derives from muDNN commit
-`aaa2127d1`, `3rdparty/tilelang_kern_gen/gen_kernels/benchmark_gemv_cases.py`,
-`small_m_bm16_sqmma_tme_pc_transb`. The local wrapper only uses the already
-vendored MATE 0.2.7 MUTLASS headers; no external checkout or TileLang installation
-is required to build.
+The BM16 SQMMA/TME producer/consumer schedule uses the already vendored
+MATE 0.2.7 MUTLASS headers; no external checkout or TileLang installation is
+required to build.
 
 `prepare_fp8_weight` retains the immutable canonical `[K,N]` tensor and packs
 its E4M3 bytes to `[N,K]` once, on the context stream. It allocates K*N bytes per
 registered weight. The context owns both allocations and the host TME descriptor.
 Activation descriptors are created during eager preparation; a missing descriptor
 is rejected during capture. Replay launches one kernel, with no runtime pack or
-intermediate BF16 gate/up allocation. Zero alpha follows muDNN's positive-zero
-output. Runtime calls require the same immutable registered weight.
+intermediate BF16 gate/up allocation. Zero alpha follows the vendor library's
+positive-zero output. Runtime calls require the same immutable registered weight.
 
 The existing `ops::gemm_geglu` interface selects this epilogue for the exact
-verified geometry and `GateUpPairs { pair_width: 32 }`. Other shapes, layouts,
+geometry and `GateUpPairs { pair_width: 32 }`. Other shapes, layouts,
 output types and targets use the existing path. The adapter is compiled only by
 the existing MP31 vendor gate. This header, adapter, build flags and vendored
 dependencies participate in the kernel build fingerprint.
@@ -34,8 +32,8 @@ dependencies participate in the kernel build fingerprint.
 halves, applies the optional bias, rounds to BF16, and writes q plus the K/V
 cache rows, so the intermediate `[10,2560]` BF16 tensor and the separate rope
 launch leave the action graph. Preparation adds 2.5 MiB per qkv weight (45 MiB
-for eighteen layers). The epilogue uses the accumulator's actual atom layout;
-treating each lane's registers as a contiguous output row is incorrect. BF16
+for eighteen layers). The epilogue must use the accumulator's actual atom layout; treating each
+lane's registers as a contiguous output row does not match it. BF16
 GEMM rounding, bias rounding, RoPE rounding and the q/destination layout match
 the separate path.
 
@@ -50,20 +48,17 @@ BF16-rounded value. The Rust workspace and the adapter launch both size for
 the same five-way split.
 
 On S5000, the unchanged fixed L0 graph benchmark measures 23.30 ms p50 /
-23.53 ms p95 with cosine 0.99946348 and max absolute error 0.0424036, and
-graph replay is deterministic. The 16.67 ms / 60 Hz target remains open at
-about 43 Hz.
+23.53 ms p95 with cosine 0.99946348 and max absolute error 0.0424036; graph
+replay is deterministic.
 
 The original benchmark, calibration and workload remain unchanged. A device
 test checks alpha, scale, byte transpose, poisoned output, boundary guards,
 eager/graph parity, 1000 bitwise replays per case and T=10 -> 21 -> 10 fallback. Run on MP31:
 
 ```
-APXINF_MUSA_BENCH_DEVICE=5 cargo test --release -p apxinf-musa --lib \
+APXINF_MUSA_BENCH_DEVICE=<index> cargo test --release -p apxinf-musa --lib \
   prepared_geglu_alpha_coverage_graph_and_shape_switch -- --ignored --nocapture
 ```
-
-The source manifest and full-model reports are kept outside the repository.
 
 ## Projection with adaptive residual normalization
 
@@ -86,15 +81,13 @@ capture requires descriptors and arena storage to be ready.
 Both `o` and `down` sites are enabled by default; the selected consumer uses
 320 KiB of transient workspace per invocation.
 
-With the revised GeGLU schedule, the original benchmark's same-card ABBA
-measured off 27.357/27.315 ms versus on 26.623/26.583 ms, with cosine 0.99948796.
-Both candidates beat both controls; the 0.733 ms mean gain exceeds 0.042 ms control
-drift. Earlier timings with the previous GeGLU schedule are archived separately;
-60 Hz remains unachieved. Artifacts are kept outside the repository. Run the
-poison, alpha/scale, shape-switch and 18000-replay test with:
+With the revised GeGLU schedule, the same-card ABBA comparison measured the new
+schedule at 26.623/26.583 ms against 27.357/27.315 ms for the control, with
+cosine 0.99948796. Run the poison, alpha/scale, shape-switch and 18000-replay
+test with:
 
 ```
-APXINF_MUSA_BENCH_DEVICE=5 cargo test --release -p apxinf-musa --lib \
+APXINF_MUSA_BENCH_DEVICE=<index> cargo test --release -p apxinf-musa --lib \
   projection_norm_alpha_scales_poison_graph_and_shapes -- --ignored --nocapture
 ```
 

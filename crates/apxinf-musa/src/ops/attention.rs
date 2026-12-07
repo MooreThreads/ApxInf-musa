@@ -29,11 +29,10 @@ pub struct AttentionPolicy {
     /// backend's accounting.
     pub workspace_limit: usize,
     /// `false` requires the measured packed decode route for a decode-shaped
-    /// call, per build: the assembly build's packed decode kernel, or the
-    /// MUTLASS build's packed tile 128 (9..=16 query rows). The general D256
-    /// assembly, and the MUTLASS unpacked tile 192 for 17..=256 rows, are
-    /// substitutes and are refused. A prefix pass uses the general route by
-    /// construction and is not a fallback.
+    /// call: the MUTLASS build's packed tile 128 (9..=16 query rows). The
+    /// MUTLASS unpacked tile 192 for 17..=256 rows is a substitute and is
+    /// refused. A prefix pass uses the general route by construction and is not
+    /// a fallback.
     pub allow_fallback: bool,
     /// Both values are accepted; see the type-level note.
     pub graph_safe: bool,

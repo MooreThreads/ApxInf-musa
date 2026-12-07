@@ -29,9 +29,8 @@ __global__ void bias_activation_bf16_kernel(const __mt_bfloat16* input,
   // Rows on `gridDim.y` and column chunks on `gridDim.x`, so the column is an
   // offset from the block's own base and never a remainder. The flat
   // grid-stride form this replaced took `index % cols` per element, and on
-  // M1000 a 64-bit integer division is a software routine: measuring it (the
-  // same work with and without) put 6x of this kernel's runtime in the divide
-  // measured directly, with and without the division.
+  // M1000 a 64-bit integer division is a software routine, so that form spends
+  // most of the kernel in the divide.
   const int stride = blockDim.x * gridDim.x;
   for (int row = blockIdx.y; row < rows; row += gridDim.y) {
     const int64_t base = static_cast<int64_t>(row) * cols;
@@ -234,8 +233,8 @@ __global__ void bias_activation_bf16_e4m3_vector8_kernel(
 __global__ void geglu_bf16_kernel(const __mt_bfloat16* gate_up,
                                   __mt_bfloat16* output, int rows, int inner) {
   // As above: the row/column split comes from the grid rather than from a
-  // 64-bit divide and remainder per element, which is where six sevenths of
-  // this kernel's time went on M1000.
+  // 64-bit divide and remainder per element, which dominates this kernel's
+  // time on M1000.
   const int stride = blockDim.x * gridDim.x;
   for (int row = blockIdx.y; row < rows; row += gridDim.y) {
     const __mt_bfloat16* row_input =

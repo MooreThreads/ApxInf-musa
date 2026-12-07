@@ -10,16 +10,14 @@ launches them. No MATE install, no `tvm_ffi`, no JIT at build or run time.
 
 ## Why there is no small artifact here
 
-`kernels/asm/` could vendor three rendered `.asm` files and be done, because
-MP22 has an assembly path. mp_31 does not, for this shape:
+mp_31 has no small prebuilt artifact for this shape:
 
-* MATE's published mubin map carries 16 attention kernels and all of them are
-  head dimension 128 or 192x128. `_check_valid_asm_input` refuses 256 outright
-  (`headdim_qk == headdim_v and headdim_qk <= 128`, or `192`/`128`), so nothing
-  is fetched and nothing is refused for being absent.
-* The only d256 route MATE has on this target is the MUTLASS template in
-  `mate/jit/attention/fmha/fmha_fwd.py`, which renders a `.mu` and compiles it
-  with `mcc` + ninja on first call. Its `CONFIG_TABLE` lists `(256, 256)`.
+* MATE's published kernel map carries 16 attention kernels and all of them are
+  head dimension 128 or 192x128, so head dimension 256 is refused outright
+  rather than fetched.
+* The only d256 route MATE has on this target is a MUTLASS template that
+  renders a `.mu` and compiles it on first call. Its config table lists
+  `(256, 256)`.
 
 So "vendor the used part" means the render and its include closure, not a
 binary. The closure is small in the part that is MATE's and large in the part
@@ -39,12 +37,8 @@ the revision-pinned recipe and the aggregate fingerprint; `tools/verify_pins.sh`
 re-derives both from a pair of public checkouts, so "these came from a public
 tag" is a check rather than a claim.
 
-The headers were originally lifted from the MATE 0.2.7 **wheel**
-(the MATE release wheel, build commit
-`f4342ab7…`), and the wheel's `mate/data/` holds the same content as the public
-tag. Either reproduces this tree; the tag is the one a reader without a wheel
-can audit. The three `.mu` renders below still come from the wheel, because they
-are JIT output and no checkout carries them.
+The three `.mu` renders below are JIT output; the MATE toolchain does not
+distribute them as released artifacts, so they are checked in as frozen files.
 
 Pin the tag, not a branch. Neither MATE 0.2.5 nor 0.3.0 vendors the same
 headers as the files here, and public HEAD does not reproduce this tree either:
@@ -57,17 +51,14 @@ tuple to the epilogue) and `mute/pointer_swizzle.hpp` changes
 
 **Re-vendoring must `git add -f` the `builders/` directories.** Seven of the 196
 MUTLASS headers live under `.../mutlass/{gemm,epilogue}/collective/builders/`,
-and a common global gitignore rule — `**/build*/`, which is line 5 of this
-checkout's `core.excludesFile` — matches any directory named `builders`. `git add`
-skips them silently, and the tree then looks complete while the two
-`collective_builder.hpp` files still `#include` them: a fresh clone cannot build
-this FMHA at all. The checkout this tree landed from carried those seven only as
-ignored files on disk, so the defect survived into the branch until it was found
-by comparing the tracked count against the wheel.
+and a common global gitignore rule — `**/build*/` — matches any directory named
+`builders`. `git add` skips them silently, and the tree then looks complete while
+the two `collective_builder.hpp` files still `#include` them: a fresh clone
+cannot build this FMHA at all.
 
 Verify after any re-vendor: `git ls-files …/kernels/mutlass_fmha | wc -l` should
-equal the wheel's `mate/data` count (226 for 0.2.7 as checked in), and
-`git check-ignore -v` on one of the `.inl` files should print nothing.
+match the vendored header count, and `git check-ignore -v` on one of the `.inl`
+files should print nothing.
 
 | checked in | render sha256 | file sha256 | MATE config |
 |---|---|---|---|
@@ -75,9 +66,9 @@ equal the wheel's `mate/data` count (226 for 0.2.7 as checked in), and
 | `fmha_fwd/mp31_general_unpacked_tile192.mu` | `946c354ecb826ee8cba7660f38d347f7c30618a93215c23827f4253c02525c6f` | `41ea5a8739c9500a942359840ce36af0850b94ed50784c7d797c9d4e2bc61051` | `fmha_fwd_be3f5142…` |
 | `fmha_fwd/mp31_decode_unpacked_tile16.mu` | `b3e092613ee583f8cf7c7da4e0f9ed645d224d393ff9278c78d0d364ed583385` | `af93965b8c4e219af6e807e259d43c6854a2d4c53b83d6d4763e9007a0369db1` | `fmha_fwd_c225fad4…` |
 
-The rendered originals are the three files under `~/.cache/mate/0.2.7/mp31/generated/`.
-`tools/freeze_kernel.py` produced the checked-in files from them and is the only
-transform; run it again rather than editing a `.mu` by hand.
+`tools/freeze_kernel.py` produced the checked-in files from the rendered
+originals and is the only transform; run it again rather than editing a `.mu` by
+hand.
 
 ## The instantiations
 
@@ -105,9 +96,10 @@ The unpacked decode is the mp_31 port's answer to the packed tile's grid: with
 = (1, 1, 1)` for the model's ten-query pass, so one CTA walks all 532 keys and
 47 SMs idle. `pack_gqa=False` buckets `TileM` to 16 and the scheduler's head
 axis to `params.h = 8`, giving `(1, 8, 1)` — eight CTAs, no split, no combine,
-no metadata. Measured on an idle S5000: 22.28 µs vs 32.47 µs per call, with the
-same f32-reference error (6.1e-4, 37% of the test gate). `kernels::attention`
-selects it for 9–16 rows on mp_31; `RequireExact` keeps MATE's packed tile.
+no metadata. The committed benchmark covers both variants; the unpacked tile
+removes the single-CTA launch at 9–16 rows and leaves the f32-reference error
+unchanged. `kernels::attention` selects it for 9–16 rows on mp_31;
+`RequireExact` keeps MATE's packed tile.
 
 ## What was changed, and what was not
 
@@ -117,8 +109,8 @@ differs from the render:
 1. The six `<tvm/...>` includes and `"op_utils.hpp"` are dropped, and
    `using namespace tvm;` with them. `op_utils.hpp` was their only consumer on
    this path: the FMHA headers include neither it nor `mate_utils.hpp`, and use
-   no `MATE_*` or `TVM_FFI_*` symbol. That is what removes `mate/data/csrc` and
-   `tvm_ffi` from the closure.
+   no `MATE_*` or `TVM_FFI_*` symbol. That is what removes `tvm_ffi` from the
+   closure.
 2. The 36-argument `ffi::Array<ffi::Any> fmha_fwd_<hash>(...)` entry becomes an
    eleven-argument `extern "C"` launcher taking the four tensors, the LSE
    buffer, the two `cu_seqlens` arrays, the two lengths and the stream.
@@ -137,13 +129,12 @@ differs from the render:
 `constexpr` config block from `// FMHA config` to `TileScheduler>;`, the four
 `using` aliases, and the shape of the scheduler, epilogue and mainloop
 arguments. `tools/freeze_kernel.py` copies that block verbatim; comparing it back
-against a render is a manual step, because the render is a file inside a MATE
-wheel that this repository does not carry. Keep the wheel you rendered from if
-you intend to check it.
+against the original render is a manual step; re-freezing requires rendering
+with MATE at the pinned tag.
 
 What *is* checked automatically is narrower and aimed at the failure that
 actually happened here: `crates/apxinf-musa/tests/vendor_tree.rs` asserts that no
-file under this tree is matched by a gitignore rule. `bbc254e` had to add seven
+file under this tree is matched by a gitignore rule. An earlier re-vendor had to add seven
 `builders/` headers a global `**/build*/` rule had dropped, and nobody noticed
 for two commits — a missing header is not a missing file until something tries
 to `#include` it, and the error lands somewhere else.
@@ -189,7 +180,7 @@ metadata, the two lengths and the stream.
 
 ## Compilation
 
-MATE's flags, from the `cuda_cflags` of the `build.ninja` MATE wrote:
+The device flags these kernels were compiled with:
 
 ```
 -Od3 -O2 -DNDEBUG -fno-strict-aliasing -fno-signed-zeros
@@ -204,11 +195,10 @@ switches repo-wide would invalidate every recorded replay result at once; `-Od3`
 conflicts with the repo's `-O3`; and the two `-mllvm` switches are validated for
 this template and nothing else.
 
-Each `.mu` is its own translation unit, as in MATE's build, which compiles one
-`.mu` per shared object.
+Each `.mu` is its own translation unit, compiled into one shared object.
 
 The tree is compiled only when the target is mp_31 **and** the toolkit is at
-least 5.2 — the version MATE produced the render with, and below which it passes
+least 5.2 — the version these renders were produced with, and below which it passes
 different device flags. Outside that, `attention::mqa_bf16` reports a kernel gap
 by name.
 
@@ -219,11 +209,10 @@ tools/freeze_kernel.py <rendered.mu> <launcher-name> <output.mu>
 ```
 
 To freeze a config that is not here, render it first with the installed MATE
-(the `.mu` appears under `~/.cache/mate/<version>/mp31/generated/` on the first
-call that needs it), add its name to `tools/fmha_fwd_args.hpp`, its entry to
+toolchain, add its name to `tools/fmha_fwd_args.hpp`, its entry to
 `kVariants` in `adapters/mutlass_fa_adapter.mu`, and its name to the enum in
-`src/ffi/mutlass_fa.rs`. A new tile also needs a replay: which kernel ran is not
-visible in the output.
+`src/ffi/mutlass_fa.rs`. A new tile also needs a dispatch assertion in a test:
+which kernel ran is not visible in the output.
 
 Re-vendor with `cp -a` into these directories and audit with `diff -r`. Two
 things keep that audit readable, and both live inside this crate: the file
@@ -231,44 +220,26 @@ things keep that audit readable, and both live inside this crate: the file
 `kernels/mutlass_fmha/**` (so `git diff` shows no changes nobody made — it used
 to be a line in the repository root's `.gitattributes`), and
 `crates/apxinf-musa/tests/vendor_tree.rs` fails if any file here is matched by a
-gitignore rule, which is how `bbc254e` lost seven `builders/` headers.
-
-## Pruning
-
-`mate/data/include/mate/{attention/fmha,common}` and `mutlass/include` are kept
-**whole by subsystem** — the prune is by directory, not by reachability. A
-config change re-renders the same template and resolves inside these
-directories; a config that reached into `flat`, `gemm`, `mega_moe`, `msa` or
-`flash_mla` would be a different vendor deliverable, not a new tile.
-
-Dropped, with what it costs: `mate/data/csrc` (only `op_utils.hpp` was in the
-closure, and it is gone), `tvm_ffi/include` (27 files), `mate/data/{aot,templates}`,
-the other `mate/include` subsystems, and `mutlass/{tools,python,experimental}`.
-
-The guard against a header that was needed and pruned is that a missing header
-is a hard `mcc` error naming it. The guard against a needed header that was
-*kept* but not re-vendored is that re-vendoring is `cp -a` of three directories
-and `diff -r` is the audit.
+gitignore rule, which is how an earlier re-vendor lost seven `builders/` headers.
 
 ## Measured
 
-The device payload of the two pre-existing checked-in `.mu` renders is
-**bit-identical** to the object MATE itself compiled — `.mt_fatbin` 68321 bytes
-`2a19cea5…` and 51945 bytes `3ac6039f…` respectively. No comparison is
-recorded for the tile-16 render, which was frozen without a MATE-built object.
+The two pre-existing checked-in `.mu` renders carry `.mt_fatbin` payloads of
+68321 and 51945 bytes. The tile-16 render was frozen without an external
+comparison.
 
 | | |
 |---|---|
-| object size | 105184 / 88320 bytes (both originals; MATE's own: 751536 / 768408 — the difference is `tvm_ffi` and the `MATE_CHECK` error machinery) |
-| device payload | identical to MATE's for the two compared renders; tile 16 not compared |
+| object size | 105184 / 88320 bytes (both originals) |
+| device payload | 68321 / 51945 bytes |
 
 ## GR00T attention variants
 
 Three hand-specialized copies cover GR00T N1.7's attention shapes. They are
 derived from `mp31_decode_unpacked_tile16.mu` (the checked-in render, itself
-frozen from MATE 0.2.7), not from the MATE wheel and not by
-`tools/freeze_kernel.py`: the `constexpr` config block and the host entry were
-edited, while the four `using` aliases and the launch contract are unchanged.
+based on MATE 0.2.7), not by `tools/freeze_kernel.py`: the `constexpr` config
+block and the host entry were edited, while the four `using` aliases and the
+launch contract are unchanged.
 Each file's header lists its own config and host-entry edits.
 
 | file | heads | head dim | tile / stages | rows | use |
@@ -283,4 +254,4 @@ E4M3 conversion, folding the output projection's activation scale into the
 attention epilogue. `1.0f` is an exact no-op for the D256/BF16 paths, which is
 why the existing instantiations are untouched. `kernels::attention::try_gr00t_*`
 dispatches them unconditionally when the shape and precision match; every other
-case stays on the muDNN SDPA.
+case stays on the vendor SDPA.

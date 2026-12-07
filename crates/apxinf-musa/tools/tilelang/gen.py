@@ -22,7 +22,7 @@ KERNELS = ROOT / "kernels" / "tilelang"
 
 FNV_OFFSET = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
-MUSA_PATH = Path(os.environ.get("MUSA_PATH", "/usr/local/musa-5.1.0"))
+MUSA_PATH = Path(os.environ.get("MUSA_PATH", "/usr/local/musa"))
 MCC = MUSA_PATH / "bin" / "mcc"
 # 已知 offload arch → __MUSA_ARCH_LIST__ 数值；新架构两处一起加。
 ARCH_NUM = {"mp_22": "220"}

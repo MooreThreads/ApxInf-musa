@@ -15,8 +15,8 @@
 //! wrong, and the failure mode of the marker API is silence, so a build that
 //! reports success while the labels cannot work is worse than one that stops.
 //!
-//! `src/mttx_client.c` sits outside `adapters/`, `kernels/custom/` and
-//! `kernels/asm/` on purpose. Those trees are hashed into
+//! `src/mttx_client.c` sits outside `adapters/`, `kernels/custom/` and the
+//! generated device trees on purpose. Those trees are hashed into
 //! `APXINF_KERNEL_BUILD_ID`, which names the device code this build produces;
 //! a host-side marker client changes no device code, and letting it move the id
 //! would retire a valid device cache and bury a false difference in every later

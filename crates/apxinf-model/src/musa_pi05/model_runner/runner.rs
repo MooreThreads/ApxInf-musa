@@ -881,8 +881,8 @@ mod tests {
     /// What an INT8 capture actually reserves, and what it touches.
     ///
     /// `Pi05Config::graph_workspace_bytes_int8_dynamic` reserves exactly the
-    /// BF16 arena — CUDA doubles it, this device's `s8mma` tiles write BF16
-    /// epilogues from byte-wide activations, so no factor applies. On a 31 GB
+    /// BF16 arena — CUDA doubles it, this tree runs the INT8 variant through
+    /// BF16 copies, so no factor applies. On a 31 GB
     /// device that reservation, not the touched high-water mark, decides
     /// whether an INT8 capture runs at all.
     ///

@@ -23,10 +23,10 @@
 //     scale = float(torch.tensor(math.sqrt(width), dtype=torch.bfloat16))
 //     out   = f32(table.index_select(0, ids)) * scale
 //
-// For width 2048 that is 45.25 rather than `sqrtf`'s 45.254833. The two agree on
-// 0 of 20480 recorded language rows for the bf16-rounded multiplier and disagree
-// on 542 for the f32 one, so this is a measured choice, not a rounding taste, and it is
-// deliberately *not* what the CUDA kernel's `sqrtf(width)` computes. A native
+// For width 2048 that is 45.25 rather than `sqrtf`'s 45.254833. The
+// bf16-rounded multiplier matches the reference on the recorded language rows;
+// the f32 one does not. This is a measured choice, not a rounding taste, and it
+// is deliberately *not* what the CUDA kernel's `sqrtf(width)` computes. A native
 // MUSA kernel has to do what the recorded reference did, and the CUDA kernel was
 // never the reference here.
 //

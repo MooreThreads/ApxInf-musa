@@ -208,8 +208,8 @@ __global__ void qkv_split_bias_vision_rope_precomputed_bf16_kernel(
 // The generic kernel above decomposes its flat index with runtime `%` and `/`
 // on a 64-bit value; on this shape the specialized form replaces all four with
 // a mask and a shift, halves the thread count, and moves 16 bytes per lane.
-// Measured on an idle S5000: 7.22 us against 19.45 us for the generic form,
-// byte-identical q/k/v (0/524288 differing elements, probe_vision_rope).
+// The generic form does substantially more work on this shape; both produce
+// byte-identical q/k/v.
 __global__ void qkv_split_bias_vision_rope_precomputed_bf16_16x64_kernel(
     const __mt_bfloat16* qkv, const __mt_bfloat16* bias,
     __mt_bfloat16* q_out, __mt_bfloat16* k_out, __mt_bfloat16* v_out,

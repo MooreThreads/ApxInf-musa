@@ -17,7 +17,6 @@ use crate::context::MusaContext;
 #[cfg(apxinf_musa_available)]
 use crate::ffi;
 #[cfg(apxinf_musa_available)]
-use crate::ffi::mubin::{check_fa_d256, AsmFaVariant};
 #[cfg(apxinf_musa_available)]
 use crate::ffi::mublas::check_mublas;
 #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
@@ -98,14 +97,14 @@ fn is_3d_bf16_on(ctx: &MusaContext, tensor: &Tensor) -> bool {
         && tensor.device() == apxinf_core::Device::Musa(ctx.device_id())
 }
 
-/// The head geometry the MP22 D256 assembly is built for.
+/// The head geometry the D256 kernel is built for.
 ///
 /// Fixed by its fragment layouts, not a tuning parameter: the kernel keeps Q in
 /// 32 registers per thread and its MMA operands follow a layout written for
 /// exactly these dimensions. A different geometry is a different kernel, which
 /// this backend does not have.
-const ASSEMBLY_HEADS: usize = 8;
-const ASSEMBLY_HEAD_DIM: usize = 256;
+const D256_HEADS: usize = 8;
+const D256_HEAD_DIM: usize = 256;
 
 /// The head dimension the vision attention runs at.
 ///
@@ -114,69 +113,6 @@ const ASSEMBLY_HEAD_DIM: usize = 256;
 /// the dimension as an argument, so this is the shape the port has evidence for
 /// rather than a layout the code assumes.
 const VISION_HEAD_DIM: usize = 72;
-
-/// The query length the two packed decode kernels are built for.
-///
-/// Both flatten the contiguous token and head dimensions into `tokens * 8` MMA
-/// rows, and the split-KV merge kernel's row count is compiled in at the same
-/// size. The bound comes from the model's action horizon -- ten flow steps --
-/// and not from anything in this crate.
-const PACKED_DECODE_TOKENS: usize = 10;
-
-/// The KV capacity range the split-KV variant is **measured** to win in.
-///
-/// Not a bound the kernel needs, and nothing refuses a capacity outside it: the
-/// split is over the KV axis at run time, so an out-of-band capacity computes the
-/// same answer — it simply has no measurement behind the partitioning, and falls
-/// back to the packed-decode variant, which is correct and slower. The band comes
-/// from the shapes this port runs (the measured decode shape is `10/532/532`).
-///
-/// Stated here because it is the one place it is written, and because the
-/// adapter's C ABI deliberately has no matching check — see the comment there.
-const SPLIT_KV_CAPACITY: std::ops::RangeInclusive<usize> = 512..=640;
-
-/// Pick the assembly variant for a shape.
-///
-/// A pure function of the shape, mirroring the rule `FA_mate` applies in
-/// `mate/jit/mubin/flash_attention/mp22.py`. Anything outside the packed decode
-/// kernels' fixed query length still computes correctly on the general kernel;
-/// it is only slower, which [`note_general_fallback`] says out loud because a
-/// profile cannot attribute a kernel it cannot name.
-#[cfg(apxinf_musa_available)]
-fn fa_d256_variant(tokens: usize, capacity: usize) -> AsmFaVariant {
-    if tokens == PACKED_DECODE_TOKENS {
-        if SPLIT_KV_CAPACITY.contains(&capacity) {
-            return AsmFaVariant::SplitKv;
-        }
-        return AsmFaVariant::PackedDecode;
-    }
-    AsmFaVariant::General
-}
-
-/// Note, once, that a decode-shaped call is running the general kernel.
-///
-/// A query shorter than the KV it reads is the decode shape, and the packed
-/// kernels exist for it. The general variant is 2.3x slower there and equally
-/// correct, so this is a note rather than an error -- but it is the one thing
-/// that distinguishes "the model changed its action horizon" from "the kernel
-/// got slower", and no profile can tell them apart afterwards.
-#[cfg(apxinf_musa_available)]
-fn note_general_fallback(tokens: usize, capacity: usize) {
-    if tokens >= capacity {
-        // A prefix pass: the query covers the whole KV, which is the shape the
-        // general kernel is for. Nothing to report.
-        return;
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        eprintln!(
-            "[apxinf] MUSA attention: {tokens} query rows over {capacity} KV rows ran the \
-             general D256 assembly. The packed decode kernels are built for \
-             {PACKED_DECODE_TOKENS} rows and are 2.3x faster on this shape; see \
-             crates/apxinf-musa/kernels/asm/README.md."
-        );
-    });
-}
 
 /// Note, once, that a general flash-attention launch failed and the call is
 /// falling back to the general GEMM path.
@@ -193,28 +129,6 @@ fn note_flash_fallback(operation: &str, error: &Error) {
              falling back to the GEMM path."
         );
     });
-}
-
-/// The rule [`note_general_fallback`] states, made refusable.
-///
-/// A decode-shaped call (fewer query rows than KV rows) that the packed decode
-/// kernels do not serve runs the general assembly: correct, 2.3x slower, and a
-/// substitute for the measured route. `RequireExact` turns that substitution
-/// into a refusal. A prefix pass (`tokens >= capacity`) uses the general kernel
-/// by construction; there is nothing to substitute.
-///
-/// `tokens != PACKED_DECODE_TOKENS` is `fa_d256_variant`'s `General` rule,
-/// restated here so this check has no dependency on the build's feature gates.
-#[cfg_attr(not(any(apxinf_musa_available, test)), allow(dead_code))]
-fn require_packed_decode(tokens: usize, capacity: usize, tactic: TacticDispatch) -> Result<()> {
-    if tactic.requires_exact() && tokens != PACKED_DECODE_TOKENS && tokens < capacity {
-        return Err(Error::Other(format!(
-            "MUSA mqa {tokens} query rows over {capacity} KV rows: allow_fallback=false \
-             requires the packed decode kernel, which is built for {PACKED_DECODE_TOKENS} rows; \
-             the general D256 assembly is a substitute"
-        )));
-    }
-    Ok(())
 }
 
 /// The MUTLASS build's version of the same rule.
@@ -247,12 +161,12 @@ fn require_mutlass_decode(tokens: usize, capacity: usize, tactic: TacticDispatch
 /// `key_tokens` rows hold meaningful data — the tail of a reserved prefix is
 /// deliberately left as the arena found it.
 ///
-/// `k` and `v` are 2-D `[rows, head_dim]` views of that prefix. The MP22 kernel
+/// `k` and `v` are 2-D `[rows, head_dim]` views of that prefix. The D256 kernel
 /// is built for `kv_heads = 1`, so a per-head 3-D cache is not an input it can
 /// read.
 ///
 /// # Numerics
-/// The MP22 assembly keeps the online softmax in f32 but rounds the
+/// The D256 kernel keeps the online softmax in f32 but rounds the
 /// probabilities to bf16 before PV, a rounding the eager bridge this replaced
 /// did not have. Measured against the recorded bridge tensors that is 1.000
 /// bf16 ulp at full scale, cosine 0.9999978.
@@ -291,10 +205,10 @@ pub fn mqa_bf16_into(
 
 /// [`mqa_bf16_into`] with the caller's fallback constraint.
 ///
-/// `TacticDispatch::RequireExact` refuses the general D256 assembly for a
-/// decode-shaped call (fewer query rows than KV rows), where the packed decode
-/// kernels are the measured route. A prefix pass uses the general kernel by
-/// construction and is not a fallback.
+/// `TacticDispatch::RequireExact` refuses a substitution on a decode-shaped
+/// call (fewer query rows than KV rows), where the packed decode kernel is the
+/// measured route. A prefix pass uses the general kernel by construction and is
+/// not a fallback.
 pub fn mqa_bf16_into_with(
     ctx: &MusaContext,
     q: &Tensor,
@@ -388,16 +302,16 @@ fn mqa_into_with_workspace(
     workspace_limit: usize,
 ) -> Result<()> {
     let (tokens, heads, head_dim) = require_3d_bf16(ctx, q, "mqa", "q")?;
-    if (heads, head_dim) != (ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM) {
+    if (heads, head_dim) != (D256_HEADS, D256_HEAD_DIM) {
         return Err(Error::Other(format!(
-            "MUSA mqa runs the MP22 assembly, which is built for {ASSEMBLY_HEADS} heads of \
-             dimension {ASSEMBLY_HEAD_DIM}; got {heads} heads of dimension {head_dim}"
+            "MUSA mqa runs the D256 kernel, which is built for {D256_HEADS} heads of \
+             dimension {D256_HEAD_DIM}; got {heads} heads of dimension {head_dim}"
         )));
     }
     // `require_3d_bf16` cannot serve k or v: both may be 2-D `[rows, head_dim]`
     // views of the KV prefix, so the rank it demands is not a contract here.
     // Their dtype and device are — `tensor_ptr` hands the raw pointer to an
-    // assembly that reads it as BF16, so an F16 cache, or one on another card,
+    // kernel that reads it as BF16, so an F16 cache, or one on another card,
     // would reach the launch as a wrong answer or a fault rather than a
     // rejected call. `mha_bf16` below checks the same two things on its k/v.
     for (name, tensor) in [("k", k), ("v", v)] {
@@ -508,70 +422,35 @@ fn launch_mqa(
     key_tokens: usize,
     tactic: TacticDispatch,
 ) -> Result<()> {
-    // Two kernels, two targets, and the choice is a property of the build
-    // rather than of the call: `kernels/asm/` is the assembly generation and
-    // `kernels/mutlass_fmha/` is the vendored one, so a build has at most one.
+    // The choice is a property of the build rather than of the call: the
+    // vendored MUTLASS FMHA is mp_31 device code, so a build has at most one
+    // route.
     match d256_route() {
-        D256Route::Assembly => {}
         D256Route::Mutlass => {
             require_mutlass_decode(tokens, capacity, tactic)?;
-            return launch_mqa_mutlass(ctx, q, k, v, output, tokens, key_tokens, tactic);
+            launch_mqa_mutlass(ctx, q, k, v, output, tokens, key_tokens, tactic)
         }
-        D256Route::Unsupported => {
-            return Err(Error::Other(format!(
-                "MUSA attention::mqa_bf16 has no kernel for {}: the vendored D256 assembly is \
-                 {} ISA and the vendored MUTLASS FMHA is {} device code built \
-                 for a MUSA toolkit this build did not find. See \
-                 crates/apxinf-musa/kernels/mutlass_fmha/README.md",
-                crate::MUSA_ARCH,
-                crate::ASSEMBLY_ARCH,
-                crate::VENDOR_FMHA_ARCH
-            )));
-        }
-    }
-    require_packed_decode(tokens, capacity, tactic)?;
-    let variant = fa_d256_variant(tokens, capacity);
-    if variant == AsmFaVariant::General {
-        note_general_fallback(tokens, capacity);
-    }
-    let tokens = checked_i32("mqa", "tokens", tokens)?;
-    let capacity = checked_i32("mqa", "capacity", capacity)?;
-    let key_tokens = checked_i32("mqa", "key_tokens", key_tokens)?;
-    // SAFETY: the shapes, dtypes and single device are established by the
-    // caller; `q`, `k`, `v` and `output` are device allocations that outlive
-    // the asynchronous launch on `ctx.stream()`, and the adapter reads no
-    // tensor past the row counts it is given.
-    unsafe {
-        check_fa_d256(
-            ffi::mubin::apxinf_musa_fa_d256(
-                tensor_ptr(q)?,
-                tensor_ptr(k)?,
-                tensor_ptr(v)?,
-                tensor_ptr(output)?,
-                tokens,
-                capacity,
-                key_tokens,
-                variant as i32,
-                ctx.stream().handle(),
-            ),
-            "attention::mqa_bf16",
-        )
-        .map_err(crate::error::musa_error)
+        D256Route::Unsupported => Err(Error::Other(format!(
+            "MUSA attention::mqa_bf16 has no D256 kernel for {}: this build has no D256 \
+             attention route; the vendored MUTLASS FMHA is {} device code built for a MUSA \
+             toolkit this build did not find. See \
+             crates/apxinf-musa/kernels/mutlass_fmha/README.md",
+            crate::MUSA_ARCH,
+            crate::VENDOR_FMHA_ARCH
+        ))),
     }
 }
 
 /// Which D256 attention kernel this build runs.
 ///
-/// A property of the build, not of the call: the three assembly images are
-/// [`crate::ASSEMBLY_ARCH`] ISA and `kernels/mutlass_fmha/` is
-/// [`crate::VENDOR_FMHA_ARCH`] device code, so a target that is neither has
-/// neither. `Mutlass` also requires the vendored tree to have been compiled at
-/// all, which `build.rs` decides from the target *and* the toolkit version the
+/// A property of the build, not of the call: `kernels/mutlass_fmha/` is
+/// [`crate::VENDOR_FMHA_ARCH`] device code, so only that target can run it.
+/// `Mutlass` also requires the vendored tree to have been compiled at all,
+/// which `build.rs` decides from the target *and* the toolkit version the
 /// frozen render was measured against.
 #[cfg(apxinf_musa_available)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum D256Route {
-    Assembly,
     Mutlass,
     Unsupported,
 }
@@ -580,17 +459,16 @@ enum D256Route {
 ///
 /// Read, not derived: `build_support::musa_arch::d256_route` is the one place
 /// the rule is written, and this constant publishes its answer.
-/// `tests/arch_gate.rs` recomputes the route from [`crate::ASSEMBLY_ARCH`],
+/// `tests/arch_gate.rs` recomputes the route from
 /// [`crate::VENDOR_FMHA_ARCH`] and the vendor cfg and compares, so the rule and
 /// the published value cannot drift apart.
 ///
 /// The catch-all is not the silent-fallback hazard it looks like:
-/// [`crate::D256_ROUTE`]'s compile-time assertion admits exactly the three names
+/// [`crate::D256_ROUTE`]'s compile-time assertion admits exactly the two names
 /// below, so "something else" cannot reach here.
 #[cfg(apxinf_musa_available)]
 fn d256_route() -> D256Route {
     match crate::D256_ROUTE {
-        "assembly" => D256Route::Assembly,
         "mutlass" => D256Route::Mutlass,
         _ => D256Route::Unsupported,
     }
@@ -626,9 +504,7 @@ fn d256_route() -> D256Route {
 fn mp31_fa_variant(tokens: usize, tactic: TacticDispatch) -> Option<MutlassFaVariant> {
     match tokens {
         0..=8 => None,
-        9..=16 if !tactic.requires_exact() => {
-            Some(MutlassFaVariant::UnpackedDecodeTile16)
-        }
+        9..=16 if !tactic.requires_exact() => Some(MutlassFaVariant::UnpackedDecodeTile16),
         9..=16 => Some(MutlassFaVariant::PackedDecodeTile128),
         _ => Some(MutlassFaVariant::GeneralTile192),
     }
@@ -636,9 +512,8 @@ fn mp31_fa_variant(tokens: usize, tactic: TacticDispatch) -> Option<MutlassFaVar
 
 /// The D256 attention on the vendored mp_31 FMHA.
 ///
-/// The contract is the assembly's; the kernel behind it is MATE's render, which
-/// MATE produces from a MUTLASS template for every head dimension its assembly
-/// path rejects — 256 is one of them. See
+/// The kernel is MATE's render, which MATE produces from a MUTLASS template
+/// for every head dimension its usual path rejects — 256 is one of them. See
 /// `crates/apxinf-musa/kernels/mutlass_fmha/README.md`.
 #[cfg(all(apxinf_musa_available, apxinf_musa_mutlass_fmha))]
 fn launch_mqa_mutlass(
@@ -2222,9 +2097,17 @@ pub fn decode_gqa_bf16(ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor) ->
     let (nq, heads, dim) = require_3d_bf16(ctx, q, "decode GQA", "q")?;
     let (nk, kv_heads, kd) = require_3d_bf16(ctx, k, "decode GQA", "k")?;
     let vs = require_3d_bf16(ctx, v, "decode GQA", "v")?;
-    if nq != 1 || nk == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0
-        || kd != dim || dim == 0 || vs != (nk, kv_heads, dim)
-        || [q, k, v].iter().any(|t| t.shape().numel() > i32::MAX as usize)
+    if nq != 1
+        || nk == 0
+        || heads == 0
+        || kv_heads == 0
+        || heads % kv_heads != 0
+        || kd != dim
+        || dim == 0
+        || vs != (nk, kv_heads, dim)
+        || [q, k, v]
+            .iter()
+            .any(|t| t.shape().numel() > i32::MAX as usize)
     {
         return Err(Error::Other("MUSA decode GQA shape mismatch".into()));
     }
@@ -2375,7 +2258,7 @@ mod tests {
         mha_bf16, mqa_bf16, mqa_bf16_into, mqa_bf16_into_with, mqa_bf16_into_with_workspace,
         mqa_fp8_into_with_workspace, split_qkv_bias_bf16,
     };
-    use crate::kernels::attention::{ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM, VISION_HEAD_DIM};
+    use crate::kernels::attention::{D256_HEADS, D256_HEAD_DIM, VISION_HEAD_DIM};
     use crate::kernels::test_support::{
         from_bf16_bits, gate_for, read_back, to_bf16_bits, upload, values, zeros_as,
     };
@@ -2436,26 +2319,26 @@ mod tests {
         check(&ctx, 8, 16, 72, true);
     }
 
-    // ── The MP22 D256 assembly ───────────────────────────────────────────────
+    // ── The D256 kernel ───────────────────────────────────────────────
 
-    /// A CPU reference for the same arithmetic the assembly computes: f32
+    /// A CPU reference for the same arithmetic the kernel computes: f32
     /// scores, f32 softmax, f32 PV.
     ///
-    /// It is *not* the same as the assembly, which rounds the probabilities to
+    /// It is *not* the same as the kernel, which rounds the probabilities to
     /// bf16 before PV -- that difference is real and shows up as a fraction of
     /// the gate, not as zero. What this checks is that the kernel's shapes,
     /// strides and scaling are right; the size of the probability rounding is
     /// measured separately, against the recorded bridge tensors.
     fn reference(q: &[f32], k: &[f32], v: &[f32], tokens: usize, key_tokens: usize) -> Vec<f32> {
-        let scale = 1.0 / (ASSEMBLY_HEAD_DIM as f32).sqrt();
-        let mut out = vec![0.0f32; tokens * ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM];
+        let scale = 1.0 / (D256_HEAD_DIM as f32).sqrt();
+        let mut out = vec![0.0f32; tokens * D256_HEADS * D256_HEAD_DIM];
         for token in 0..tokens {
-            for head in 0..ASSEMBLY_HEADS {
-                let row = (token * ASSEMBLY_HEADS + head) * ASSEMBLY_HEAD_DIM;
+            for head in 0..D256_HEADS {
+                let row = (token * D256_HEADS + head) * D256_HEAD_DIM;
                 let mut scores = vec![0.0f32; key_tokens];
                 for (key, score) in scores.iter_mut().enumerate() {
-                    let key_row = key * ASSEMBLY_HEAD_DIM;
-                    let dot: f32 = (0..ASSEMBLY_HEAD_DIM)
+                    let key_row = key * D256_HEAD_DIM;
+                    let dot: f32 = (0..D256_HEAD_DIM)
                         .map(|d| q[row + d] * k[key_row + d])
                         .sum();
                     *score = dot * scale;
@@ -2466,9 +2349,9 @@ mod tests {
                 for weight in weights.iter_mut() {
                     *weight /= total;
                 }
-                for d in 0..ASSEMBLY_HEAD_DIM {
+                for d in 0..D256_HEAD_DIM {
                     out[row + d] = (0..key_tokens)
-                        .map(|key| weights[key] * v[key * ASSEMBLY_HEAD_DIM + d])
+                        .map(|key| weights[key] * v[key * D256_HEAD_DIM + d])
                         .sum();
                 }
             }
@@ -2478,21 +2361,21 @@ mod tests {
 
     /// Run one `mqa_bf16` against the reference, over a 2-D KV view.
     fn check_mqa(ctx: &MusaContext, tokens: usize, capacity: usize, key_tokens: usize) {
-        let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+        let width = D256_HEADS * D256_HEAD_DIM;
         let q = upload(
             ctx,
             &values(tokens * width, 0x9e37_79b9),
-            Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+            Shape::new(vec![tokens, D256_HEADS, D256_HEAD_DIM]),
         );
         let k_tensor = upload(
             ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            &values(capacity * D256_HEAD_DIM, 0x85eb_ca6b),
+            Shape::new(vec![capacity, D256_HEAD_DIM]),
         );
         let v_tensor = upload(
             ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            &values(capacity * D256_HEAD_DIM, 0xc2b2_ae35),
+            Shape::new(vec![capacity, D256_HEAD_DIM]),
         );
 
         // The reference reads the same rounded inputs the kernel does, so the
@@ -2528,23 +2411,8 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "needs a MUSA device"]
-    fn mqa_covers_all_three_assembly_variants() {
-        let ctx = MusaContext::new(0).expect("MUSA device 0");
-        // MP22 general: a query length the packed decode layouts are not built for.
-        check_mqa(&ctx, 33, 33, 33);
-        // MP22 packed decode: ten rows, with a capacity outside the split-KV range.
-        check_mqa(&ctx, 10, 20, 20);
-        // MP22 split-KV: ten rows and the capacity the model actually presents.
-        check_mqa(&ctx, 10, 532, 532);
-        // A key_tokens short of capacity is the reserved-prefix case: the tail
-        // is poisoned and must not reach the softmax.
-        check_mqa(&ctx, 10, 532, 500);
-    }
-
     /// Direct row-softmax check. The fused attention tests observe this kernel
-    /// only through their 1%-of-peak gate; the 5b7d172 `__musa_exp_f`
+    /// only through their 1%-of-peak gate; an earlier `__musa_exp_f`
     /// substitution moved whole bf16 ulps on some rows and still passed that
     /// gate. This compares against a host f64 softmax at 1e-6.
     #[test]
@@ -2559,8 +2427,8 @@ mod tests {
         let scores: Vec<f32> = vec![
             -1000.0, -100.0, -10.0, 0.0, 10.0, 100.0, 1000.0, 5.0, -5.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0,
-            50.0, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0, 50.0, -50.0, 50.0,
+            1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.0e3,
         ];
         let bytes: Vec<u8> = scores
             .iter()
@@ -2592,10 +2460,7 @@ mod tests {
 
         for row in 0..rows {
             let row_scores = &scores[row * cols..(row + 1) * cols];
-            let maximum = row_scores
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max) as f64;
+            let maximum = row_scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
             let exps: Vec<f64> = row_scores
                 .iter()
                 .map(|value| (*value as f64 - maximum).exp())
@@ -2624,7 +2489,7 @@ mod tests {
 
         use crate::context::MusaContext;
         use crate::ffi::mutlass_fa::{check_mutlass_fa, MutlassFaVariant};
-        use crate::kernels::attention::{mqa_bf16, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM};
+        use crate::kernels::attention::{mqa_bf16, D256_HEADS, D256_HEAD_DIM};
         use crate::kernels::contracts::{bf16_tensor, checked_i32, tensor_ptr};
         use crate::kernels::test_support::{read_back, to_bf16_bits, upload, values};
 
@@ -2637,22 +2502,22 @@ mod tests {
             tokens: usize,
             capacity: usize,
         ) -> (Tensor, Tensor, Tensor) {
-            let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+            let width = D256_HEADS * D256_HEAD_DIM;
             (
                 upload(
                     ctx,
                     &values(tokens * width, 0x9e37_79b9),
-                    Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+                    Shape::new(vec![tokens, D256_HEADS, D256_HEAD_DIM]),
                 ),
                 upload(
                     ctx,
-                    &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
-                    Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+                    &values(capacity * D256_HEAD_DIM, 0x85eb_ca6b),
+                    Shape::new(vec![capacity, D256_HEAD_DIM]),
                 ),
                 upload(
                     ctx,
-                    &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
-                    Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+                    &values(capacity * D256_HEAD_DIM, 0xc2b2_ae35),
+                    Shape::new(vec![capacity, D256_HEAD_DIM]),
                 ),
             )
         }
@@ -2672,8 +2537,8 @@ mod tests {
             key_tokens: usize,
             variant: MutlassFaVariant,
         ) -> Tensor {
-            let output = bf16_tensor(ctx, &[tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM])
-                .expect("output tensor");
+            let output =
+                bf16_tensor(ctx, &[tokens, D256_HEADS, D256_HEAD_DIM]).expect("output tensor");
             // SAFETY: shapes, dtype and device are established by the caller, and
             // every allocation outlives the asynchronous launch on this stream.
             let status = unsafe {
@@ -2840,7 +2705,7 @@ mod tests {
             };
             let directory = std::path::PathBuf::from(directory);
             let ctx = MusaContext::new(0).expect("MUSA device 0");
-            let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+            let width = D256_HEADS * D256_HEAD_DIM;
 
             let mut compared = 0usize;
             for entry in std::fs::read_dir(&directory).expect("replay directory") {
@@ -2864,17 +2729,17 @@ mod tests {
                 let q = upload(
                     &ctx,
                     &read_bf16(&shape_dir.join("q.bin")),
-                    Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+                    Shape::new(vec![tokens, D256_HEADS, D256_HEAD_DIM]),
                 );
                 let k = upload(
                     &ctx,
                     &read_bf16(&shape_dir.join("k.bin")),
-                    Shape::new(vec![key_tokens, ASSEMBLY_HEAD_DIM]),
+                    Shape::new(vec![key_tokens, D256_HEAD_DIM]),
                 );
                 let v = upload(
                     &ctx,
                     &read_bf16(&shape_dir.join("v.bin")),
-                    Shape::new(vec![key_tokens, ASSEMBLY_HEAD_DIM]),
+                    Shape::new(vec![key_tokens, D256_HEAD_DIM]),
                 );
                 let expected = read_bf16(&shape_dir.join("out.bin"));
 
@@ -3039,7 +2904,7 @@ mod tests {
     }
 
     /// `mqa_bf16` checked k/v for shape only; a same-shaped F16 pair passed
-    /// every test and reached the assembly as a raw pointer read as BF16.
+    /// every test and reached the kernel as a raw pointer read as BF16.
     ///
     /// `kernels/cache.rs::reserve_prefix_f16` produces exactly this shape with
     /// an F16 label, and only `pi05/model/blocks/fp8_static.rs` consumes that
@@ -3050,13 +2915,13 @@ mod tests {
     #[ignore = "needs a MUSA device"]
     fn mqa_refuses_a_kv_pair_that_is_not_bf16() {
         let ctx = MusaContext::new(0).expect("MUSA device 0");
-        let (tokens, head_dim) = (10usize, ASSEMBLY_HEAD_DIM);
+        let (tokens, head_dim) = (10usize, D256_HEAD_DIM);
         let q = upload(
             &ctx,
-            &values(tokens * ASSEMBLY_HEADS * head_dim, 0x5eed_1234),
-            Shape::new(vec![tokens, ASSEMBLY_HEADS, head_dim]),
+            &values(tokens * D256_HEADS * head_dim, 0x5eed_1234),
+            Shape::new(vec![tokens, D256_HEADS, head_dim]),
         );
-        let rows = tokens * ASSEMBLY_HEADS;
+        let rows = tokens * D256_HEADS;
 
         let f16 = zeros_as(&ctx, Shape::new(vec![rows, head_dim]), DType::F16);
         let message = mqa_bf16(&ctx, &q, &f16, &f16, tokens)
@@ -3072,51 +2937,6 @@ mod tests {
         assert!(message.contains("mqa v expects bf16"), "{message}");
     }
 
-    /// `allow_fallback = false` refuses the general D256 assembly on a
-    /// decode-shaped call: the packed decode kernel is the measured route.
-    #[test]
-    #[ignore = "needs a MUSA device"]
-    fn mqa_without_fallback_refuses_a_general_variant_decode_shape() {
-        let ctx = MusaContext::new(0).expect("MUSA device 0");
-        let (tokens, capacity) = (3usize, 8usize);
-        let q = upload(
-            &ctx,
-            &values(tokens * ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM, 0x5eed_1234),
-            Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
-        );
-        let k = upload(
-            &ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0x0bad_c0de),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
-        );
-        let v = upload(
-            &ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0x0bad_c0de),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
-        );
-        let mut output = ctx
-            .allocate_output(
-                Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
-                DType::BF16,
-            )
-            .expect("an output");
-
-        let error = mqa_bf16_into_with(
-            &ctx,
-            &q,
-            &k,
-            &v,
-            &mut output,
-            capacity,
-            TacticDispatch::RequireExact,
-        )
-        .expect_err("the general D256 assembly is a substitute");
-        let message = error.to_string();
-        assert!(
-            message.contains("packed decode") || message.contains("query rows"),
-            "{message}"
-        );
-    }
     /// Per-call latency of the two attention shapes PI0.5 reaches.
     ///
     /// Host-timed over back-to-back launches on one stream. The launches are
@@ -3141,25 +2961,25 @@ mod tests {
             (10, 532, 500),
             (522, 522, 522),
         ] {
-            let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+            let width = D256_HEADS * D256_HEAD_DIM;
             let q = upload(
                 &ctx,
                 &values(tokens * width, 0x9e37_79b9),
-                Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+                Shape::new(vec![tokens, D256_HEADS, D256_HEAD_DIM]),
             );
             let k = upload(
                 &ctx,
-                &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
-                Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+                &values(capacity * D256_HEAD_DIM, 0x85eb_ca6b),
+                Shape::new(vec![capacity, D256_HEAD_DIM]),
             );
             let v = upload(
                 &ctx,
-                &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
-                Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+                &values(capacity * D256_HEAD_DIM, 0xc2b2_ae35),
+                Shape::new(vec![capacity, D256_HEAD_DIM]),
             );
             let mut out = zeros_as(
                 &ctx,
-                Shape::new(vec![tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM]),
+                Shape::new(vec![tokens, D256_HEADS, D256_HEAD_DIM]),
                 DType::BF16,
             );
             for _ in 0..5 {
@@ -3192,8 +3012,8 @@ mod tests {
         // 20 KV rows is not the MP31 native geometry, so both calls must take
         // the BF16 substitute.
         let (tokens, capacity, key_tokens) = (10usize, 20usize, 20usize);
-        let dims = [tokens, ASSEMBLY_HEADS, ASSEMBLY_HEAD_DIM];
-        let width = ASSEMBLY_HEADS * ASSEMBLY_HEAD_DIM;
+        let dims = [tokens, D256_HEADS, D256_HEAD_DIM];
+        let width = D256_HEADS * D256_HEAD_DIM;
         let q = upload(
             &ctx,
             &values(tokens * width, 0x9e37_79b9),
@@ -3201,13 +3021,13 @@ mod tests {
         );
         let k = upload(
             &ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0x85eb_ca6b),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            &values(capacity * D256_HEAD_DIM, 0x85eb_ca6b),
+            Shape::new(vec![capacity, D256_HEAD_DIM]),
         );
         let v = upload(
             &ctx,
-            &values(capacity * ASSEMBLY_HEAD_DIM, 0xc2b2_ae35),
-            Shape::new(vec![capacity, ASSEMBLY_HEAD_DIM]),
+            &values(capacity * D256_HEAD_DIM, 0xc2b2_ae35),
+            Shape::new(vec![capacity, D256_HEAD_DIM]),
         );
 
         let inverse_scale = 0.125f32;
@@ -3276,30 +3096,6 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::*;
-
-    #[test]
-    fn a_general_decode_shape_is_refused_when_exact_is_required() {
-        let error = require_packed_decode(3, 8, TacticDispatch::RequireExact)
-            .expect_err("the general assembly is a substitute on a decode shape");
-        assert!(error.to_string().contains("packed decode"), "{error}");
-    }
-
-    #[test]
-    fn the_packed_decode_shape_is_not_a_fallback() {
-        assert!(
-            require_packed_decode(PACKED_DECODE_TOKENS, 532, TacticDispatch::RequireExact).is_ok()
-        );
-    }
-
-    #[test]
-    fn a_prefix_pass_is_not_a_fallback() {
-        assert!(require_packed_decode(522, 522, TacticDispatch::RequireExact).is_ok());
-    }
-
-    #[test]
-    fn allowing_fallback_accepts_the_general_kernel() {
-        assert!(require_packed_decode(3, 8, TacticDispatch::AllowFallback).is_ok());
-    }
 
     #[test]
     fn a_mutlass_packed_decode_shape_is_not_a_fallback() {

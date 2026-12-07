@@ -5,11 +5,9 @@
 #include <musa_bf16.h>
 #include <musa_fp16.h>
 #include <musa_runtime.h>
-// Enable mute vector max/add (upstream TileLang 0.1.9 behaviour).  The July
-// fork defaulted it off; measured cost on FA fwd d256 on mp_31: 6%
-// (206.4 -> 218.9 TF in the JIT with identical TIR, only this header
-// differing).  The helpers are mp_31 only: on mp_42 the backend cannot select
-// the bf16 SIMD intrinsics they lower to (Cannot select:
+// Enable mute vector max/add (upstream TileLang 0.1.9 behaviour). The helpers
+// are mp_31 only: on other generations the backend cannot select the bf16 SIMD
+// intrinsics they lower to (Cannot select:
 // intrinsic %llvm.musa.exp2.bf.bst2 in __exp2f_bf(float2)).
 #if defined(__MUSA_ARCH_LIST__) && (__MUSA_ARCH_LIST__ == 310)
 #define TL_ENABLE_MUTE_SIMD 1

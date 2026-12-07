@@ -53,7 +53,8 @@ mod linear {
     /// `geglu(gate_up)`: `[rows, 2n] -> [rows, n]`, allocating the output.
     fn geglu(ctx: &Context, gate_up: &Tensor) -> Result<Tensor> {
         let dims = gate_up.shape().dims();
-        let mut output = ctx.allocate_output(Shape::new(vec![dims[0], dims[1] / 2]), DType::BF16)?;
+        let mut output =
+            ctx.allocate_output(Shape::new(vec![dims[0], dims[1] / 2]), DType::BF16)?;
         ops::pointwise(
             ctx,
             ops::PointwiseArgs::new(ops::PointwiseSemantic::Geglu, gate_up, &mut output),
@@ -72,34 +73,23 @@ mod linear {
         /// Physical output-major `[output,input]` INT8 bytes. This is also a
         /// zero-copy `[input,output]` column-major view for cuBLAS/CUTLASS.
         pub weight_output_major: DeviceBuffer,
-        /// KN copy the short-row decode image reads for gate/up. The NK
-        /// original stays for encode and for row counts that image does not
-        /// serve; packing this copy once at load keeps a transpose off the GEMM
-        /// path.
-        weight_decode_nn: Option<DeviceBuffer>,
         /// Dequantization multiplier for each output channel.
         pub weight_scales: Tensor,
         /// FP16 rendering of `weight_scales` with `W8A8_SCALE_PAD` trailing
-        /// zeros. The MUSA `s8mma` tiles read their scales as FP16, so packing
-        /// converts once here (host round-to-nearest-even, bitwise-identical
-        /// to the per-GEMM conversion kernel it replaces) instead of running a
-        /// cast kernel on every GEMM. CUDA consumes the f32 vector and ignores
-        /// this one.
+        /// zeros. The consumer reads its scales as FP16, so packing converts
+        /// once here (host round-to-nearest-even, bitwise-identical to the
+        /// per-GEMM conversion kernel it replaces) instead of running a cast
+        /// kernel on every GEMM. CUDA consumes the f32 vector and ignores this
+        /// one.
         pub weight_scales_f16: DeviceBuffer,
         pub bias: Option<Tensor>,
         pub input_dim: usize,
         pub output_dim: usize,
-        /// Physical row-major `[input,output]` BF16 matrix, for the shapes no
-        /// INT8 tile can serve; `None` when the INT8 route covers this layer.
-        ///
-        /// The s8mma tiles mask a partial row but neither a partial output
-        /// column nor a partial contraction (`ops::w8a8::tile_serves`),
-        /// so a projection that misses both keeps the BF16 arithmetic and
-        /// `int8_dynamic` stays a runnable variant instead of a load-time gap.
-        /// What still lands here is the ViT's `k = 588` patch embedding and the
-        /// action expert's `k = 32` input and `n = 32` output. The ViT's MLP
-        /// (`k = n = 4304`) does *not*: it is tile-padded to 4352 at pack time
-        /// ([`Int8DynamicLinearWeights::from_host_parts_padded`]) and runs INT8.
+        /// Physical row-major `[input,output]` BF16 matrix. This tree links no
+        /// native INT8 tile, so every projection keeps this copy and the INT8
+        /// variant runs BF16 arithmetic. The ViT MLP is still tile-padded at
+        /// pack time ([`Int8DynamicLinearWeights::from_host_parts_padded`]) so
+        /// the checkpoint layout stays stable.
         ///
         /// The matrix carries the padded shape when it is set, so the padded
         /// INT8 and padded BF16 routes produce the same result.
@@ -182,8 +172,7 @@ mod linear {
     /// activation is divided by it before quantization. `c` comes from the
     /// `APXINF_INT8_EQUALIZATION` JSON file — a map from diagnostic site
     /// (`lang.qkv_in`, `lang.gate_up_in`, `lang.down_in`) to one vector per
-    /// site, built from the `APXINF_PI05_INT8_STATS` channel maxima
-    /// (`scripts/build_pi05_int8_equalization.py`).
+    /// site, built from the `APXINF_PI05_INT8_STATS` channel maxima.
     pub struct Equalization {
         /// One multiplier per contraction channel, folded into the weight.
         channels: Vec<f32>,
@@ -359,29 +348,6 @@ mod linear {
                 .map(|value| value as u8)
                 .collect::<Vec<_>>();
             let weight_output_major = device_buffer(&bytes, backend)?;
-            let weight_decode_nn = if scope.allows(group)
-                && ops::w8a8::decode_supported()
-                && ((group == "action_mlp"
-                    && linears.len() == 2
-                    && ops::w8a8::tile_serves(output_dim, input_dim))
-                    || crate::musa_pi05::backend::gemm::tilelang_serves_gemm(
-                        output_dim, input_dim,
-                    ))
-            {
-                // A physical weight transformation, completed before warmup
-                // and capture. The quantized values and their FP16 scales are
-                // preserved bit for bit; only the byte order changes.
-                let mut input_major = vec![0u8; bytes.len()];
-                for input in 0..input_dim {
-                    for output in 0..output_dim {
-                        input_major[input * output_dim + output] =
-                            bytes[output * input_dim + input];
-                    }
-                }
-                Some(device_buffer(&input_major, backend)?)
-            } else {
-                None
-            };
             let weight_scales = crate::musa_pi05::backend::to_device(
                 backend,
                 &Tensor::from_f32(vec![output_dim], &scales)?,
@@ -425,7 +391,6 @@ mod linear {
             };
             Ok(Self {
                 weight_output_major,
-                weight_decode_nn,
                 weight_scales,
                 weight_scales_f16,
                 bias,
@@ -580,7 +545,9 @@ mod linear {
         ) -> Result<Tensor> {
             use crate::musa_pi05::backend::NormalizedW8A8Input;
             match input {
-                NormalizedW8A8Input::Bf16(input) => self.gemm_with_policies(ctx, input, gemm_policy),
+                NormalizedW8A8Input::Bf16(input) => {
+                    self.gemm_with_policies(ctx, input, gemm_policy)
+                }
                 NormalizedW8A8Input::Quantized(activation) => {
                     if self.bf16_fallback.is_some() {
                         return Err(Error::Other(
@@ -661,7 +628,6 @@ mod linear {
                 W8A8Layout::OutputMajor,
                 self.equalization_inv_c.as_ref(),
             )
-            .with_decode_nn_weight(self.weight_decode_nn.as_ref())
         }
     }
 
@@ -893,11 +859,11 @@ use crate::musa_pi05::{
 };
 
 use super::host::{
-    take_action_final_norm, take_action_glue, take_action_layer,
-    take_language_final_norm_scale, take_language_layer, take_multimodal_projector,
-    take_patch_embedding, take_position_embedding, take_token_embedding, take_vision_block,
-    take_vision_post_layer_norm, validate_action_glue, validate_action_layer,
-    validate_language_layer, validate_multimodal_projector, validate_token_embedding, ROOT,
+    take_action_final_norm, take_action_glue, take_action_layer, take_language_final_norm_scale,
+    take_language_layer, take_multimodal_projector, take_patch_embedding, take_position_embedding,
+    take_token_embedding, take_vision_block, take_vision_post_layer_norm, validate_action_glue,
+    validate_action_layer, validate_language_layer, validate_multimodal_projector,
+    validate_token_embedding, ROOT,
 };
 use super::source::WeightSource;
 
@@ -951,11 +917,7 @@ pub struct Int8DynamicWeights {
 }
 
 impl Int8DynamicWeights {
-    pub fn from_host(
-        weights: &Pi05Weights,
-        backend: &Context,
-        scope: Int8Scope,
-    ) -> Result<Self> {
+    pub fn from_host(weights: &Pi05Weights, backend: &Context, scope: Int8Scope) -> Result<Self> {
         Ok(Self {
             patch_embedding: Int8DynamicLinearWeights::from_host(
                 &weights.vision.patch_embedding,
@@ -1123,16 +1085,28 @@ impl Int8DynamicWeights {
             action_layers,
             action_final_modulation,
             action_in: Int8DynamicLinearWeights::from_host(
-                &glue.action_in, backend, "glue", scope,
+                &glue.action_in,
+                backend,
+                "glue",
+                scope,
             )?,
             action_out: Int8DynamicLinearWeights::from_host(
-                &glue.action_out, backend, "glue", scope,
+                &glue.action_out,
+                backend,
+                "glue",
+                scope,
             )?,
             time_mlp_in: Int8DynamicLinearWeights::from_host(
-                &glue.time_mlp_in, backend, "glue", scope,
+                &glue.time_mlp_in,
+                backend,
+                "glue",
+                scope,
             )?,
             time_mlp_out: Int8DynamicLinearWeights::from_host(
-                &glue.time_mlp_out, backend, "glue", scope,
+                &glue.time_mlp_out,
+                backend,
+                "glue",
+                scope,
             )?,
         })
     }

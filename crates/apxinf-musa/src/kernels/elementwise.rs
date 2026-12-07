@@ -14,21 +14,17 @@ use crate::context::MusaContext;
 use crate::error::musa_error;
 #[cfg(apxinf_musa_available)]
 use crate::ffi;
-use crate::kernels::not_ported;
 #[cfg(apxinf_musa_available)]
 use crate::kernels::check_native;
 #[cfg(not(apxinf_musa_available))]
 use crate::kernels::native_unavailable;
+use crate::kernels::not_ported;
 
 /// Add a bias vector to every row (or copy the input when there is none).
 ///
 /// Shares the activation kernel with [`super::activation`], selected by the
 /// `none` code, exactly as the CUDA facade does.
-pub fn bias_bf16(
-    ctx: &MusaContext,
-    input: &Tensor,
-    value: Option<&Tensor>,
-) -> Result<Tensor> {
+pub fn bias_bf16(ctx: &MusaContext, input: &Tensor, value: Option<&Tensor>) -> Result<Tensor> {
     let (rows, cols) = require_matrix_bf16(ctx, input, "bias", "input")?;
     let mut output = matrix_tensor(ctx, rows, cols, bf16_output(ctx, rows, cols)?);
     bias_bf16_into(ctx, input, value, &mut output)?;
@@ -58,7 +54,15 @@ pub fn concat_rows_bf16(ctx: &MusaContext, first: &Tensor, second: &Tensor) -> R
         .checked_add(second_rows)
         .ok_or_else(|| Error::Other("MUSA concat_rows row count overflow".into()))?;
     let output = matrix_tensor(ctx, rows, first_cols, bf16_output(ctx, rows, first_cols)?);
-    launch_concat(ctx, first, second, &output, first_rows, second_rows, first_cols)?;
+    launch_concat(
+        ctx,
+        first,
+        second,
+        &output,
+        first_rows,
+        second_rows,
+        first_cols,
+    )?;
     Ok(output)
 }
 
@@ -223,7 +227,13 @@ fn require_mul_channels(
     channel_scale: &Tensor,
 ) -> Result<(usize, usize)> {
     let (rows, cols) = require_matrix_bf16(ctx, input, "mul_channels", "input")?;
-    require_dtype_on(ctx, channel_scale, DType::F32, "mul_channels", "channel_scale")?;
+    require_dtype_on(
+        ctx,
+        channel_scale,
+        DType::F32,
+        "mul_channels",
+        "channel_scale",
+    )?;
     if channel_scale.shape().dims() != [cols] {
         return Err(Error::Other(format!(
             "MUSA mul_channels needs a [{cols}] channel scale, got {:?}",
@@ -706,7 +716,11 @@ mod tests {
         let bias_values = values(cols, 0x1357_9bdf);
 
         let projection = upload(ctx, &projection_values, Shape::new(vec![rows, cols]));
-        let position = upload(ctx, &position_values, Shape::new(vec![tokens_per_view, cols]));
+        let position = upload(
+            ctx,
+            &position_values,
+            Shape::new(vec![tokens_per_view, cols]),
+        );
         let bias_tensor = bias.then(|| upload(ctx, &bias_values, Shape::new(vec![cols])));
 
         let out = add_position_bf16(
@@ -764,7 +778,10 @@ mod tests {
     /// An f32 `[cols]` vector: `mul_channels_bf16` takes its factors in f32,
     /// and [`upload`] renders BF16.
     fn upload_f32(ctx: &MusaContext, values: &[f32], shape: Shape) -> Tensor {
-        let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         assert_eq!(bytes.len(), shape.numel() * 4);
         let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate f32 operand");
         buffer.copy_from_host(&bytes).expect("upload f32 operand");

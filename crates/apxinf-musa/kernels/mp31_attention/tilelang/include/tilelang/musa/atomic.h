@@ -118,7 +118,7 @@ TL_DEVICE void AtomicMax(T1 &ref, T2 val, int memory_order = 0) {
       }
     }
 #else
-    // QY2: use 32-bit atomicCAS to wrap 16-bit value
+    // Pre-MP31: use 32-bit atomicCAS to wrap 16-bit value
     unsigned int *address_as_ui;
     if (__musa_isspacep_shared(address)) {
       address_as_ui = (unsigned int *)__musa_ptr_gen_to_shared((void *)address);

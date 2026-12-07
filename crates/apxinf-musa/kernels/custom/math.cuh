@@ -27,8 +27,8 @@ constexpr int kMaxGridY = 65535;
 //
 // `__musa_exp_f`, `__musa_tanh_f` and `__sincosf` are the MP31 (S5000/S4000)
 // fast paths. On MP22 (M1000) the substitution that introduced them broke the
-// PI0.5 and GR00T numerics (5b7d172); reverting the group restored the Orin
-// gate. The vendored `mutlass::fast_tanh` already spells the rule as
+// PI0.5 and GR00T numerics in an earlier revision; reverting the group restored
+// the accuracy gate. The vendored `mutlass::fast_tanh` already spells the rule as
 // `#if __MUSA_ARCH__ >= 310`; keep it in one place so a shared call site cannot
 // pick a generation-specific intrinsic by accident.
 //

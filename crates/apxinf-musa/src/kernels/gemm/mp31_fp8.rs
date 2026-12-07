@@ -568,7 +568,16 @@ mod tests {
         let short = ctx.allocate_output(Shape::new(vec![9, 256]), DType::BF16)?;
         let launch = |key, value, position, offset| {
             try_qkv_rope(
-                &ctx, &activation, &weight, None, &query, key, value, 10_000.0, position, offset,
+                &ctx,
+                &activation,
+                &weight,
+                None,
+                &query,
+                key,
+                value,
+                10_000.0,
+                position,
+                offset,
                 1.0,
             )
         };

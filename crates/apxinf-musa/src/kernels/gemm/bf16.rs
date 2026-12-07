@@ -21,10 +21,9 @@ use crate::tuning::{choose_bf16, Bf16Choice, TuningMode};
 
 /// Physical BF16 GEMM contract: `[M, K] @ [K, N] -> [M, N]`.
 ///
-/// Native: aligned MP22 GEMMs inside a decode scope and measured encode shapes
-/// with registered NN weights call native MP22 assembly; other calls use the
-/// muBLAS/muDNN provider path. See [`launch`] for
-/// the layout and numerical contract the adapter mirrors.
+/// Native calls use the muBLAS/muDNN provider path selected by the tuning
+/// database. See [`launch`] for the layout and numerical contract the adapter
+/// mirrors.
 pub fn gemm_bf16(ctx: &MusaContext, activation: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let (rows, _, cols) = require_contraction(ctx, activation, weight, "gemm")?;
     let mut output = matrix_tensor(ctx, rows, cols, bf16_output(ctx, rows, cols)?);
@@ -52,9 +51,7 @@ pub fn gemm_bf16_into(
 ///
 /// `TacticDispatch::RequireExact` refuses a bucket extrapolation and the vendor
 /// default when no record covers this exact shape (autotuning may measure one,
-/// which is not a fallback). The assembly route is a platform optimisation, not
-/// a tactic fallback: when a registered weight and a supported shape select it,
-/// it runs under either dispatch.
+/// which is not a fallback).
 pub fn gemm_bf16_into_with(
     ctx: &MusaContext,
     activation: &Tensor,
@@ -91,7 +88,7 @@ fn require_contraction(
     Ok((rows, inner, cols))
 }
 
-/// `[M, K] @ [K, N] -> [M, N]` through native MP22 assembly or a vendor provider.
+/// `[M, K] @ [K, N] -> [M, N]` through a vendor provider.
 ///
 /// # Layout
 /// Row-major `D = A @ B` is computed through the column-major identity
@@ -126,16 +123,6 @@ fn launch(
     cols: usize,
     tactic: TacticDispatch,
 ) -> Result<()> {
-    let assembly = if super::in_decode_scope() {
-        super::assembly::launch(ctx, activation, weight, output, rows, cols, inner)?
-    } else if super::assembly::launch_exact(ctx, activation, weight, output, rows, cols, inner)? {
-        true
-    } else {
-        super::assembly::launch_encode(ctx, activation, weight, output, rows, cols, inner)?
-    };
-    if assembly {
-        return Ok(());
-    }
     let tuning = ctx.tuning();
     let decision = choose_bf16(
         tuning.bf16_provider(rows, cols, inner),
@@ -514,9 +501,9 @@ mod tests {
     }
 
     /// `allow_fallback = false` must not return success for a shape no record
-    /// covers. `(3, 5, 2)` is outside the assembly's `k % 32` rule, so the
-    /// provider path is the one under test; the context starts with an empty
-    /// inference session.
+    /// covers. `(3, 5, 2)` reaches no measured provider record, so the provider
+    /// path is the one under test; the context starts with an empty inference
+    /// session.
     #[test]
     #[ignore = "needs a MUSA device"]
     fn a_required_exact_tactic_is_refused_without_a_record() {

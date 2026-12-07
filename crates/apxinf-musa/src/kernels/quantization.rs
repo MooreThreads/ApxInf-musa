@@ -5,7 +5,7 @@
 //! convert to E4M3. There is no reduction and no scale vector, which is what
 //! keeps the quantizer's cost close to its traffic; compare the W8A8 row
 //! quantizer in [`super::gemm::w8a8`], which measures an amax per row and
-//! writes an FP16 scale vector for the `s8mma` tiles.
+//! writes an FP16 scale vector for the INT8 path.
 //!
 //! Both F16 and BF16 inputs are served because the two call sites differ by
 //! design: weights are rounded to F16 before quantization (the CUDA static-FP8

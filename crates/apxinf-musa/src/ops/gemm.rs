@@ -484,7 +484,8 @@ fn admit_gemm_epilogue(args: &GemmArgs<'_>, operation: &str, temporaries: usize)
     } else {
         0
     };
-    args.policy.admit(operation, temporaries * output_bytes + activation_bytes)?;
+    args.policy
+        .admit(operation, temporaries * output_bytes + activation_bytes)?;
     Ok(())
 }
 

@@ -277,7 +277,7 @@ The MUSA implementation is a self-contained backend-native port under
 grids, explicit processor-owned initial noise, and preprocessed tensors from
 the official processor. BF16 runs on every generation; calibrated static
 FP8 runs only on native-E4M3 hardware (`MP31`, S5000/S4000) and is rejected at
-load on `MP22` and on builds without the muDNN FP8 route. INT8 is rejected on
+load on `MP22` and on builds without the vendor FP8 route. INT8 is rejected on
 MUSA. `model_variant="auto"` stays BF16; FP8 is an explicit choice that requires
 a calibration profile matching the weights and processor resources.
 
@@ -429,8 +429,8 @@ The kernel predicates cover 129/141/145/255/256 tokens; end-to-end validation
 is limited to the measured 145-token profile. Shapes outside an exact
 optimization predicate remain on the model-neutral GEMM, attention,
 normalization, and RoPE fallbacks; 145 is a measured profile, not a required
-constant. MUSA-specific assembly images are selected inside the backend
-dispatcher and never by model-layer kernel names.
+constant. Kernel selection happens inside the backend dispatcher and never by
+model-layer kernel names.
 
 On MUSA, the shared LIBERO evaluator uses the GR00T state adapter and the
 checkpoint's official processor:

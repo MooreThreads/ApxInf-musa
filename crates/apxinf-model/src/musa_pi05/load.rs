@@ -179,10 +179,9 @@ pub(crate) fn load_model_runner(
                 None => Pi05Weights::from_safetensors(&config, path)?,
             };
             let weights = Arc::new(Bf16Weights::from_host(&host_weights, &*backend)?);
-            // Bound peak memory: the decode layouts are materialised from here, and
-            // there is no reason for them to meet a live FP32 copy of the checkpoint.
+            // Bound peak memory: the device copy is materialised from here, and
+            // there is no reason for it to meet a live FP32 copy of the checkpoint.
             drop(host_weights);
-            weights.prepare_assembly_weights(&backend)?;
             let time_embeddings = upload_time_embeddings_bf16(&config, &*backend)?;
             ModelVariant::Bf16 {
                 model: build_bf16_model_with_policies(

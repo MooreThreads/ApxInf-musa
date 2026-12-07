@@ -1,4 +1,4 @@
-//! Tight device parity for the shared kernels behind the 5b7d172 regression.
+//! Tight device parity for the shared kernels behind an earlier fast-transcendental regression.
 //!
 //! The kernel-level tests in `src/kernels/{activation,attention}.rs` compare
 //! against a host reference at 1%-of-peak, which is the right bound for a

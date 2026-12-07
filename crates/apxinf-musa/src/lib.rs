@@ -76,22 +76,13 @@ pub const TILELANG_AVAILABLE: bool = cfg!(tilelang_available);
 /// The offload architecture this build targeted, e.g. `mp_22`.
 pub const MUSA_ARCH: &str = env!("APXINF_MUSA_ARCH");
 
-/// The generation `kernels/asm/`'s D256 attention assembly is written for.
-///
-/// A build-script constant, not a literal here: `build.rs` decides whether to
-/// assemble with it and `kernels::attention` decides whether to launch with it,
-/// and a copy in each place could drift into "the assembly was assembled for a
-/// generation the launcher never asks about".
-pub const ASSEMBLY_ARCH: &str = env!("APXINF_MUSA_ASSEMBLY_ARCH");
-
 /// The generation the vendored FMHA in `kernels/mutlass_fmha/` is written for.
 ///
-/// Same reason as [`ASSEMBLY_ARCH`]: it is used as a match pattern on the
-/// launch path and as a gate in the build script.
+/// Same reason as [`MUSA_ARCH`]: it is used as a match pattern on the launch
+/// path and as a gate in the build script.
 pub const VENDOR_FMHA_ARCH: &str = env!("APXINF_MUSA_VENDOR_FMHA_ARCH");
 
-/// Which D256 attention kernel this build has: `"assembly"`, `"mutlass"` or
-/// `"unsupported"`.
+/// Which D256 attention kernel this build has: `"mutlass"` or `"unsupported"`.
 ///
 /// **The answer, not the inputs.** `build.rs` runs
 /// `build_support::musa_arch::d256_route` — the one place the rule is written —
@@ -109,10 +100,7 @@ pub const D256_ROUTE: &str = env!("APXINF_MUSA_D256_ROUTE");
 /// disagreeing. Checked here, at compile time, because that is the only place
 /// the two are guaranteed to meet.
 const _: () = {
-    if !matches!(
-        D256_ROUTE.as_bytes(),
-        b"assembly" | b"mutlass" | b"unsupported"
-    ) {
+    if !matches!(D256_ROUTE.as_bytes(), b"mutlass" | b"unsupported") {
         panic!("build.rs published a D256 route this crate does not understand");
     }
 };

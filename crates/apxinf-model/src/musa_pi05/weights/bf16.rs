@@ -39,21 +39,21 @@ mod linear {
             let bias = if linears.iter().all(|linear| linear.bias.is_none()) {
                 None
             } else if linears.iter().all(|linear| linear.bias.is_some()) {
-                Some(backend::to_device(context, &concat_biases_bf16(
-                    &linears
-                        .iter()
-                        .map(|linear| linear.bias.as_ref().unwrap())
-                        .collect::<Vec<_>>(),
-                )?)?)
+                Some(backend::to_device(
+                    context,
+                    &concat_biases_bf16(
+                        &linears
+                            .iter()
+                            .map(|linear| linear.bias.as_ref().unwrap())
+                            .collect::<Vec<_>>(),
+                    )?,
+                )?)
             } else {
                 return Err(Error::Other(
                     "cannot pack BF16 projections with mixed bias presence".into(),
                 ));
             };
-            Ok(Self {
-                weight,
-                bias,
-            })
+            Ok(Self { weight, bias })
         }
     }
 
@@ -102,10 +102,7 @@ mod linear {
                 v.bias.as_ref().unwrap(),
             ])
             .unwrap();
-            assert_eq!(
-                biases.to_f32_vec().unwrap(),
-                vec![1., 2., 3., 4.]
-            );
+            assert_eq!(biases.to_f32_vec().unwrap(), vec![1., 2., 3., 4.]);
         }
 
         /// The fast path in `bf16_to_device` skips a BF16 -> F32 -> BF16
@@ -151,8 +148,8 @@ mod linear {
 pub use linear::*;
 // Fully materialized native-BF16 PI0.5 weights.
 
-use apxinf_core::{Result, Tensor};
 use crate::musa_pi05::backend::{self, Context};
+use apxinf_core::{Result, Tensor};
 
 use crate::musa_pi05::{
     ActionLayerWeights, AdaRmsNormWeights, LanguageLayerWeights, LayerNormWeights, Pi05Weights,
@@ -214,38 +211,6 @@ pub struct Bf16Weights {
 }
 
 impl Bf16Weights {
-    /// Register the fixed weights the native assembly GEMM can take, and
-    /// prepare the decode layouts it needs.
-    ///
-    /// Called once from `load`, before any traversal: registration is refused
-    /// inside capture, and a weight left unregistered does not fail — it keeps
-    /// the vendor path, which is the silent outcome this exists to prevent.
-    ///
-    /// NN registration retains the canonical `[input, output]` storage as it
-    /// stands; NT also materialises a transposed copy. So this runs after the
-    /// host checkpoint is dropped, which is what keeps the transposes from
-    /// meeting a live FP32 copy of the model.
-    pub fn prepare_assembly_weights(&self, context: &Context) -> Result<()> {
-        // The encoder reads its weights in their stored layout, so the language
-        // projections are registered NN and cost no extra device memory.
-        for layer in &self.language_layers {
-            for linear in [&layer.qkv, &layer.output, &layer.gate_up, &layer.down] {
-                backend::gemm::prepare_bf16_nn_weight(context, &linear.weight)?;
-            }
-        }
-        for linear in [&self.action_in, &self.action_out] {
-            backend::gemm::prepare_bf16_nt_weight(context, &linear.weight)?;
-        }
-        for layer in &self.action_layers {
-            for linear in [&layer.qkv, &layer.output, &layer.down] {
-                backend::gemm::prepare_bf16_nt_weight(context, &linear.weight)?;
-            }
-            // The concatenated `[gate | up]` stays in its stored layout.
-            backend::gemm::prepare_bf16_nn_weight(context, &layer.gate_up.weight)?;
-        }
-        Ok(())
-    }
-
     pub fn from_host(weights: &Pi05Weights, backend: &Context) -> Result<Self> {
         Ok(Self {
             patch_embedding: Bf16LinearWeights::from_host(

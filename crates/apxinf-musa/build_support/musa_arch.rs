@@ -312,13 +312,6 @@ pub fn musa_version_number(musa_path: &Path) -> Option<(u32, u32)> {
     None
 }
 
-/// The generation the D256 attention assembly in `kernels/asm/` is written for.
-///
-/// The three `.asm` files are MP22 ISA and `llvm-mc` rejects their scheduling
-/// annotations on any other generation, so a build for another target has no
-/// image to load and does not try to assemble one.
-pub const ASSEMBLY_ARCH: &str = "mp_22";
-
 /// The generation the vendored FMHA in `kernels/mutlass_fmha/` was rendered and
 /// measured on.
 pub const VENDOR_FMHA_ARCH: &str = "mp_31";
@@ -327,8 +320,7 @@ pub const VENDOR_FMHA_ARCH: &str = "mp_31";
 ///
 /// `mp_31` (S5000/S4000) has E4M3 tensor-core MMA and muDNN ships the E4M3
 /// xmma kernels. `mp_22` has neither: its vendored MMA builder has no FP8 atom
-/// and the hardware's 8-bit GEMM path is the INT8 `s8mma` assembly. There is
-/// no emulation route.
+/// and the hardware's 8-bit GEMM path is INT8. There is no emulation route.
 pub const FP8_ARCH: &str = "mp_31";
 
 /// Which FP8 GEMM provider a build runs.
@@ -375,13 +367,10 @@ pub fn fp8_route(arch: &str) -> Fp8Route {
 /// Which D256 attention kernel a build runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum D256Route {
-    /// The MP22 assembly, loaded through the driver API by
-    /// `adapters/mubin_fa_adapter.mu`.
-    Assembly,
     /// The vendored mp_31 FMHA, launched by `adapters/mutlass_fa_adapter.mu`.
     Mutlass,
-    /// Neither is available to this build, so the operator reports itself as a
-    /// kernel gap instead of running something adjacent.
+    /// No D256 kernel is available to this build, so the operator reports
+    /// itself as a kernel gap instead of running something adjacent.
     Unsupported,
 }
 
@@ -395,7 +384,6 @@ impl D256Route {
     /// third possibility cannot become a silent fallback.
     pub const fn as_str(self) -> &'static str {
         match self {
-            D256Route::Assembly => "assembly",
             D256Route::Mutlass => "mutlass",
             D256Route::Unsupported => "unsupported",
         }
@@ -416,9 +404,7 @@ impl D256Route {
 /// and not sufficient — the frozen kernels are also gated on the toolkit they
 /// were measured with, which `build.rs` decides.
 pub fn d256_route(arch: &str, vendor_fmha_built: bool) -> D256Route {
-    if arch == ASSEMBLY_ARCH {
-        D256Route::Assembly
-    } else if arch == VENDOR_FMHA_ARCH && vendor_fmha_built {
+    if arch == VENDOR_FMHA_ARCH && vendor_fmha_built {
         D256Route::Mutlass
     } else {
         D256Route::Unsupported
@@ -475,7 +461,7 @@ mod tests {
     fn a_failed_probe_carries_musainfo_s_own_diagnostic() {
         let captured =
             "compiler: mcc\n\x1b[31merror: 'no MUSA-capable device is detected'(100) at \
-                        /go/build/musa_toolkit.cpp:130\x1b[0m\n\x1b[31merror: API returned error \
+                        /path/to/musa_toolkit.cpp:130\x1b[0m\n\x1b[31merror: API returned error \
                         code.\n";
         let reason = parse_musa_info(false, captured).unwrap_err();
         assert!(

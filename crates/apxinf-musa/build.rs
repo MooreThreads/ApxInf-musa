@@ -18,7 +18,7 @@ mod mcc;
 #[path = "build_support/musa_arch.rs"]
 mod musa_arch;
 
-use musa_arch::{ASSEMBLY_ARCH, VENDOR_FMHA_ARCH};
+use musa_arch::VENDOR_FMHA_ARCH;
 
 #[path = "build_support/host_math_shim.rs"]
 mod host_math_shim;
@@ -45,7 +45,7 @@ struct KernelTree {
     /// Whether the hash and the rerun watch descend into subdirectories.
     recursive: bool,
     /// Extensions `mcc` compiles from this tree. Empty means the tree is hashed
-    /// but not compiled — `kernels/asm` is assembled by `llvm-mc` instead.
+    /// but not compiled.
     compiled: &'static [&'static str],
     /// Extra `-I` roots, relative to the crate root.
     includes: &'static [&'static str],
@@ -88,8 +88,7 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
         // `#include`; a `.mu` dropped in here would be compiled by `mcc` as its
         // own translation unit, included by no adapter, and archived as kernels
         // nothing can reach — while the build id stays correct, so nothing would
-        // say so. `compiled` lists what this tree is expected to contain, and
-        // the `kernels/asm` entry below it says "not compiled" the same way.
+        // say so. `compiled` lists what this tree is expected to contain.
         compiled: &[],
         includes: &[],
         vendor_flags: false,
@@ -111,21 +110,10 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
         vendor_flags: false,
         only_with_vendor_fmha: &[],
     },
-    // The MP22 attention assembly, which is not compiled by `mcc` but still has
-    // to be in the hash: its bytes decide what the backend runs, so a change to
-    // it must produce a different kernel build id.
-    KernelTree {
-        path: "kernels/asm",
-        recursive: false,
-        compiled: &[],
-        includes: &[],
-        vendor_flags: false,
-        only_with_vendor_fmha: &[],
-    },
     // The TileLang operator definitions. gen.py compiles them into the
     // objects the tilelang section archives, so their bytes decide what the
-    // backend runs exactly as the assembly's do; not compiled here (the
-    // generator owns them) but hashed for the same reason as `kernels/asm`.
+    // backend runs; not compiled here (the generator owns them) but hashed
+    // for the same reason.
     // `py` left the NON_CODE_EXTENSIONS denylist for this; the tree is not
     // recursive so `generated/` outputs stay out of the id.
     KernelTree {
@@ -185,16 +173,16 @@ const WATCH_ONLY_FILES: &[&str] = &["build_support/host_math_shim/bits/math-vect
 /// is a missing operator, which reports itself by name, not a wrong number.
 const VENDOR_FMHA_MCC_MIN: (u32, u32) = (5, 2);
 
-/// MATE's own device flags for the vendored kernel, in MATE's order, from the
-/// `cuda_cflags` of the `build.ninja` MATE wrote when it first compiled it.
+/// MATE's own device flags for the vendored kernel, in MATE's order, as the
+/// MATE toolchain passes them for this template.
 ///
 /// These are **not** this repo's flags, and the difference is deliberate.
 /// `-Od3` is device `-O3` and `-O2` host, so the repo's `-O3` is not added on
 /// top; and `-fno-signed-zeros`, `-fmusa-flush-denormals-to-zero` and the two
-/// `-mllvm` switches are device-codegen settings whose effect this repo has
-/// measured on other kernels. Applying them to the whole kernel set would
-/// invalidate every recorded replay result at once, so they are scoped to the
-/// trees that were compiled with them.
+/// `-mllvm` switches are device-codegen settings that change how other kernels
+/// compile. Applying them to the whole kernel set would invalidate every
+/// recorded replay result at once, so they are scoped to the trees that were
+/// compiled with them.
 const VENDOR_FMHA_FLAGS: &[&str] = &[
     "-Od3",
     "-O2",
@@ -206,68 +194,6 @@ const VENDOR_FMHA_FLAGS: &[&str] = &[
     "-mtgpu-load-cluster-mutation=1",
     "-mllvm",
     "--num-dwords-of-load-in-mutation=64",
-];
-
-/// The MP22 attention and BF16 GEMM images, and their embedded C symbols.
-///
-/// Each is assembled and linked on its own: the three export the same kernel
-/// symbol `mate_fa_d256_mp22`, so which one runs is decided by which image the
-/// driver loaded, and they cannot share a translation unit.
-const MUBIN_VARIANTS: &[(&str, &str)] = &[
-    ("fa_d256_mp22", "kApxinfMusaFaD256Mp22Image"),
-    ("fa_d256_mp22_decode", "kApxinfMusaFaD256Mp22DecodeImage"),
-    ("fa_d256_mp22_splitkv", "kApxinfMusaFaD256Mp22SplitkvImage"),
-    ("asm_bf16bf16gemm_nt_tc_128_128x128_epilogue", "kMp22Bf16Nt128_128x128"),
-    ("asm_bf16bf16gemm_nt_tc_128_128x64_epilogue", "kMp22Bf16Nt128_128x64"),
-    ("asm_bf16bf16gemm_nt_tc_128_32x128_epilogue", "kMp22Bf16Nt128_32x128"),
-    ("asm_bf16bf16gemm_nt_tc_256_256x128_epilogue", "kMp22Bf16Nt256_256x128"),
-    ("asm_bf16bf16gemm_nt_tc_256_256x64_epilogue", "kMp22Bf16Nt256_256x64"),
-    ("asm_bf16bf16gemm_nt_tc_512_256x256_epilogue", "kMp22Bf16Nt512_256x256"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue", "kMp22Bf16Nn128_128x128"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x64_epilogue", "kMp22Bf16Nn128_128x64"),
-    ("asm_bf16bf16gemm_nn_tc_128_32x128_epilogue", "kMp22Bf16Nn128_32x128"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue", "kMp22Bf16Nn256_256x128"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x64_epilogue", "kMp22Bf16Nn256_256x64"),
-    ("asm_bf16bf16gemm_nn_tc_512_256x256_epilogue", "kMp22Bf16Nn512_256x256"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_wide_mfast", "kMp22Bf16Nn128_128x128WideMFast"),
-    ("asm_bf16bf16gemm_nn_tc_256_128x256_epilogue_wide_mfast", "kMp22Bf16Nn256_128x256WideMFast"),
-    ("asm_bf16bf16gemm_nn_tc_128_128x128_epilogue_normal_mfast", "kMp22Bf16Nn128_128x128NormalMFast"),
-    ("asm_bf16bf16gemm_nn_tc_256_256x128_epilogue_wide_nfast", "kMp22Bf16Nn256_256x128WideNFast"),
-];
-
-/// The MP22 INT8 (w8a8) GEMM tiles, and the C symbol each becomes.
-///
-/// Rendered from `kernels/qint8_mma_tiles/templates/` in the NN layout with
-/// `io_dtype=int8` and a local template patch that gives the epilogue a BF16
-/// output (the upstream `output_dtype=half` configuration packed FP16), and
-/// checked in beside the BF16 tiles. These are the muDNN QY2 `s8mma`
-/// convolution templates configured as a 1x1 GEMM, so they consume `A[m,k]`
-/// (INT8), `B[n,k]` (INT8, **output-major**) and per-row and per-column FP16
-/// scales, and write `D[m,n]` in **BF16** -- the contract's output, no
-/// widening pass. The final image is the 256x128 tile with M-fast block
-/// traversal, reproduced by `aot/export_qint8_mfast.py`.
-/// **The order is load-bearing**:
-/// `adapters/qint8_gemm_adapter.mu`'s `kTiles` and
-/// `src/kernels/gemm/qint8_tiles.rs`'s `QINT8_TILES` are indexed by the same
-/// position.
-const QINT8_ASM_VARIANTS: &[(&str, &str)] = &[
-    ("qint8_256x128", "kApxinfMusaQint8Gemm256x128Image"),
-    ("qint8_256x256", "kApxinfMusaQint8Gemm256x256Image"),
-    ("qint8_128x128", "kApxinfMusaQint8Gemm128x128Image"),
-    ("qint8_256x64", "kApxinfMusaQint8Gemm256x64Image"),
-    ("qint8_32x128", "kApxinfMusaQint8Gemm32x128Image"),
-    ("qint8_32x64", "kApxinfMusaQint8Gemm32x64Image"),
-    (
-        "qint8_256x128_mfast",
-        "kApxinfMusaQint8Gemm256x128MfastImage",
-    ),
-];
-
-// Separate from the convolution tile ABI: these use the BF16 GEMM ABI with
-// INT8 inputs, FP16 scales and a fused BF16 dequantization epilogue.
-const QINT8_GEMM_ASM_VARIANTS: &[(&str, &str)] = &[
-    ("qint8_gemm_nt_32x128", "kQint8GemmNt"),
-    ("qint8_gemm_nn_32x128", "kQint8GemmNn"),
 ];
 
 fn hash_bytes(hash: &mut u128, bytes: &[u8]) {
@@ -287,17 +213,36 @@ fn hash_bytes(hash: &mut u128, bytes: &[u8]) {
 /// edit retires a build it could not have changed — which costs a rebuild and
 /// nothing else.
 const NON_CODE_EXTENSIONS: &[&str] = &[
-    "md", "rst", "txt", "json", "toml", "ini", "cfg", "yaml", "yml", "csv", "log", "patch",
-    "diff", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf", "gitignore",
+    "md",
+    "rst",
+    "txt",
+    "json",
+    "toml",
+    "ini",
+    "cfg",
+    "yaml",
+    "yml",
+    "csv",
+    "log",
+    "patch",
+    "diff",
+    "sh",
+    "bash",
+    "png",
+    "jpg",
+    "jpeg",
+    "svg",
+    "pdf",
+    "gitignore",
 ];
 
 /// Whether a file can reach code generation, and so whether its bytes belong in
 /// the kernel build id.
 ///
 /// The rule is not "everything in the tree": a citation correction in
-/// `kernels/asm/README.md` would otherwise rewrite the kernel build id —
+/// `adapters/README.md` would otherwise rewrite the kernel build id —
 /// retiring the machine's tactic database and moving the last digits of the
-/// recorded cosine — for a file the assembler never reads. A reader of a build
+/// recorded cosine — for a file the compiler never reads. A reader of a build
 /// id is asking what device code this build produced; documentation is not part
 /// of that answer.
 ///
@@ -553,10 +498,9 @@ fn main() {
     });
     println!("cargo:rustc-env=APXINF_KERNEL_BUILD_ID={build_id}");
 
-    // The architecture strings the Rust side compares against, so the constants
-    // that decide what this binary launches have one definition shared by the
+    // The architecture string the Rust side compares against, so the constant
+    // that decides what this binary launches has one definition shared by the
     // build script and the library rather than a copy in each.
-    println!("cargo:rustc-env=APXINF_MUSA_ASSEMBLY_ARCH={ASSEMBLY_ARCH}");
     println!("cargo:rustc-env=APXINF_MUSA_VENDOR_FMHA_ARCH={VENDOR_FMHA_ARCH}");
 
     // The routing decision itself, not the inputs to it. `kernels/attention.rs`
@@ -605,18 +549,16 @@ fn main() {
 
     for directory in &library_directories {
         println!("cargo:rustc-link-search=native={}", directory.display());
-        println!("cargo:rustc-link-arg=-Wl,-rpath-link={}", directory.display());
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath-link={}",
+            directory.display()
+        );
     }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mutlass_fmha = vendor_fmha_available(&arch, &musa_path);
-    emit_mubin_images(&musa_path, &arch, &manifest_dir, &out_dir);
-    let tilelang_objects = tilelang_kernels(
-        &manifest_dir,
-        &out_dir,
-        &mcc,
-        Some(arch.mcc_arch.as_str()),
-    );
+    let tilelang_objects =
+        tilelang_kernels(&manifest_dir, &out_dir, &mcc, Some(arch.mcc_arch.as_str()));
     compile_kernels(
         &mcc,
         &include_dir,
@@ -713,8 +655,7 @@ fn build_mttx_client(musa_path: &Path, manifest_dir: &Path, out_dir: &Path) {
 /// reported in **one** message, and only when this target has no D256 route at
 /// all — `musa_arch::d256_route`, the same function the Rust side routes with.
 /// A build that announces a gap it does not have is as misleading as one that
-/// hides a gap it does: mp_22 says nothing here, because its own assembly serves
-/// the operator.
+/// hides a gap it does: every target without a D256 route says so once, here.
 /// Whether this build may compile the vendored mp_31 FMHA, or why not.
 ///
 /// Pure, and separate from [`vendor_fmha_available`] for a reason the build id
@@ -731,8 +672,7 @@ fn vendor_fmha_decision(
 ) -> std::result::Result<(), String> {
     if arch.mcc_arch != VENDOR_FMHA_ARCH {
         return Err(format!(
-            "the vendored FMHA is {VENDOR_FMHA_ARCH} device code and the vendored D256 \
-             assembly is {ASSEMBLY_ARCH} ISA; this build targets {}",
+            "the vendored FMHA is {VENDOR_FMHA_ARCH} device code; this build targets {}",
             arch.mcc_arch
         ));
     }
@@ -809,8 +749,7 @@ fn tilelang_kernels(
     // The toolchain is a requirement: a missing interpreter or a failed
     // generation stops the build naming the fix, rather than silently
     // producing a binary whose dispatch table expects absent symbols.
-    let python = std::env::var("APXINF_TILELANG_PYTHON")
-        .unwrap_or_else(|_| "python3".to_string());
+    let python = std::env::var("APXINF_TILELANG_PYTHON").unwrap_or_else(|_| "python3".to_string());
     let gen = manifest_dir.join("tools/tilelang/gen.py");
     let mut command = std::process::Command::new(&python);
     command.arg("-B").arg(&gen).arg("--out").arg(&generated);
@@ -863,18 +802,14 @@ fn tilelang_kernels(
                      b: *mut core::ffi::c_void, partials: *mut core::ffi::c_void, \
                      stream: *mut core::ffi::c_void) -> i32;\n"
                 ));
-                decls.push_str(&format!(
-                    "    pub(super) fn {entry}_init() -> i32;\n"
-                ));
+                decls.push_str(&format!("    pub(super) fn {entry}_init() -> i32;\n"));
             } else {
                 decls.push_str(&format!(
                     "    pub(super) fn {entry}(partials: *mut core::ffi::c_void, \
                      a_scale: *mut core::ffi::c_void, b_scale: *mut core::ffi::c_void, \
                      out: *mut core::ffi::c_void, stream: *mut core::ffi::c_void) -> i32;\n"
                 ));
-                decls.push_str(&format!(
-                    "    pub(super) fn {entry}_init() -> i32;\n"
-                ));
+                decls.push_str(&format!("    pub(super) fn {entry}_init() -> i32;\n"));
             }
         }
         let part = entries["part"].as_str().unwrap();
@@ -885,7 +820,9 @@ fn tilelang_kernels(
              reduce: {reduce}, reduce_init: {reduce}_init, \
              part_ready: AtomicBool::new(false), \
              reduce_ready: AtomicBool::new(false) }},\n",
-            m = shape[0], n = shape[1], k = shape[2],
+            m = shape[0],
+            n = shape[1],
+            k = shape[2],
             scratch = artifact["scratch_bytes"].as_u64().unwrap_or(0),
         ));
     }
@@ -1023,8 +960,6 @@ fn compile_kernels(
             .arg("-fPIC")
             .arg(format!("-I{}", include_dir.display()))
             .arg(format!("-I{}", manifest_dir.join("kernels").display()))
-            // For the generated `mubin_images.h` the attention adapter includes.
-            .arg(format!("-I{}", out_dir.display()))
             .arg(format!("-DAPXINF_KERNEL_BUILD_ID=\"{}\"", env_build_id()))
             .arg(source)
             .arg("-o")
@@ -1066,7 +1001,7 @@ fn compile_kernels(
 
     // TileLang kernels arrive pre-compiled by `tilelang_kernels` above; they
     // join the same static archive so the linked extension carries them exactly
-    // like the asm and MUSA-C objects.
+    // like the MUSA-C objects.
     objects.append(&mut tilelang_objects);
 
     let archive = out_dir.join("libapxinf_musa_kernels.a");
@@ -1094,130 +1029,6 @@ fn compile_kernels(
     }
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=apxinf_musa_kernels");
-}
-
-/// Assemble the MP22 attention kernels and emit them as C byte arrays.
-///
-/// `mcc` cannot take assembly, and the driver wants a loadable module rather
-/// than a linked symbol, so these go through the toolkit's own `llvm-mc` and
-/// `lld` — the same two commands the assembly's upstream JIT runs. The images
-/// are emitted as a generated header rather than kept as files so nothing has
-/// to find them at run time; `adapters/mubin_fa_adapter.mu` includes the header
-/// and hands the bytes to `muModuleLoadData`.
-///
-/// A missing assembler or a failed assembly emits empty arrays and a warning
-/// instead of failing the build: the crate still compiles everywhere the rest
-/// of the toolkit does, and the adapter reports the gap by name when the
-/// operator is actually called. Failing the build here would take out the
-/// whole backend over one operator.
-fn emit_mubin_images(
-    musa_path: &Path,
-    arch: &musa_arch::MusaArch,
-    manifest_dir: &Path,
-    out_dir: &Path,
-) {
-    let asm_dir = manifest_dir.join("kernels/asm");
-    let assembler = musa_path.join("bin/llvm-mc");
-    let linker = musa_path.join("bin/lld");
-
-    let mut header = String::from(
-        "/* Generated by crates/apxinf-musa/build.rs from kernels/asm sources. Do not edit. */\n\
-         #ifndef APXINF_MUSA_MUBIN_IMAGES_H\n\
-         #define APXINF_MUSA_MUBIN_IMAGES_H\n\n",
-    );
-    // Whether to assemble is a property of the target, decided before the
-    // assembler is asked anything. The `.asm` files are MP22 ISA and
-    // `llvm-mc` rejects their scheduling annotations on every other generation,
-    // so on a non-mp_22 target the only thing running it produces is a failure
-    // message that says "assembling failed" about a build that was never going
-    // to assemble anything — a warning that trains its readers to skip warnings,
-    // and that reads like a broken toolchain rather than a different ISA.
-    //
-    // The arrays are still emitted, empty, because `mubin_fa_adapter.mu` is
-    // compiled on every target: `ffi::mubin::apxinf_musa_fa_d256` is reachable
-    // whenever the crate is, and the adapter answers "the image is empty" by
-    // name if anything reaches it.
-    let assembles_here = arch.mcc_arch == ASSEMBLY_ARCH;
-    let mut usable = assembles_here && assembler.is_file() && linker.is_file();
-    if assembles_here && !usable {
-        println!(
-            "cargo:warning=MUSA assembly: {} or {} is missing — \
-             MP22 attention/GEMM images are unavailable",
-            assembler.display(),
-            linker.display()
-        );
-    }
-
-    for (name, symbol) in MUBIN_VARIANTS
-        .iter()
-        .chain(QINT8_ASM_VARIANTS.iter())
-        .chain(QINT8_GEMM_ASM_VARIANTS.iter())
-    {
-        let source = asm_dir.join(format!("{name}.asm"));
-        let object = out_dir.join(format!("{name}.o"));
-        let image = out_dir.join(format!("{name}.mubin"));
-        let mut bytes = Vec::new();
-
-        if usable {
-            // `-mcpu` takes the same arch string as `--offload-arch`, so the
-            // assembly follows APXINF_MUSA_ARCH rather than assuming mp_22.
-            let assembled = Command::new(&assembler)
-                .args(["--arch=mtgpu", "--filetype=obj"])
-                .arg(format!("-mcpu={}", arch.mcc_arch))
-                .arg(&source)
-                .arg("-o")
-                .arg(&object)
-                .status();
-            let linked = assembled
-                .as_ref()
-                .ok()
-                .filter(|status| status.success())
-                .map(|_| {
-                    Command::new(&linker)
-                        .args(["-flavor", "gnu", "--no-undefined", "-shared"])
-                        .arg(&object)
-                        .arg("-o")
-                        .arg(&image)
-                        .status()
-                });
-            match linked {
-                Some(Ok(status)) if status.success() => match std::fs::read(&image) {
-                    Ok(read) => bytes = read,
-                    Err(error) => {
-                        println!("cargo:warning=cannot read {}: {error}", image.display())
-                    }
-                },
-                _ => println!(
-                    "cargo:warning=MUSA assembly: assembling {} failed",
-                    source.display()
-                ),
-            }
-        }
-
-        if bytes.is_empty() {
-            usable = false;
-            header.push_str(&format!("static const unsigned char {symbol}[] = {{0}};\n"));
-        } else {
-            header.push_str(&format!("static const unsigned char {symbol}[] = {{"));
-            for (index, byte) in bytes.iter().enumerate() {
-                if index % 16 == 0 {
-                    header.push_str("\n    ");
-                }
-                header.push_str(&format!("0x{byte:02x},"));
-            }
-            header.push_str("\n};\n");
-        }
-        header.push_str(&format!(
-            "static const unsigned long {symbol}Size = {};\n\n",
-            bytes.len()
-        ));
-    }
-
-    header.push_str("#endif\n");
-    let path = out_dir.join("mubin_images.h");
-    if let Err(error) = std::fs::write(&path, header) {
-        println!("cargo:warning=cannot write {}: {error}", path.display());
-    }
 }
 
 fn env_build_id() -> String {

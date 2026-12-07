@@ -6,7 +6,7 @@ its published mubin map carries head dimensions 128 and 192x128 only, and every
 d256 attention on mp_31 is JIT-compiled from a C++ template at first call. So
 the port vendors the render and the headers it includes.
 
-This script is the whole of the transform. Given a `.mu` from MATE's cache it
+This script is the whole of the transform. Given a `.mu` rendered by MATE, it
 emits the file that is checked in, and the only thing it changes is the host
 entry: the includes lose `tvm_ffi` and `op_utils.hpp` (the entry was a tvm_ffi
 function and those are the only consumers of the closure), `using namespace tvm`

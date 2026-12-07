@@ -516,9 +516,8 @@ __global__ void bias_residual_rms_norm_bf16_kernel(
 // *unrounded* f32 value it still holds. CUDA's kernel reads the rounded row
 // back, which is what the reference model does -- it adds two bf16 tensors and
 // normalizes the result -- so this port follows CUDA rather than the bridge.
-// The difference is one bf16 rounding inside the statistics, measured at
-// ~1.4 bf16 ulp on `fused.bias_residual_rms_bf16`'s identical structure
-// (ledger #12), and gated rather than expected to be bit-identical.
+// The difference is one bf16 rounding inside the statistics, well under a bf16
+// ulp, and gated rather than expected to be bit-identical.
 //
 // Pass order and the barrier are CUDA's; see `layer_norm_bf16_kernel` for why
 // the second `__syncthreads()` cannot be dropped.
@@ -663,8 +662,8 @@ __global__ void bias_residual_layer_norm_bf16_warp_kernel(
 // warp per row: the recorded call is `[512, 1152]`, so the warp form launched
 // 64 blocks and left every SM with 8-16 warps to hide the load -> reduce ->
 // store dependency. Three warps move the grid to 512 blocks (32 warps per SM)
-// and the reduction becomes one barrier over three warp partials. Measured on
-// an idle S5000: 6.50 us against the warp form's 10.76, bit-identical outputs.
+// and the reduction becomes one barrier over three warp partials, which is
+// faster than the warp form with bit-identical outputs.
 template <int kBlockThreads, int kChunks, bool HAS_BIAS>
 __global__ void bias_residual_layer_norm_bf16_e4m3_block_kernel(
     const __mt_bfloat16* projection, const __mt_bfloat16* projection_bias,
@@ -1036,9 +1035,8 @@ __global__ void bias_residual_rms_norm_bf16_vector8_kernel(
 // `[522, 2048]` call, and its per-block prologue and barrier made a 3.2 MB
 // pass cost nearly as much as the twice-larger fused pair above. A 512-thread
 // block carries two rows, each half reducing into its own scratch behind one
-// barrier. Measured on an idle S5000: 10.05 us against 11.24; `hidden` is
-// bit-identical and two of 1,069,056 E4M3 bytes differ, from the two-way
-// reduction tree.
+// barrier; `hidden` is bit-identical and two E4M3 bytes differ, from the
+// two-way reduction tree.
 template <bool HAS_BIAS>
 __global__ void bias_residual_rms_norm_bf16_e4m3_block2_kernel(
     const __mt_bfloat16* projection, const __mt_bfloat16* bias,

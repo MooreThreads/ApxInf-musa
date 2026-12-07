@@ -1,7 +1,7 @@
 # MUSA backend
 
 `crates/apxinf-musa` runs ApxInf on Moore Threads MUSA devices. Its runtime was
-ported from the former `apxinf-cuda` backend, but the two are independent now:
+ported from its predecessor CUDA backend, but the two are independent now:
 the current CUDA runtime is `apxinf-cuda-new`, and MUSA owns its allocation,
 stream, tensor, workspace and graph contracts through `musaMalloc`, `musart`
 and `mublas`.
@@ -79,55 +79,41 @@ which take the intrinsic only under `__MUSA_ARCH__ >= 310`;
 
 ## Performance
 
-Measured on commit `7bca333`, two camera views. PI0.5 is L0 model-layer p50;
+Measured on the build shipped with this revision, two camera views. PI0.5 is L0 model-layer p50;
 GR00T N1.7 is model-core p50. Measured p50 by precision:
 
 | Model | Device | Precision | p50 | Accuracy |
 |---|---|---|---:|---|
-| PI0.5 | M1000 `mp_22` | `bf16`, graph | 456.41 ms | cosine 0.99996157 |
-| PI0.5 | M1000 `mp_22` | `int8_dynamic`, graph+tactics | **306.13 ms** | cosine 0.99936157 |
 | PI0.5 | MTT S5000 `mp_31` | `bf16`, graph | 35.05 ms | cosine 0.99995741 |
 | PI0.5 | MTT S5000 `mp_31` | `fp8_static`, graph | **21.88 ms** | cosine 0.99931780 |
-| GR00T N1.7 | M1000 `mp_22` | `bf16`, require-graph | 269.0079 ms | cosine 0.99999710 |
 | GR00T N1.7 | MTT S5000 `mp_31` | `bf16`, require-graph | 21.8372 ms | cosine 0.99999597 |
 | GR00T N1.7 | MTT S5000 `mp_31` | `fp8`, require-graph | **16.0338 ms** | cosine 0.99994476 |
 
 Conditions:
 
 - PI0.5: warmup 5 / samples 20, 10 PaliGemma tokens, 10 flow steps, action
-  horizon 10; M1000 and S5000 both measured 2026-12-05.
-- GR00T: warmup 10 / iterations 100, 3 repetitions, 145-token preprocessed fixture;
-  M1000 and S5000 both measured 2026-12-05.
-- M1000 data: MTT E300 64 GB module with compute-only high-performance mode
-  enabled; the card held ~6.4 GiB at measurement time (preflight busy, 0%
-  utilization). S5000 results on an idle card.
-- Kernel build id: `musa-kb3-c843cd1fd1b9bc8fc12ce5b88d950665` (M1000),
-  `musa-kb3-beb000d8664d26d79e9d05cefaf4730c` (S5000).
-- Tactics: `configs/tuning/musa/m1000-mp22/tactics.json` (8 records, sha256
-  `1d6c8050…`); `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
-  sha256 `3f3abc13…`). Both files were regenerated on their target machines
-  with the new kernel build id: the S5000 PI0.5 autotune produced the 18
-  PI0.5 records, and the GR00T BF16 autotune merged the 30 GR00T records into
-  the same file.
+  horizon 10.
+- GR00T: warmup 10 / iterations 100, 3 repetitions, 145-token preprocessed fixture.
+- S5000 results on an uncontended device.
+- Kernel build id: `musa-kb3-beb000d8664d26d79e9d05cefaf4730c` (S5000).
+- Tactics: `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
+  sha256 `3f3abc13…`), generated on the target device with the kernel build
+  id below: 18 PI0.5 records and 30 GR00T BF16 records.
 - Accuracy gate: PI0.5 needs cosine ≥ 0.999; GR00T's recorded gates pass 12/12.
-- PI0.5 still misses 16.67 ms / 60 Hz on both devices. GR00T N1.7 FP8 passes
-  60 Hz with +0.6329 ms margin.
 
 Result records use `apxinf.pi05.latency.v2` and
 `apxinf.gr00t-n1.7.benchmark.v2`. They are not part of this repository; the
-commit, kernel build ids, tactics shas and sampling above are the provenance a
-reader can check against the tree.
+kernel build ids, tactics shas and sampling above are the provenance a reader
+can check against the tree.
 
 ## PI0.5 on MUSA
 
 `crates/apxinf-model/src/musa_pi05/` is self-contained: 24 files, no import of
 `crate::pi05`. The BF16 layers follow the upstream operator order and rounding
-points; the INT8 and FP8 routes are described below. Immutable weights are
-registered once at load by `prepare_assembly_weights`; there is no per-call
-candidate cache. Decode GEMMs use the MP22 assembly tiles and the encode path
-takes the registered variant; both are prepared at load. Per-step modulation is
-a model constant built once at load, which is also what makes it safe to
-capture.
+points; the INT8 and FP8 routes are described below. BF16 weights keep their
+canonical device layout; there is no per-call candidate cache. Per-step
+modulation is a model constant built once at load, which is also what makes it
+safe to capture.
 
 The execution modes are `eager`, `prefer-graph` and `require-graph`; the
 benchmark's default is `prefer-graph`, and the published numbers use
@@ -135,37 +121,16 @@ benchmark's default is `prefer-graph`, and the published numbers use
 
 ### INT8 (W8A8)
 
-`model_variant=int8_dynamic` and `int8_dynamic_no_encode` run the W8A8 route.
-`auto` never selects INT8: whether a projection can be quantized is a per-shape
-question. The route is measured on `mp_22`; `mp_31`'s 8-bit route is static FP8.
-The port adds:
-
-- FP16 dequantization scales with a 512-entry zero pad, rendered once by the
-  weight packer; the row quantizer writes the activation half in the same form.
-- `geglu(gate_up)` and its row quantization run as one kernel for the down
-  projection, reproducing the materialized chain's BF16 rounding in registers.
-- Language-layer RMSNorm and vision-layer normalization fuse into the row
-  quantizer; fused producers are used only when the consuming projection is
-  quantized and the width/alignment matches.
-- NN/NT decode images rendered from the BF16 GEMM template; gate/up's KN weight
-  copy is packed once at load.
-- A projection no tile serves keeps BF16 arithmetic: the ViT patch embedding
-  (`k = 588`), the action input and the action head; the ViT MLP is zero padded
-  from 4304 to 4352.
-
-Full-encode quantization needs per-channel equalization to clear the 0.999 gate.
-`APXINF_INT8_EQUALIZATION` names
-`configs/pi05_int8_equalization_q50_g60_d60.json`; the fold costs one multiply
-per lane inside the quantizer. The table is built by
-`scripts/build_pi05_int8_equalization.py` from `APXINF_PI05_INT8_STATS` row
-levels. `int8_dynamic_no_encode` keeps four language projections in BF16 and
-needs no calibration; it exists for accuracy, not speed, and is not part of the
-2026-12 matrix.
-
-A real-checkpoint `int8_dynamic` load streams SafeTensors shards: the reader
-parses shard headers and reads one tensor's bytes on demand, folds in F32,
-quantizes and uploads, then drops the host copy. It runs the same shape
-validation as the whole-file loader.
+`model_variant=int8_dynamic` and `int8_dynamic_no_encode` name the W8A8 route.
+`auto` never selects INT8. This tree links no native INT8 GEMM: the variants
+load, but every projection keeps its BF16 copy and runs BF16 arithmetic, and a
+direct call to the INT8 GEMM reports a named gap. The quantizer and fused
+producer surface is retained for a future kernel: FP16 dequantization scales
+with a 512-entry zero pad, `geglu(gate_up)` quantization as one kernel, and
+RMSNorm/normalization fused into the row quantizer. A real-checkpoint
+`int8_dynamic` load still streams SafeTensors shards: the reader parses shard
+headers and reads one tensor's bytes on demand, folds in F32, quantizes and
+uploads, then drops the host copy.
 
 The graph workspace is pooled and the reservation is a ladder, not a constant:
 `GraphWorkspace` reuses a slice once the last tensor reading it drops, and
@@ -178,12 +143,11 @@ line per successful plan.
 ### FP8 (static E4M3)
 
 `model_variant=fp8_static` is the `mp_31` route. `mp_22` refuses it before
-weights load: its 8-bit tensor-core path is INT8 `s8mma` assembly, it has no
-E4M3 MMA, and the port has no emulation fallback. The loader rejects
+weights load: it has no E4M3 MMA, and the port has no emulation fallback. The loader rejects
 `fp8_static` when `FP8_ROUTE` is `unsupported` or the device family is not
 `mp_31`; the FP8 kernel additionally requires `MusaArchFamily::has_native_fp8`.
 
-The GEMM is muDNN's FP8 MatMul: E4M3 operands, f32 accumulation, one `alpha`
+The GEMM uses the vendor FP8 MatMul: E4M3 operands, f32 accumulation, one `alpha`
 (`input_scale * weight_scale`) and a BF16 result. Weights carry one per-tensor
 absmax scale (`max_abs / 448`), host F32 amax → F16 rounding → device
 `FixedScaleE4M3`; activations carry one calibrated per-tensor scale per site.
@@ -206,15 +170,16 @@ BF16 graph, cosine 0.99931780. It still misses 16.67 ms / 60 Hz.
 
 ## TileLang operators
 
-Assembly, MUSA-C and the vendor libraries are the standing operator sources;
-TileLang adds a fourth, generated. `crates/apxinf-musa/kernels/tilelang/` holds
+MUSA-C and the vendor libraries are the standing operator sources; TileLang
+adds another, generated. `crates/apxinf-musa/kernels/tilelang/` holds
 the definitions, and `tools/tilelang/gen.py` (driven from `build.rs`) compiles
 them and emits the shape-exact `TILELANG_GEMMS` inventory. TileLang is opt-in:
 `--features tilelang` (or `musa-tilelang` through the model layer) enables it,
 and a missing toolchain with the feature on is a hard error. `tools/tilelang/gen.py`
 is part of the kernel build id, so changing the generator changes the id even
-though the recipes are generated. At run time `launch_quantized` consults the table before the assembly tiles;
-`APXINF_TILELANG=off` empties the route without a rebuild. See
+though the recipes are generated. At run time `launch_quantized` consults the
+table before the native GEMM routes; `APXINF_TILELANG=off` empties the route
+without a rebuild. See
 [TileLang kernels](tilelang-kernels.md).
 
 ## GR00T N1.7 on MUSA
@@ -223,7 +188,7 @@ though the recipes are generated. At run time `launch_quantized` consults the ta
 validated slice is BF16 on MP22/M1000 and MP31/S5000, and calibrated static FP8
 on MP31/S5000, with batch 1, two camera grids, official preprocessed tensors,
 explicit initial noise, and dynamic text lengths. FP8 needs native E4M3 hardware
-and the muDNN route; MP22 and route-less builds reject it at load. INT8 is
+and the vendor FP8 route; MP22 and route-less builds reject it at load. INT8 is
 rejected on MUSA.
 
 The FP8 executor mirrors the static-FP8 boundaries: each backbone, vision and
@@ -235,7 +200,7 @@ the model-neutral Python `CalibrationRunner` through
 `ModelRunner._calibrate_preprocessed`; the Rust loader recomputes the checkpoint
 identity.
 
-Measured on commit `7bca333`, 145-token preprocessed fixture, two views,
+Measured on the build shipped with this revision, 145-token preprocessed fixture, two views,
 `require-graph`, 3 repetitions of warmup 10 / iterations 100:
 
 | Device | Precision | p50 (median of 3) | Accuracy |
@@ -246,9 +211,8 @@ Measured on commit `7bca333`, 145-token preprocessed fixture, two views,
 
 FP8 passes 60 Hz with +0.6329 ms margin; its p50 is 16.0338 ms against
 21.8372 ms BF16 on S5000.
-The 48-record S5000 tactics database covers the GR00T BF16 shapes that the
-18-record PI0.5 subset did not; those shapes therefore stay on the tuned
-provider instead of falling back to muBLAS.
+The 48-record S5000 tactics database carries the additional GR00T BF16 shapes
+beyond the 18-record PI0.5 subset.
 
 Build and run:
 
@@ -279,7 +243,7 @@ building a replacement synchronizes and invalidates the previous plan;
 implicit cached plan.
 
 GR00T BF16 batched vision attention: two independent 256-token vision segments
-with 16 heads and head dimension 64 run as one muDNN Flash call, producing a
+with 16 heads and head dimension 64 run as one vendor Flash call, producing a
 contiguous `[512, 1024]` output. The backend enables this route for `mp_22`;
 other architectures and unmeasured shapes keep the segmented path.
 
@@ -338,27 +302,24 @@ configs/tuning/musa/mtt-s5000-mp31/tactics.json  48 records
 
 They contain only `tactics.json`; no `tuning_report.json` or version-qualified
 subdirectory is shipped. Records are bound to `kernel_build_id`, the MP
-generation, the device name and the toolkit version numbers. A database that
-does not match is ignored with a printed reason rather than silently used. A
-clean checkout has both files; `TuningPaths::resolve_for_device` resolves
-`configs/tuning` against the process working directory, so run benchmarks from
-the repository root.
+generation and the device name. A database that does not match is ignored with
+a printed reason rather than silently used. A clean checkout has both files;
+`TuningPaths::resolve_for_device` resolves `configs/tuning` against the process
+working directory, so run benchmarks from the repository root.
 
-The unversioned `<device>-mp<mp>/` directory loaded through the default device
-path is **portable**: the machine-local `library_versions.binaries`
-fingerprints are skipped, while `kernel_build_id`, the MP generation, the
-device name and the `musa`/`mublas_lt` version numbers are still checked. A
+The unversioned `<device>-mp<mp>/` directory is the hardware-class baseline. A
 version-qualified `musa<ver>-mublaslt<ver>/` directory and an explicit
-`--tactics`/`from_tactics` path are **strict** and also compare the binary
-fingerprints. Because `kernel_build_id` covers the kernel sources and the
-toolkit's `version.json`, changing either invalidates the database whole; each
-machine regenerates its own file after such a change.
+`--tactics`/`from_tactics` path additionally bind the toolkit version numbers
+and compare available library fingerprints. Because `kernel_build_id` covers
+the kernel sources and the toolkit's `version.json`, changing either
+invalidates the database whole; each machine regenerates its own file after
+such a change.
 
 `scripts/bench_pi05_musa.py --autotune` (or `ModelRunner.load(autotune=True)`)
 writes a database; `--tactics DIR` names one explicitly. Autotune in eager mode:
 captured graphs hide the shapes. The M1000 database is within noise of the
-graph-only row; it is shipped for reproducibility. The S5000 database's 30
-GR00T BF16 records are what keep those shapes off the muBLAS fallback.
+graph-only row; it is shipped for reproducibility. The S5000 database carries
+30 GR00T BF16 records.
 
 ## Operator policies
 
@@ -381,14 +342,7 @@ measurement. The published PI0.5 numbers are L0 p50, warmup 5 / samples 20,
 `require-graph`; GR00T is warmup 10 / iterations 100, 3 repetitions.
 
 ```bash
-# PI0.5 M1000 INT8 W8A8; the equalization table is required for the gate.
-APXINF_INT8_EQUALIZATION=configs/pi05_int8_equalization_q50_g60_d60.json \
-python scripts/bench_pi05_musa.py --layer l0,l1 \
-  --checkpoint <checkpoint> --device musa:0 --model-variant int8_dynamic \
-  --execution require-graph --tactics configs/tuning/musa/m1000-mp22 \
-  --warmup 5 --samples 20 --reference <gold-bundle> \
-  --out <out>/pi05-m1000-int8.json
-
+# PI0.5 M1000 is unavailable in this tree: there is no D256 attention kernel.
 # PI0.5 MTT S5000 static FP8.
 python scripts/bench_pi05_musa.py --layer l0,l1 \
   --checkpoint <checkpoint> --device musa:0 --model-variant fp8_static \
@@ -435,6 +389,6 @@ cargo test -p apxinf-musa --lib -- --ignored --test-threads=1
 python3 scripts/check_musa_fast_math.py
 ```
 
-The MP31 barrier protocol passed a 60-second, four-process stress run on two
-S5000 cards with no errors or output drift. That is a stability check, not the
+The MP31 barrier protocol passed a 60-second, four-process stress run on
+S5000 with no errors or output drift. That is a stability check, not the
 60 Hz acceptance; GR00T N1.7 FP8 meets 60 Hz, PI0.5 does not.

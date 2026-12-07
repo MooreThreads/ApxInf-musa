@@ -1,6 +1,6 @@
 // MP31 D256 BF16 QK/PV with fixed-order split-KV reduction.
-// The checked-in source is the validated MP31 path; unsupported shapes keep
-// the MATE fallback.
+// The checked-in source is the MP31 path; unsupported shapes keep the MATE
+// fallback.
 #pragma once
 #include <musa_runtime.h>
 #include "../custom/math.cuh"
@@ -42,8 +42,7 @@ __global__ __launch_bounds__(256, 1) void attention_partials(
             start = split * per, end = min(tiles, start + per);
   __musa_async_bar_record(2 + 3 * ST); // Include reserved CTA barrier 0.
   // Barrier initialization is a single elected thread operation on MP31.
-  // Initializing from every lane of warp 0 races the hardware barrier state;
-  // the generated muDNN TileLang kernels use the same election primitive.
+  // Initializing from every lane of warp 0 races the hardware barrier state.
   if (tl::tl_shuffle_elect<0>())
     for (int barrier = 1; barrier <= 1 + 3 * ST; ++barrier)
       // A single producer warp owns each DMA barrier; expect_tx and arrive

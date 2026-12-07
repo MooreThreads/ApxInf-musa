@@ -295,13 +295,9 @@ impl Pi05Config {
 
     /// Reservation for the INT8 (W8A8) graph: the BF16 arena, unchanged.
     ///
-    /// The `s8mma` tiles write BF16 straight out of the epilogue and the
-    /// quantized activation is one byte with FP16 row scales, so the traversal
-    /// does not need the extra factor CUDA applies for its INT32 accumulators
-    /// and dual-backend verifier. Measured on M1000 (`mp_22`, an INT8 capture
-    /// of the default schedule): 3.84 GB touched against the 13.28 GB
-    /// reservation — and on a 31 GB device the reservation, not the high-water
-    /// mark, is what decides whether a capture runs at all.
+    /// This tree has no native INT8 GEMM, so the variant runs every projection
+    /// through its BF16 copy and the traversal needs no INT32-accumulator
+    /// factor.
     pub fn graph_workspace_bytes_int8_dynamic(&self, token_count: usize) -> Result<usize> {
         self.graph_workspace_bytes_bf16(token_count)
     }

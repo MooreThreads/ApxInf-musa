@@ -76,14 +76,9 @@ fn action_norm_quant_matches_split_and_validates_views() {
                     crate::kernels::norm::adaptive_rms_bf16(&ctx, &input, &style_prefix, 1e-6)
                         .unwrap();
                 let expected = quantize_w8a8_activation(&ctx, &normalized, inv).unwrap();
-                let actual = adaptive_rms_quantize_w8a8_activation(
-                    &ctx,
-                    &input,
-                    &style_prefix,
-                    1e-6,
-                    inv,
-                )
-                .unwrap();
+                let actual =
+                    adaptive_rms_quantize_w8a8_activation(&ctx, &input, &style_prefix, 1e-6, inv)
+                        .unwrap();
                 ctx.synchronize().unwrap();
                 compare(&actual, &expected);
                 let split = crate::kernels::fused::adaptive_gate_residual_rms_bf16(
@@ -193,39 +188,45 @@ fn action_norm_quant_graph_replays_changed_inputs() {
         for gated in [false, true] {
             let a_workspace = crate::workspace::GraphWorkspace::new(131072, 0).unwrap();
             let b_workspace = crate::workspace::GraphWorkspace::new(131072, 0).unwrap();
-            let (a_graph, (expected_hidden, expected)) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                crate::kernels::test_support::with_workspace(a_workspace, || {
-                    let (hidden, normalized) = if gated {
-                        let out = crate::kernels::fused::adaptive_gate_residual_rms_bf16(
-                            &ctx, &input, &residual, &gate, &style, 1e-6,
-                        )?;
-                        (Some(out.hidden), out.normalized)
-                    } else {
-                        (
-                            None,
-                            crate::kernels::norm::adaptive_rms_bf16(&ctx, &input, &style, 1e-6)?,
-                        )
-                    };
-                    Ok((hidden, quantize_w8a8_activation(&ctx, &normalized, inv)?))
+            let (a_graph, (expected_hidden, expected)) =
+                crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                    crate::kernels::test_support::with_workspace(a_workspace, || {
+                        let (hidden, normalized) = if gated {
+                            let out = crate::kernels::fused::adaptive_gate_residual_rms_bf16(
+                                &ctx, &input, &residual, &gate, &style, 1e-6,
+                            )?;
+                            (Some(out.hidden), out.normalized)
+                        } else {
+                            (
+                                None,
+                                crate::kernels::norm::adaptive_rms_bf16(
+                                    &ctx, &input, &style, 1e-6,
+                                )?,
+                            )
+                        };
+                        Ok((hidden, quantize_w8a8_activation(&ctx, &normalized, inv)?))
+                    })
                 })
-            })
-            .unwrap();
-            let (b_graph, (hidden, actual)) = crate::kernels::test_support::capture_with_output(ctx.clone(), || {
-                crate::kernels::test_support::with_workspace(b_workspace, || {
-                    if gated {
-                        let (h, q) = adaptive_gate_residual_rms_quantize_w8a8_activation(
-                            &ctx, &input, &residual, &gate, &style, 1e-6, inv,
-                        )?;
-                        Ok((Some(h), q))
-                    } else {
-                        Ok((
-                            None,
-                            adaptive_rms_quantize_w8a8_activation(&ctx, &input, &style, 1e-6, inv)?,
-                        ))
-                    }
+                .unwrap();
+            let (b_graph, (hidden, actual)) =
+                crate::kernels::test_support::capture_with_output(ctx.clone(), || {
+                    crate::kernels::test_support::with_workspace(b_workspace, || {
+                        if gated {
+                            let (h, q) = adaptive_gate_residual_rms_quantize_w8a8_activation(
+                                &ctx, &input, &residual, &gate, &style, 1e-6, inv,
+                            )?;
+                            Ok((Some(h), q))
+                        } else {
+                            Ok((
+                                None,
+                                adaptive_rms_quantize_w8a8_activation(
+                                    &ctx, &input, &style, 1e-6, inv,
+                                )?,
+                            ))
+                        }
+                    })
                 })
-            })
-            .unwrap();
+                .unwrap();
             for iteration in 0..24 {
                 let sign = [1.0, -1.0, 0.0, -1.0][iteration % 4];
                 let input_values: Vec<f32> = data.iter().map(|v| v * sign).collect();

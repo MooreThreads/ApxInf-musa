@@ -137,8 +137,8 @@ success it exports the first measured output and records `repeat_exact: true`.
   `--tactics` JSON file or the device/checkpoint default. A missing explicit
   file is an error unless `--autotune` requests its creation. Tuning runs on
   real request tensors before Graph capture; capture itself suppresses tuning.
-  This uses the current MUSA backend candidate set: exact assembly routes stay
-  on their existing dispatch, while remaining BF16 GEMMs tune muBLAS vs muDNN.
+  This uses the current MUSA backend candidate set: BF16 GEMMs tune muBLAS vs
+  the vendor GEMM.
 - The comparison tool accepts backend-neutral `--reference`;
   `--torch-eager` remains an alias for compatibility.
 - Each benchmark runs independently; no combined benchmark launcher is provided.

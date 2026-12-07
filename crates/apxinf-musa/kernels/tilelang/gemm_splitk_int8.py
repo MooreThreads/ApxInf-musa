@@ -37,7 +37,7 @@ def build(op, entry_part, entry_reduce):
 
     入口符号唯一性由 tools/tilelang/gen.py 在生成源码上改名保证
     （call/init/get_last_error 与 kernel_kernel → {entry}_*），此处无需感知。
-    tile 配置实测依据：dev217 单算子调优（down 53-54us vs native 72-75us）。
+    tile 配置来自单算子测量。
     """
     import tilelang
     import tilelang.language as T

@@ -24,9 +24,8 @@ use std::ffi::c_void;
 /// from the query length. `kernels::attention::mp31_fa_variant` applies that
 /// rule plus two port overrides: 9-16 rows default to the unpacked tile 16, and
 /// 17-256 rows use the unpacked tile 192 in place of the packed one. They are
-/// variants rather than an automatic choice here for the same reason the MP22
-/// assembly has three: which kernel ran has to be legible in a report, not
-/// inferred from a shape.
+/// variants rather than an automatic choice here so that which kernel ran is
+/// legible in a report, not inferred from a shape.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MutlassFaVariant {

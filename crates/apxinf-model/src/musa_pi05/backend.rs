@@ -18,17 +18,12 @@ pub(crate) use apxinf_musa::{
 
 pub(crate) use apxinf_musa::sampling;
 
-/// The native assembly GEMM's two halves.
-///
-/// A weight is registered once, at load, and the scope marks a traversal as the
-/// decode half of the schedule so the dispatcher may pick the decode tiles.
-/// Registration is what makes them reachable at all: an unregistered weight
-/// keeps the vendor path, silently.
+/// The backend's GEMM seams.
 pub(crate) mod gemm {
     pub(crate) use apxinf_musa::kernels::gemm::{
         adaptive_gate_residual_rms_quantize_w8a8_activation, adaptive_rms_quantize_w8a8_activation,
-        decode_scope, install_bf16_observer, norm_quantize_w8a8_activation, prepare_bf16_nn_weight,
-        prepare_bf16_nt_weight, tilelang_serves_gemm, Bf16ActivationObserver,
+        install_bf16_observer, norm_quantize_w8a8_activation, tilelang_serves_gemm,
+        Bf16ActivationObserver,
     };
 }
 

@@ -3,11 +3,9 @@
 #![allow(non_camel_case_types)]
 
 pub mod custom;
-pub mod mubin;
 pub mod mublas;
 pub mod musa;
 pub mod mutlass_fa;
-pub mod qint8_gemm;
 
 /// Turn a status into a readable error, naming the operator.
 ///

@@ -62,8 +62,8 @@ extern "C" musaError_t apxinf_musa_capture_anchor(musaStream_t stream) {
 //
 // Capped rather than sized exactly: the loop covers any `count`, and M1000 has
 // 8 SMs, so a grid far larger than the device can hold only adds scheduling
-// overhead. The cap is deliberately the same shape as CUDA's; what differs is
-// that it is not tuned, which this milestone does not require.
+// overhead. The cap is deliberately the same shape as CUDA's and is not a
+// tuned value.
 namespace {
 unsigned int elementwise_grid(int64_t count) {
   const int64_t needed = (count + kThreads - 1) / kThreads;
@@ -87,12 +87,10 @@ unsigned int elementwise_grid(int64_t count) {
 //
 // **`x` targets about `kElementsPerThread` elements per thread, not one block
 // per `kThreads` columns.** Sizing it as `ceil(cols / kThreads)` -- one block
-// per 256-column chunk, which is what this did first -- launches 33408 blocks
-// for `[522, 32768]` and measures 1.29 ms; the same kernel at 4 chunks per row,
-// 2088 blocks, measures 0.83. The same holds for `[512, 4304]`: 0.328 ms at 17
-// chunks against 0.194 at 1. Both optima land at ~16 elements per thread, which
-// is where `kElementsPerThread` comes from (`rowgrid_variants.mu`). M1000 has
-// 8 SMs, so a grid in the tens of thousands is dispatch, not parallelism.
+// per 256-column chunk -- launches far more blocks than useful; aiming at about
+// 16 elements per thread keeps the grid proportional to occupancy rather than
+// coverage. M1000 has 8 SMs, so a grid in the tens of thousands is dispatch,
+// not parallelism.
 //
 // Two floors keep the small shapes from collapsing to one block: at least
 // `kMinBlocks` blocks in total, and never more chunks than there are
@@ -927,13 +925,12 @@ extern "C" musaError_t apxinf_musa_qkv_split_bias_bf16(
 // give. The output permutation narrows back on the way out.
 //
 // Widening Q and K was the shape this started with, and the reason is worth
-// keeping: rounding the scores to bf16 costs 0.2% relative on a 72-term dot
-// product, and that reaches 1.3% by the time it is a weighted sum of V. Kept
-// wide, end-to-end cosine measured 0.99991; taken narrow, it measures 0.99987
-// -- both far inside the 0.999 this port is held to. What the narrow path gives
-// up is the claim that the port differs from the reference only in summation
-// order: a tensor core's intermediate rounding is not a summation order.
-// (the port's vision-attention probe and its latency-reduction notes §23-24.)
+// keeping: rounding the scores to bf16 costs a small relative error on a
+// 72-term dot product, and that grows by the time it is a weighted sum of V.
+// Both the wide and narrow paths remain inside the accuracy floor this port
+// targets. What the narrow path gives up is the claim that the port differs
+// from the reference only in summation order: a tensor core's intermediate
+// rounding is not a summation order.
 extern "C" musaError_t apxinf_musa_permute_heads_bf16(
     const void* in, void* out, int tokens, int heads, int dim,
     int tokens_per_batch, musaStream_t stream) {
@@ -1284,8 +1281,7 @@ extern "C" musaError_t apxinf_musa_bias_residual_layer_norm_bf16(
   // Same `[512, 1152]` shape as `layer_norm`, with the projection bias the
   // vision tower passes folded into the register-cached sum. The bias is a
   // compile-time branch -- see the kernel -- so the two cases are separate
-  // instantiations, measured at 0.0737 ms (with bias) and 0.0669 ms (without)
-  // against the three-pass kernel's 0.1213.
+  // instantiations, both faster than the three-pass kernel.
   if (cols == 32 * 4 * 9 && aligned_to(projection, 8) &&
       aligned_to(residual, 8) && aligned_to(norm_weight, 8) &&
       aligned_to(norm_bias, 8) && aligned_to(hidden, 8) &&
@@ -1588,9 +1584,8 @@ apxinf_musa_qkv_split_bias_vision_rope_precomputed_bf16(
     return musaErrorInvalidValue;
   }
   if (heads == 16 && head_dim == 64) {
-    // Vision-tower specialization: 7.22 us/call against 19.45 us for the
-    // generic form on [512, 16, 64] (probe_vision_rope, 200 calls,
-    // flush-subtracted), byte-identical q/k/v.
+    // Vision-tower specialization: the generic form does substantially more
+    // work on [512, 16, 64]; both produce byte-identical q/k/v.
     const int64_t total = static_cast<int64_t>(tokens) * 16 * 4;
     const int64_t needed = (total + kThreads - 1) / kThreads;
     qkv_split_bias_vision_rope_precomputed_bf16_16x64_kernel<<<
@@ -1745,9 +1740,9 @@ extern "C" musaError_t apxinf_musa_geglu_bf16(const void* gate_up, void* output,
       reinterpret_cast<uintptr_t>(output) % 8 == 0) {
     // The packed4 kernel is grid-strided in both dimensions, so the launch
     // policy is a separate decision from the kernel. `row_grid` collapses to one
-    // column chunk at this width, which leaves the eight M1000 SMs underfilled;
-    // aiming at a few thousand blocks and using 512-thread blocks is ~17% faster
-    // on `[522, 32768]` and bit-identical.
+    // column chunk at this width, which underutilizes the device;
+    // aiming at a few thousand blocks and using 512-thread blocks fills the
+    // device better and is bit-identical.
     constexpr int kGegluThreads = 512;
     constexpr int64_t kGegluTargetBlocks = 4096;
     const int64_t groups = inner / 4;
@@ -1883,7 +1878,7 @@ extern "C" musaError_t apxinf_musa_rgb_u8_to_patches_bf16(
 // Row-quantize a BF16 `[rows, cols]` activation to INT8, with FP16 row scales.
 //
 // `output` is `rows * cols` INT8 and `scales` is `rows + kW8A8ScalePad` FP16
-// entries; the pad is zeroed here, because the `s8mma` tile's guarded scale load
+// entries; the pad is zeroed here, because the consumer's guarded scale load
 // can reach into it. One block per row, so `cols` may be any positive width and
 // `kThreads` stays inside the quantizer's `scratch[8]` bound (a multiple of 32,
 // at most 256).

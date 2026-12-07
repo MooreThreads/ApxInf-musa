@@ -135,8 +135,13 @@ extern "C" {
     pub fn apxinf_musa_mublas_release_stream(stream: *mut c_void);
     pub fn apxinf_musa_mudnn_release_stream(stream: *mut c_void);
 
-    pub fn apxinf_musa_mudnn_greedy(input: *const c_void, n: i32, kind: i32,
-        host_index: *mut i32, stream: *mut c_void) -> i32;
+    pub fn apxinf_musa_mudnn_greedy(
+        input: *const c_void,
+        n: i32,
+        kind: i32,
+        host_index: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
 
     /// Exact MP22 BF16 GEMV over row-major `[1, K] @ [K, N]`.
     pub fn apxinf_musa_bf16_gemv(
@@ -1048,7 +1053,7 @@ extern "C" {
     ///
     /// `output` is `rows * cols` INT8. `scales` is `rows + 512` FP16 entries:
     /// the first `rows` are written and the 512-entry tail is zeroed, because the
-    /// `s8mma` tile's guarded scale load can reach into it. One block per row, so
+    /// consumer's guarded scale load can reach into it. One block per row, so
     /// `cols` may be any positive width.
     ///
     /// The launch is asynchronous on `stream`. `inv_c` is either null or `cols`
@@ -1093,8 +1098,8 @@ extern "C" {
 
 /// Turn a muDNN status into the adapter's message, naming the operator.
 ///
-/// The counterpart of `ffi::mublas::check_mublas` and `ffi::mubin::check_fa_d256`
-/// for the one adapter that returns a bare `int`. Two vocabularies share that
+/// The counterpart of `ffi::mublas::check_mublas` for the one adapter that
+/// returns a bare `int`. Two vocabularies share that
 /// channel — the vendor's `md::Status` and the adapter's own `kStatus*` codes —
 /// and this does not try to separate them: `muDNN BF16 GEMM {shape}: status 1004`
 /// is what the adapter wrote into its buffer, and what it says there is the
@@ -1122,7 +1127,12 @@ pub fn check_mudnn(status: i32, operation: impl FnOnce() -> String) -> Result<()
 #[cfg(apxinf_musa_available)]
 extern "C" {
     pub fn apxinf_musa_mudnn_vision_rope(
-        input: *const c_void, output: *mut c_void, angles: *const c_void,
-        tokens: i32, heads: i32, dim: i32, stream: *mut c_void,
+        input: *const c_void,
+        output: *mut c_void,
+        angles: *const c_void,
+        tokens: i32,
+        heads: i32,
+        dim: i32,
+        stream: *mut c_void,
     ) -> i32;
 }

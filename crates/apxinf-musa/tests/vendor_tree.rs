@@ -2,15 +2,15 @@
 //!
 //! A vendored tree is the one part of a crate whose contents are not checked by
 //! the compiler against anything the repo owns. `kernels/mutlass_fmha/README.md`
-//! says the tree is re-vendored by copying three directories from a wheel and
+//! says the tree is re-vendored by copying three directories from a MATE package and
 //! auditing with `diff -r` — and that audit is the only thing standing between a
 //! copy and a silent omission.
 //!
-//! It has already failed once. `bbc254e` added seven `builders/` headers that a
-//! global `**/build*/` ignore rule had dropped from the tree before it was ever
-//! committed; they were missing for two commits, and nothing said so, because a
-//! missing header is not a missing file until something tries to `#include` it
-//! and the symptom lands somewhere else entirely.
+//! It has already failed once. An earlier re-vendor added seven `builders/`
+//! headers that a global `**/build*/` ignore rule had dropped from the tree
+//! before it was ever committed; they were missing for two commits, and nothing
+//! said so, because a missing header is not a missing file until something
+//! tries to `#include` it and the symptom lands somewhere else entirely.
 //!
 //! What can be checked from inside a checkout is exactly that failure mode:
 //! **every file in the tree must be one git would actually track.** The check
@@ -86,7 +86,7 @@ fn every_vendored_file_would_be_tracked_by_git() {
     let ignored = String::from_utf8_lossy(&output.stdout);
     panic!(
         "{} of {} file(s) under {VENDOR_TREE} are matched by a gitignore rule, so they are \
-         in the working tree but not in the repository — this is how `bbc254e` lost seven \
+         in the working tree but not in the repository — this is how an earlier re-vendor lost seven \
          headers. Either narrow the ignore rule or force-add the files:\n{ignored}",
         ignored.lines().count(),
         files.len()

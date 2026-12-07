@@ -10,12 +10,12 @@ use crate::musa_pi05::backend::{
 };
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 
-use super::L3Policies;
 use super::shared::{
     adaptive_gate_residual_rms_bf16, add_position_bf16, bias_activation_bf16, euler_update_bf16,
     mha_bf16, mqa_bf16, rms_bf16, split_qkv_bias_bf16, split_qkv_rope_bf16,
     split_qkv_rope_into_cache_bf16,
 };
+use super::L3Policies;
 use super::{
     adaptive_rms_bf16, bias_residual_bf16, bias_residual_layer_bf16, bias_residual_rms_bf16,
     layer_bf16, QkvViews,
@@ -85,8 +85,8 @@ fn gemm_geglu_bf16(
         )));
     }
     let mut output = ctx.allocate_output(Shape::new(vec![a[0], b[1] / 2]), DType::BF16)?;
-    // The weight is registered immutably at load (`prepare_assembly_weights`);
-    // there is no per-call candidate cache for a version token to key.
+    // The weight is immutable for the traversal; there is no per-call
+    // candidate cache for a version token to key.
     let mut gemm = GemmArgs::new(activation, canonical_weight, &mut output);
     gemm.policy = policies.gemm.clone();
     l3_gemm_geglu(ctx, GemmGegluArgs::new(gemm))?;
@@ -355,8 +355,15 @@ fn vision_layer_bf16_with_policies(
     )?;
     let qkv = gemm_bf16(ctx, policies, &normalized, &weights.qkv.weight)?;
     let qkv = split_qkv_bias_bf16(ctx, &qkv, weights.qkv.bias.as_ref(), heads, head_dim)?;
-    let attention = mha_bf16(ctx, &policies.attention, &qkv.q, &qkv.k, &qkv.v, patches_per_view)?
-        .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
+    let attention = mha_bf16(
+        ctx,
+        &policies.attention,
+        &qkv.q,
+        &qkv.k,
+        &qkv.v,
+        patches_per_view,
+    )?
+    .reshape(vec![input.shape().dims()[0], heads * head_dim])?;
     let projection = gemm_bf16(ctx, policies, &attention, &weights.output.weight)?;
     let fused = bias_residual_layer_bf16(
         ctx,
@@ -595,11 +602,6 @@ pub(in crate::musa_pi05::model) mod backbone {
             prefix: &Bf16PrefixKvCache,
             dt: f32,
         ) -> Result<Tensor> {
-            // Scope the backend's decode GEMM selection to this denoising step.
-            // Conditioning and the encoder/prefix stay outside it, and every
-            // traversal -- eager, warm-up and capture -- opens the same scope,
-            // so the provider a capture bakes is the one eager would pick.
-            let _gemm_decode = backend::gemm::decode_scope();
             if prefix.keys.len() != self.config.action_expert.depth
                 || prefix.values.len() != self.config.action_expert.depth
                 || modulation.attention.len() != self.config.action_expert.depth

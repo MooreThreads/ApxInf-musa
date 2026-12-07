@@ -4,7 +4,8 @@ use apxinf_core::{Error, Result, Tensor};
 
 use super::contracts::{
     bf16_output, matrix_tensor, require_matrix_bf16, require_optional_vector_bf16,
-    require_output_matrix};
+    require_output_matrix,
+};
 #[cfg(apxinf_musa_available)]
 use super::contracts::{checked_i32, optional_tensor_ptr, tensor_ptr};
 use crate::buffer::MusaBuffer;
@@ -219,7 +220,14 @@ pub fn add_position_bf16(
 ) -> Result<Tensor> {
     let (rows, cols) = require_matrix_bf16(ctx, projection, "position embedding", "projection")?;
     let mut output = matrix_tensor(ctx, rows, cols, bf16_output(ctx, rows, cols)?);
-    add_position_bf16_into(ctx, projection, bias, position, &mut output, tokens_per_view)?;
+    add_position_bf16_into(
+        ctx,
+        projection,
+        bias,
+        position,
+        &mut output,
+        tokens_per_view,
+    )?;
     Ok(output)
 }
 
@@ -262,7 +270,16 @@ pub fn add_position_bf16_into(
     }
     require_optional_vector_bf16(ctx, bias, cols, "position embedding", "bias")?;
     require_output_matrix(ctx, output, rows, cols, "position embedding", "out")?;
-    launch_position(ctx, projection, bias, position, output, rows, cols, tokens_per_view)
+    launch_position(
+        ctx,
+        projection,
+        bias,
+        position,
+        output,
+        rows,
+        cols,
+        tokens_per_view,
+    )
 }
 
 /// The launch, split by whether this build has a MUSA toolkit.
@@ -350,8 +367,8 @@ mod tests {
     //! The replay harness covers `embedding.lookup_bf16` on the real 1.05 GB
     //! table with the recorded ids, and it comes out bit-identical -- which is
     //! the strongest statement available about the multiplier, since a
-    //! `sqrtf(width)` instead of `bf16(sqrt(width))` would move 542 of those
-    //! 20480 elements. What it cannot reach is the **refusal**: the recorded
+    //! `sqrtf(width)` instead of `bf16(sqrt(width))` would move a small fraction
+    //! of those elements. What it cannot reach is the **refusal**: the recorded
     //! ids are all inside the table, so the branch that rejects an out-of-range
     //! one has no reference to be compared against. That is what this checks,
     //! along with the gather itself on a table small enough to write down.
@@ -407,8 +424,8 @@ mod tests {
         let table = upload(&ctx, &values(32, 0x5eed_1234), Shape::new(vec![4, 8]));
         let ids = ids_buffer(&ctx, &[0]);
         for tokens in [0, 2] {
-            let error = super::lookup(&ctx, &table, &ids, tokens)
-                .expect_err("invalid token buffer length");
+            let error =
+                super::lookup(&ctx, &table, &ids, tokens).expect_err("invalid token buffer length");
             assert!(error.to_string().contains("invalid token ids"));
         }
     }

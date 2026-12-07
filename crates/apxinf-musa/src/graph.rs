@@ -178,9 +178,9 @@ pub fn capture(
         return Err(Error::Other(failure));
     }
     let mut executable = std::ptr::null_mut();
-    if let Err(error) = unsafe {
-        ffi::check_runtime(ffi::musa::musaGraphInstantiate(&mut executable, graph, 0))
-    } {
+    if let Err(error) =
+        unsafe { ffi::check_runtime(ffi::musa::musaGraphInstantiate(&mut executable, graph, 0)) }
+    {
         unsafe {
             let _ = ffi::musa::musaGraphDestroy(graph);
         }

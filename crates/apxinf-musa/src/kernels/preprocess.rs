@@ -4,9 +4,7 @@ use apxinf_core::{DType, Error, Result, Tensor};
 
 #[cfg(apxinf_musa_available)]
 use super::contracts::{checked_i32, tensor_ptr};
-use super::contracts::{
-    require_buffers, require_dtype_on, require_finite, require_output_tensor,
-};
+use super::contracts::{require_buffers, require_dtype_on, require_finite, require_output_tensor};
 use crate::buffer::MusaBuffer;
 use crate::context::MusaContext;
 #[cfg(apxinf_musa_available)]
@@ -272,8 +270,13 @@ mod tests {
     /// Rust does not contract floating point by default, so the plain
     /// expression here is the same sequence the kernel spells with
     /// `__fdiv_rn`/`__fmul_rn`/`__fsub_rn`.
-    fn reference(bytes: &[u8], views: usize, image_size: usize, patch_size: usize,
-                 nhwc: bool) -> Vec<u16> {
+    fn reference(
+        bytes: &[u8],
+        views: usize,
+        image_size: usize,
+        patch_size: usize,
+        nhwc: bool,
+    ) -> Vec<u16> {
         let side = image_size / patch_size;
         let patch_area = patch_size * patch_size;
         let patch_width = 3 * patch_area;
@@ -329,8 +332,10 @@ mod tests {
         let patches = bf16_tensor(ctx, &[views * side * side, 3 * patch_size * patch_size])
             .expect("allocate patches");
         let images = upload_rgb(ctx, bytes);
-        rgb_u8_to_patches_bf16(ctx, &images, &patches, views, image_size, patch_size, layout)
-            .expect("native preprocess");
+        rgb_u8_to_patches_bf16(
+            ctx, &images, &patches, views, image_size, patch_size, layout,
+        )
+        .expect("native preprocess");
         ctx.stream().synchronize().expect("synchronise");
         output_bits(&patches)
     }
@@ -352,14 +357,25 @@ mod tests {
         // does not divide the image into a power-of-two grid.
         for (views, image_size, patch_size) in [(2usize, 224usize, 14usize), (1, 30, 5)] {
             let bytes = image_bytes(views * 3 * image_size * image_size);
-            let got = patch_bits(&ctx, &bytes, views, image_size, patch_size, ImageLayout::Nhwc);
+            let got = patch_bits(
+                &ctx,
+                &bytes,
+                views,
+                image_size,
+                patch_size,
+                ImageLayout::Nhwc,
+            );
             let expected = reference(&bytes, views, image_size, patch_size, true);
 
             // Non-vacuous before equal: a kernel that wrote one constant would
             // still match on a degenerate input, and a reference that collapsed
             // to one value could not separate anything.
             let distinct_input: std::collections::HashSet<u8> = bytes.iter().copied().collect();
-            assert_eq!(distinct_input.len(), 256, "input must cover every uint8 value");
+            assert_eq!(
+                distinct_input.len(),
+                256,
+                "input must cover every uint8 value"
+            );
             let distinct_expected: std::collections::HashSet<u16> =
                 expected.iter().copied().collect();
             assert!(
@@ -396,8 +412,9 @@ mod tests {
             .collect();
         let got = patch_bits(&ctx, &bytes, 1, image_size, patch_size, ImageLayout::Nhwc);
 
-        let expected: std::collections::BTreeSet<u16> =
-            (0..=255u32).map(|v| to_bf16_bits(((v as f32) / 255.0) * 2.0 - 1.0)).collect();
+        let expected: std::collections::BTreeSet<u16> = (0..=255u32)
+            .map(|v| to_bf16_bits(((v as f32) / 255.0) * 2.0 - 1.0))
+            .collect();
         let produced: std::collections::BTreeSet<u16> = got.iter().copied().collect();
         assert_eq!(
             produced, expected,
@@ -436,13 +453,18 @@ mod tests {
             (&interleaved, ImageLayout::Nhwc),
             (&planar, ImageLayout::Nchw),
         ] {
-            outputs.push(patch_bits(&ctx, bytes, views, image_size, patch_size, layout));
+            outputs.push(patch_bits(
+                &ctx, bytes, views, image_size, patch_size, layout,
+            ));
         }
         assert_eq!(
             outputs[0], outputs[1],
             "the same image in either layout must produce the same patches"
         );
-        assert_eq!(outputs[0], reference(&interleaved, views, image_size, patch_size, true));
+        assert_eq!(
+            outputs[0],
+            reference(&interleaved, views, image_size, patch_size, true)
+        );
     }
 
     #[test]
@@ -457,14 +479,28 @@ mod tests {
         let images = upload_rgb(&ctx, &bytes);
         let patches = bf16_tensor(&ctx, &[views * side * side, 3 * patch_size * patch_size])
             .expect("allocate");
-        assert!(rgb_u8_to_patches_bf16(&ctx, &images, &patches, views, 7, patch_size, ImageLayout::Nhwc)
-            .is_err());
+        assert!(rgb_u8_to_patches_bf16(
+            &ctx,
+            &images,
+            &patches,
+            views,
+            7,
+            patch_size,
+            ImageLayout::Nhwc
+        )
+        .is_err());
 
         // A patch tensor of the wrong dtype.
-        let wrong_dtype =
-            f32_tensor(&ctx, &[views * side * side, 3 * patch_size * patch_size]).expect("allocate");
+        let wrong_dtype = f32_tensor(&ctx, &[views * side * side, 3 * patch_size * patch_size])
+            .expect("allocate");
         let error = rgb_u8_to_patches_bf16(
-            &ctx, &images, &wrong_dtype, views, image_size, patch_size, ImageLayout::Nhwc,
+            &ctx,
+            &images,
+            &wrong_dtype,
+            views,
+            image_size,
+            patch_size,
+            ImageLayout::Nhwc,
         )
         .expect_err("an f32 patch tensor must be refused");
         // `require_output_tensor` names the expected dtype/shape/device and the
@@ -478,23 +514,46 @@ mod tests {
         assert!(message.contains("got f32"), "unhelpful refusal: {message}");
 
         // A patch tensor of the wrong shape.
-        let wrong_shape = bf16_tensor(&ctx, &[views * side * side + 1, 3 * patch_size * patch_size])
-            .expect("allocate");
-        assert!(
-            rgb_u8_to_patches_bf16(&ctx, &images, &wrong_shape, views, image_size, patch_size, ImageLayout::Nhwc)
-                .is_err()
-        );
+        let wrong_shape = bf16_tensor(
+            &ctx,
+            &[views * side * side + 1, 3 * patch_size * patch_size],
+        )
+        .expect("allocate");
+        assert!(rgb_u8_to_patches_bf16(
+            &ctx,
+            &images,
+            &wrong_shape,
+            views,
+            image_size,
+            patch_size,
+            ImageLayout::Nhwc
+        )
+        .is_err());
 
         // Fewer image bytes than the shape needs.
         let short = upload_rgb(&ctx, &bytes[..bytes.len() - 1]);
-        assert!(
-            rgb_u8_to_patches_bf16(&ctx, &short, &patches, views, image_size, patch_size, ImageLayout::Nhwc)
-                .is_err()
-        );
+        assert!(rgb_u8_to_patches_bf16(
+            &ctx,
+            &short,
+            &patches,
+            views,
+            image_size,
+            patch_size,
+            ImageLayout::Nhwc
+        )
+        .is_err());
 
         // Zero-sized dimensions, which the adapter would otherwise divide by.
-        assert!(rgb_u8_to_patches_bf16(&ctx, &images, &patches, 0, image_size, patch_size, ImageLayout::Nhwc)
-            .is_err());
+        assert!(rgb_u8_to_patches_bf16(
+            &ctx,
+            &images,
+            &patches,
+            0,
+            image_size,
+            patch_size,
+            ImageLayout::Nhwc
+        )
+        .is_err());
     }
 
     #[test]
@@ -503,7 +562,14 @@ mod tests {
         let ctx = MusaContext::new(0).expect("MUSA device 0");
         let (views, image_size, patch_size) = (2usize, 224usize, 14usize);
         let bytes = image_bytes(views * 3 * image_size * image_size);
-        let got = patch_bits(&ctx, &bytes, views, image_size, patch_size, ImageLayout::Nhwc);
+        let got = patch_bits(
+            &ctx,
+            &bytes,
+            views,
+            image_size,
+            patch_size,
+            ImageLayout::Nhwc,
+        );
 
         let expected = reference(&bytes, views, image_size, patch_size, true);
         assert_eq!(match_rate(&got, &expected), 1.0, "the positive control");
@@ -515,7 +581,10 @@ mod tests {
         shifted.rotate_left(1);
         let offset = match_rate(&got, &shifted);
 
-        let layout_swap = match_rate(&got, &reference(&bytes, views, image_size, patch_size, false));
+        let layout_swap = match_rate(
+            &got,
+            &reference(&bytes, views, image_size, patch_size, false),
+        );
 
         let no_scale: Vec<u16> = bytes
             .iter()
@@ -526,8 +595,11 @@ mod tests {
         println!(
             "negative controls: offset={offset:.6} layout_swap={layout_swap:.6} no_255={unscaled:.6}"
         );
-        for (name, rate) in [("offset", offset), ("layout_swap", layout_swap), ("no_255", unscaled)]
-        {
+        for (name, rate) in [
+            ("offset", offset),
+            ("layout_swap", layout_swap),
+            ("no_255", unscaled),
+        ] {
             assert!(rate < 0.05, "negative control {name} matched {rate}");
         }
     }

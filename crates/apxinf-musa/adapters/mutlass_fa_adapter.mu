@@ -11,8 +11,8 @@
 // On mp_31 the operator used to run through the torch eager bridge, which
 // answered `attention.mqa_bf16` with `mate.flash_attn_varlen_func`. That is a
 // correctness scaffold, and it is also what pinned the whole PI0.5 path to
-// `--execution eager`: `eager_bridge::dispatch` refuses during capture, because
-// a graph would replay without the bridged work. With the kernel here, nothing
+// `--execution eager`: an earlier bridge implementation refused during capture,
+// because a graph would replay without the bridged work. With the kernel here, nothing
 // on the BF16 path reaches the bridge and `mate` is not imported at all.
 //
 // Contract
@@ -30,8 +30,8 @@
 //
 // Threading and lifetime
 // ----------------------
-// The metadata and LSE buffers are `thread_local`, as in `mubin_fa_adapter.mu`
-// and for the same reasons: one host thread drives one context **at a time**,
+// The metadata and LSE buffers are `thread_local` for the usual reasons: one
+// host thread drives one context **at a time**,
 // and nothing here is safe to share. Nothing is ever freed, also as there --
 // teardown would run after the driver may already be gone.
 //
@@ -47,11 +47,10 @@
 // `kHeads * tokens * 4`, 32 bytes per token, so ~16 KiB at PI0.5's 522-token
 // prefix rather than the 16 bytes an earlier version of this line implied.
 //
-// `mubin_fa_adapter.mu` has its own table that is deliberately not shared with
-// this one. The two kernels take different metadata -- that one needs
-// `{cu_seqlens_q, seqused_k}` and this one `{cu_seqlens_q, cu_seqlens_k}` --
-// they serve mutually exclusive targets, and that table is in another
-// translation unit's anonymous namespace. The duplication is the price of the
+// This adapter keeps its own metadata table in this translation unit's
+// anonymous namespace. The kernel it drives takes
+// `{cu_seqlens_q, cu_seqlens_k}`, and the table is a function of
+// `(tokens, key_tokens)` alone.
 // two kernels having different ABIs, not an oversight.
 
 #include <musa.h>
@@ -113,10 +112,9 @@ using apxinf_adapters::set_error;
 
 // ── Metadata and LSE, per (device, tokens, key_tokens) ──────────────────────
 //
-// `cu_seqlens_q` and `cu_seqlens_k` are separate device int32 arrays here,
-// unlike `mubin_fa_adapter.mu`'s single `{cu_q, cu_q, seqused_k}` triple: the
-// rendered host entry passed `cu_seqlens_k.value().data_ptr()` to a parameter
-// of its own. Both are functions of `(tokens, key_tokens)` alone, and one
+// `cu_seqlens_q` and `cu_seqlens_k` are separate device int32 arrays here:
+// the rendered host entry passed `cu_seqlens_k.value().data_ptr()` to a
+// parameter of its own. Both are functions of `(tokens, key_tokens)` alone, and one
 // sequence per call starts at zero.
 //
 // The LSE buffer is `[kHeads, tokens]` f32. It is not optional: the epilogue
