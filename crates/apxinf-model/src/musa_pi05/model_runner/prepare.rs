@@ -81,13 +81,14 @@ pub(super) fn with_capacity_ladder<P, T>(
     label: &'static str,
     required: usize,
     token_count: usize,
+    w4_eligible: bool,
     mut prepare: impl FnMut(&ExecutionSession) -> Result<P>,
     finish: impl FnOnce(&ExecutionSession, P) -> Result<T>,
 ) -> Result<(T, ExecutionSession)> {
     let capacities = workspace_capacities(required, backend::workspace_pool_enabled());
     let mut last_exhaustion = None;
     for (attempt, &capacity) in capacities.iter().enumerate() {
-        let session = ExecutionSession::with_capacity(capacity, context.device_id())?;
+        let session = ExecutionSession::with_context_capacity(capacity, context, w4_eligible)?;
         let prepared = match prepare(&session) {
             Ok(prepared) => prepared,
             Err(error) if backend::is_workspace_exhaustion(&error) => {
@@ -249,6 +250,7 @@ impl CapturedGraph {
 }
 
 struct CaptureBuilder<'a, B: PrepareBlocks> {
+    w4_eligible: bool,
     model: &'a Arc<Pi05Model<B>>,
     backend: &'a Arc<Context>,
     config: &'a Pi05Config,
@@ -318,6 +320,7 @@ impl<B: PrepareBlocks> CaptureBuilder<'_, B> {
             "graph",
             required,
             token_count,
+            self.w4_eligible,
             |session| {
                 // Warm-up and capture resolve providers under the same rule. Left on,
                 // autotuning would measure the warm-up's shapes and change the provider
@@ -436,8 +439,10 @@ pub(super) fn capture<B: PrepareBlocks>(
     tokens: &DeviceBuffer,
     count: usize,
     noise: &Tensor,
+    w4_eligible: bool,
 ) -> Result<CapturedGraph> {
     let builder = CaptureBuilder {
+        w4_eligible,
         model,
         backend: model.backend(),
         config: model.config(),
@@ -456,6 +461,7 @@ pub(super) fn capture_loaded(
     noise: &Tensor,
 ) -> Result<CapturedGraph> {
     struct CaptureOperation<'a> {
+        w4_eligible: bool,
         input: CaptureInput<'a>,
         tokens: &'a DeviceBuffer,
         count: usize,
@@ -464,7 +470,7 @@ pub(super) fn capture_loaded(
     impl ModelOperation for CaptureOperation<'_> {
         type Output = CapturedGraph;
         fn run<B: PrepareBlocks>(self, model: &Arc<Pi05Model<B>>) -> Result<Self::Output> {
-            capture(model, self.input, self.tokens, self.count, self.noise)
+            capture(model, self.input, self.tokens, self.count, self.noise, self.w4_eligible)
         }
     }
     let input = match spec.image_layout {
@@ -472,6 +478,7 @@ pub(super) fn capture_loaded(
         None => CaptureInput::Patches(patches),
     };
     model.with_model(CaptureOperation {
+        w4_eligible: model.name() == "w4a16_bf16_expert",
         input,
         tokens,
         count: spec.token_count,
