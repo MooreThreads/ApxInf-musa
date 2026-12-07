@@ -2,7 +2,7 @@
 import argparse
 import sys
 from pathlib import Path
-from resources import validate
+from resources import validate, validate_benchmark_request
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -20,6 +20,8 @@ def main():
     p.add_argument('--shift',type=float,default=5.)
     p.add_argument('--shift-video',type=float,default=5.)
     a=p.parse_args()
+    try: validate_benchmark_request(a.modes, a.warmup, a.repeats)
+    except ValueError as exc: p.error(str(exc))
     if a.path!='ref' and (a.library is None or not a.library.is_file()): p.error('candidate requires an existing --library')
     if a.steps!=10 or a.shift!=5. or a.shift_video!=5.: p.error('validated schedule is 10 steps, shift=5/5')
     if a.out.exists(): p.error('--out must be a new directory')

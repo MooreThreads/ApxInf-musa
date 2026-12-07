@@ -1,14 +1,14 @@
 //! In-process C ABI for the OpenWAM 30-layer chain.
 //!
 //! Thin adapter over [`apxinf_model::musa_openwam_hybrid::OpenWamChain`]. The 30-layer body lives
-//! in `apxinf-openwam` and is shared with the resident worker; this crate only
+//! in `apxinf-model::musa_openwam_hybrid`; this crate only
 //! owns the C surface and the device-pointer copies.
 //!
 //! Python loads the cdylib with `ctypes`, passes torch MUSA `data_ptr()`
 //! values, and receives the final hidden states in caller-provided device
 //! buffers. The exported functions are a raw C boundary: pointer validity,
 //! length, device and lifetime are the caller's contract. The Python wrapper
-//! (`run_hybrid_optimized.py --inprocess`) checks dtype, shape, device,
+//! (`scripts/openwam/runtime.py`) checks dtype, shape, device,
 //! contiguity, handle state and serialized use before entering this boundary.
 
 use std::ffi::{c_char, c_void, CStr};
@@ -50,6 +50,10 @@ pub extern "C" fn openwam_load(
         set_err(err, err_len, "null weights root");
         return std::ptr::null_mut();
     }
+    if device < 0 {
+        set_err(err, err_len, "device index must be nonnegative");
+        return std::ptr::null_mut();
+    }
     let root = unsafe { CStr::from_ptr(root) };
     let root = match root.to_str() {
         Ok(s) => s,
@@ -58,7 +62,7 @@ pub extern "C" fn openwam_load(
             return std::ptr::null_mut();
         }
     };
-    match OpenWamChain::load(Path::new(root), device.max(0) as usize) {
+    match OpenWamChain::load(Path::new(root), device as usize) {
         Ok(chain) => Box::into_raw(Box::new(chain)),
         Err(e) => {
             set_err(err, err_len, &e.to_string());
@@ -162,6 +166,16 @@ pub extern "C" fn openwam_close(handle: *mut OpenWamChain) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negative_device_is_rejected_before_loading() {
+        let root = b"/unused/weights\0";
+        let mut err = [0 as c_char; 128];
+        let handle = openwam_load(root.as_ptr().cast(), -1, err.as_mut_ptr(), err.len());
+        assert!(handle.is_null());
+        let message = unsafe { CStr::from_ptr(err.as_ptr()) }.to_str().unwrap();
+        assert!(message.contains("nonnegative"));
+    }
 
     #[test]
     fn null_root_is_rejected() {

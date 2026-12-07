@@ -113,4 +113,21 @@ class ExitStatusTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as exc:runpy.run_path(str(Path(__file__).with_name('benchmark.py')),run_name='__main__')
                 self.assertEqual(exc.exception.code,1)
 
+
+
+class BenchmarkArgumentsTest(unittest.TestCase):
+    def test_invalid_requests_fail_before_resource_validation(self):
+        bad = [("--warmup", "-1"), ("--repeats", "0"), ("--repeats", "-1"),
+               ("--modes", ""), ("--modes", "baseline,baseline"), ("--modes", "unknown")]
+        for option, value in bad:
+            with self.subTest(option=option, value=value), tempfile.TemporaryDirectory() as tmp:
+                argv = ["benchmark.py", "--path", "ref"]
+                for name in ("resources", "checkpoint-dir", "config", "input-dir", "reference-source"):
+                    argv += ["--" + name, tmp]
+                argv += ["--out", str(Path(tmp)/"out"), option, value]
+                with patch.object(sys, "argv", argv), patch.object(r, "validate", side_effect=AssertionError("resource validation reached")), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exc:
+                        runpy.run_path(str(Path(__file__).with_name("benchmark.py")), run_name="__main__")
+                    self.assertEqual(exc.exception.code, 2)
+
 if __name__=='__main__':unittest.main()

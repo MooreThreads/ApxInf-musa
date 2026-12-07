@@ -182,6 +182,13 @@ same fixture checks numerical repeatability, not performance over many tasks.
 - A valid action comparison requires shape/finite checks, cosine >= 0.999 and
   fixed-input repeatability. Report max absolute error and relative L2 as well.
   A ULP distance at only the largest absolute error is not full-tensor max ULP.
+- Modes must be nonempty, supported and unique; warmup must be nonnegative and
+  measured repeats must be positive. With one repeat, repeatability is not tested.
+- Every requested path/mode must have a measured sample. Non-finite outputs in
+  any warmup or measured request fail the gate, including reference-only runs.
+- Empty/non-finite comparisons have null error metrics and fail matched accuracy.
+  Two all-zero arrays use cosine 1 and relative L2 0; one zero vector uses cosine 0.
+  Relative L2 against a zero reference with nonzero error is null (undefined).
 - Cache approximation versus no cache is a separate behavior change from native
   numerical error. Report actual forward/skip counts and traces.
 - Neither action cosine nor repeatability proves robot task success. This PR does

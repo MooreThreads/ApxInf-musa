@@ -407,12 +407,14 @@ struct StepGraph {
 }
 
 pub struct OpenWamChain {
-    ctx: std::sync::Arc<MusaContext>,
     graph_state: std::cell::RefCell<Option<StepGraph>>,
     sh: Shared,
     layers: Vec<LayerW>,
     weight_bytes: u64,
     profile_ops: bool,
+    // Rust drops fields in declaration order. Release graph/tensors first so
+    // their cached allocations are drained when the context destroys its stream.
+    ctx: std::sync::Arc<MusaContext>,
 }
 
 impl OpenWamChain {

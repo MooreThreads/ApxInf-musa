@@ -94,3 +94,13 @@ def validate(bundle, *, checkpoint_dir, config, input_dir, reference_source):
         if not p.is_file() or sha256(p)!=nm.get('sha256'): raise ValueError('normalizer mismatch')
     else: raise ValueError('unknown normalizer contract')
     return m
+
+
+def validate_benchmark_request(modes, warmup, repeats):
+    selected = [m.strip() for m in modes.split(",") if m.strip()]
+    allowed = {"baseline", "deploy_nocache", "deploy_cache"}
+    if not selected or len(selected) != len(set(selected)) or set(selected) - allowed:
+        raise ValueError("--modes must contain unique supported modes")
+    if warmup < 0 or repeats < 1:
+        raise ValueError("--warmup must be nonnegative and --repeats must be positive")
+    return selected

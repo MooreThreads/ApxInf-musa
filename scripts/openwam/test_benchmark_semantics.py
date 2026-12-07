@@ -348,3 +348,33 @@ class ByteRepeatTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class RegressionBoundaryTest(unittest.TestCase):
+    def test_zero_arrays_have_finite_metrics(self):
+        import json
+        e = bench.compare_arrays(torch.zeros(2), torch.zeros(2))
+        self.assertEqual(e["cosine"], 1.0)
+        self.assertEqual(e["relative_l2"], 0.0)
+        json.dumps(e, allow_nan=False)
+
+    def test_nonfinite_and_empty_metrics_are_json_safe_and_fail(self):
+        import json
+        for value in (torch.tensor([float("nan")]), torch.tensor([float("inf")]), torch.empty(0)):
+            with self.subTest(value=value):
+                e = bench.compare_arrays(value, value)
+                json.dumps(e, allow_nan=False)
+                self.assertFalse(bench.evaluate_gate({"matched/baseline": e}, ["baseline"], {})["passed"])
+
+    def test_all_runs_must_be_finite_even_if_last_pair_matches(self):
+        metrics = {"matched/baseline": bench.compare_arrays(torch.ones(2), torch.ones(2))}
+        runs = [{"path": p, "mode": "baseline", "warmup": False, "finite": True} for p in ("ref", "cand")]
+        runs.append({"path": "cand", "mode": "baseline", "warmup": True, "finite": False})
+        self.assertFalse(bench.evaluate_gate(metrics, ["baseline"], {}, runs=runs)["passed"])
+
+    def test_single_path_nonfinite_run_fails(self):
+        runs = [{"path": "cand", "mode": "baseline", "warmup": False, "finite": False}]
+        self.assertFalse(bench.evaluate_gate({}, ["baseline"], {}, paths=("cand",), runs=runs)["passed"])
+
+    def test_missing_measured_run_fails(self):
+        self.assertFalse(bench.evaluate_gate({}, ["baseline"], {}, paths=("cand",), runs=[])["passed"])

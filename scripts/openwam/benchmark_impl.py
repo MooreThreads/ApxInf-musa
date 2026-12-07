@@ -4,6 +4,7 @@ import ast
 import hashlib
 import inspect
 import json
+import math
 import os
 import statistics
 import sys
@@ -19,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import common as base  # noqa: E402
 import runtime as hybrid  # noqa: E402
+from resources import validate_benchmark_request
 
 
 MODES = {
@@ -367,9 +369,18 @@ def compare_arrays(a, b):
         "shape_match": list(a.shape) == list(b.shape),
         "finite_a": finite(a), "finite_b": finite(b),
     }
-    if entry["shape_match"]:
-        entry.update({"cosine": cos(a, b), "relative_l2": rel_l2(a, b),
-                      "max_abs": float((a - b).abs().max())})
+    entry.update({"cosine": None, "relative_l2": None, "max_abs": None})
+    if entry["shape_match"] and entry["finite_a"] and entry["finite_b"] and a.numel():
+        x, y = a.double().reshape(-1), b.double().reshape(-1)
+        nx, ny = float(torch.linalg.vector_norm(x)), float(torch.linalg.vector_norm(y))
+        error = float(torch.linalg.vector_norm(x - y))
+        cosine = cos(x, y) if nx and ny else (1.0 if nx == ny == 0 else 0.0)
+        relative = error / ny if ny else (0.0 if error == 0 else None)
+        entry.update({"cosine": cosine, "relative_l2": relative,
+                      "max_abs": float((x - y).abs().max())})
+        for key in ("cosine", "relative_l2", "max_abs"):
+            if entry[key] is not None and not math.isfinite(entry[key]):
+                entry[key] = None
     return entry
 
 
@@ -401,7 +412,7 @@ def build_metrics(finals, modes, mask=None):
     return metrics
 
 
-def evaluate_gate(metrics, modes, repeats, paths=("ref", "cand"), require_matched=None):
+def evaluate_gate(metrics, modes, repeats, paths=("ref", "cand"), require_matched=None, runs=None):
     """All requested matched modes must pass; repeat consistency must hold.
 
     ``paths`` is the set of paths actually requested. With both paths this is
@@ -421,7 +432,8 @@ def evaluate_gate(metrics, modes, repeats, paths=("ref", "cand"), require_matche
         e = metrics[f"matched/{mode}"]
         checks[f"accuracy/{mode}"] = bool(
             e["shape_match"] and e["finite_a"] and e["finite_b"]
-            and e.get("cosine", -1.0) >= GATE_COSINE)
+            and e.get("cosine") is not None
+            and math.isfinite(e["cosine"]) and e["cosine"] >= GATE_COSINE)
     for (path, mode), ok in repeats.items():
         if ok is not None:
             checks[f"repeat/{path}/{mode}"] = bool(ok)
@@ -430,7 +442,13 @@ def evaluate_gate(metrics, modes, repeats, paths=("ref", "cand"), require_matche
         # matched result is missing.
         for mode in missing:
             checks[f"accuracy/{mode}"] = False
-    passed = all(checks.values())
+    if runs is not None:
+        for path in paths:
+            for mode in modes:
+                selected = [r for r in runs if r["path"] == path and r["mode"] == mode]
+                checks[f"samples/{path}/{mode}"] = any(not r["warmup"] for r in selected)
+                checks[f"finite/{path}/{mode}"] = bool(selected) and all(r["finite"] for r in selected)
+    passed = bool(modes) and all(checks.values())
     accuracy_not_applicable = not evaluated and not require_matched
     if not passed:
         status = "failed"
@@ -660,6 +678,10 @@ def main():
                     help="auto: both paths require every requested mode to have a matched "
                          "result; on/off overrides (off = single-path diagnostic)")
     args = ap.parse_args()
+    try:
+        modes = validate_benchmark_request(args.modes, args.warmup, args.repeats)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     os.environ["APXINF_OPENWAM_GRAPH"] = "1" if args.graph == "on" else "0"
 
@@ -670,10 +692,6 @@ def main():
 
     run_dir = Path(args.out)
     run_dir.mkdir(parents=True, exist_ok=True)
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
-    for m in modes:
-        if m not in MODES:
-            ap.error(f"unknown mode {m}")
 
     from omegaconf import OmegaConf
     from PIL import Image
@@ -834,10 +852,10 @@ def main():
     metrics = build_metrics(finals, modes, mask=active_mask)
     require_matched = None if args.require_matched == "auto" else args.require_matched == "on"
     gate = evaluate_gate(metrics, modes, repeats, paths=paths,
-                         require_matched=require_matched)
+                         require_matched=require_matched, runs=runs)
     metrics["gate"] = gate
     metrics["repeat_bitwise"] = {f"{p}/{m}": v for (p, m), v in repeats.items()}
-    (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    (run_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False))
 
     # Diagnostic profile request: per-forward/step sync, compared against the
     # formal timing of the same path/mode so the timer overhead is explicit.
