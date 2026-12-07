@@ -166,6 +166,11 @@ impl Pi0FastVlaRuntime {
 }
 
 impl VlaRuntime for Pi0FastVlaRuntime {
+    /// The MUSA port has one precision path, so the variant is always BF16.
+    fn model_variant(&self) -> Option<&'static str> {
+        Some("bf16")
+    }
+
     fn contract(&self) -> VlaContract {
         VlaContract {
             action_shape: [1, self.config.max_action_tokens],
@@ -270,6 +275,33 @@ fn install_tactics(ctx: &MusaContext, options: &LoadOptions) -> Result<()> {
     apxinf_musa::kernels::gemm::configure_tuning(ctx, mode, database.as_slice(), paths)
 }
 
+/// Resolve `precision` and `model_variant` into the single precision request.
+///
+/// This mirrors `pi0fast::config::load_precision` without importing it: the
+/// port keeps its own config module, and the resolver is part of the loader
+/// contract. `fp8_static` resolves to [`ModelPrecision::Fp8`] and is then
+/// rejected by the caller's BF16-only gate rather than silently loading BF16;
+/// unknown names and a `model_variant` mixed with a non-`auto` precision are
+/// errors too.
+fn resolve_precision(options: &LoadOptions) -> Result<ModelPrecision> {
+    let Some(name) = options.model_variant.as_deref() else {
+        return Ok(options.precision);
+    };
+    if options.precision != ModelPrecision::Auto {
+        return Err(Error::Other(
+            "use model_variant without legacy precision".into(),
+        ));
+    }
+    match name {
+        "auto" => Ok(ModelPrecision::Auto),
+        "bf16" => Ok(ModelPrecision::Bf16),
+        "fp8_static" => Ok(ModelPrecision::Fp8),
+        value => Err(Error::Other(format!(
+            "unsupported pi0fast model_variant {value:?}; expected auto, bf16, fp8_static"
+        ))),
+    }
+}
+
 /// Load one π0-FAST checkpoint for a MUSA device.
 pub fn load(
     path: &Path,
@@ -293,10 +325,10 @@ pub fn load(
             "π0-FAST does not support synthetic weights yet".into(),
         ));
     }
-    if !matches!(options.precision, ModelPrecision::Auto | ModelPrecision::Bf16) {
+    let precision = resolve_precision(options)?;
+    if !matches!(precision, ModelPrecision::Auto | ModelPrecision::Bf16) {
         return Err(Error::Other(format!(
-            "π0-FAST on MUSA implements BF16 only, got {:?}",
-            options.precision
+            "π0-FAST on MUSA implements BF16 only, got {precision:?}"
         )));
     }
     if options.calibration_path.is_some() {
@@ -336,4 +368,47 @@ pub fn load(
         config,
         runtime,
     })))
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::resolve_precision;
+    use crate::auto::{LoadOptions, ModelPrecision};
+
+    #[test]
+    fn variants_resolve_at_the_loader_boundary() {
+        assert_eq!(
+            resolve_precision(&LoadOptions::default()).unwrap(),
+            ModelPrecision::Auto
+        );
+        assert_eq!(
+            resolve_precision(&LoadOptions {
+                model_variant: Some("bf16".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            ModelPrecision::Bf16
+        );
+        // The loader's BF16-only gate rejects this after resolution; the
+        // resolver must not silently coerce FP8 to BF16.
+        assert_eq!(
+            resolve_precision(&LoadOptions {
+                model_variant: Some("fp8_static".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            ModelPrecision::Fp8
+        );
+        assert!(resolve_precision(&LoadOptions {
+            model_variant: Some("fp8_dynamic".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(resolve_precision(&LoadOptions {
+            model_variant: Some("bf16".into()),
+            precision: ModelPrecision::Bf16,
+            ..Default::default()
+        })
+        .is_err());
+    }
 }

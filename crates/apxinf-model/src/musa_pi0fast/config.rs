@@ -120,9 +120,10 @@ impl Default for Pi0FastConfig {
             action_head_extra_tokens: vec![1, 4022, 235_248, 235_292, 235_371],
             max_token_len: 200,
             num_views: 3,
-            // Padding views exist only when a checkpoint declares them, so an
-            // absent key means every declared camera is a real one.
-            empty_cameras: 0,
+            // Matches `pi0fast::config`: three declared views, one of them a
+            // -1 padding camera. A `config.json` that declares the count
+            // overrides this.
+            empty_cameras: 1,
             image_size: 224,
             patch_size: 14,
             vision_width: 1152,
