@@ -159,14 +159,18 @@ fn scaled_sqrt_bf16(width: usize) -> f32 {
 /// embedding row downstream.
 ///
 /// # Why the check is conditional
-/// It is a **host round trip inside the model's execution**, which
+/// The `is_capturing()` term belongs to the **PI0.5 shared path**, not to a
+/// graph mode π0-FAST once had: π0-FAST is eager-only and enters through
+/// [`lookup_bf16_into_trusted`], so for it `check_ids` is always false and the
+/// guard is never reached. PI0.5 calls [`lookup_bf16_into`] (`check_ids` true)
+/// and still captures, so it is the only reason this branch exists.
+///
+/// The check is a **host round trip inside the model's execution**, which
 /// `doc/model-execution-wiring.md`'s residency gate forbids between the public
 /// inputs and the outputs, and a synchronous device-to-host copy cannot appear
-/// inside a capture region at all. So it runs whenever no capture is being
-/// recorded. π0-FAST is eager-only and therefore always checks; the PI0.5
-/// models, which share this operator and still capture, run the check during
+/// inside a capture region at all. PI0.5 therefore runs the check during
 /// preparation -- before `musaStreamBeginCapture`, on the same stream and
-/// buffers -- so their prepared plan does validate the ids the buffers hold.
+/// buffers -- so its prepared plan does validate the ids the buffers hold.
 ///
 /// A plan is replayed only by those PI0.5 models, and the validity of its ids
 /// is checked by the model layer where it publishes them
@@ -185,6 +189,8 @@ fn launch_lookup(
     vocab: usize,
     check_ids: bool,
 ) -> Result<()> {
+    // PI0.5 capture seam (see the doc above); π0-FAST always arrives through
+    // `lookup_bf16_into_trusted`, i.e. with `check_ids == false`.
     if check_ids && !crate::workspace::is_capturing() {
         let mut raw = vec![0u8; tokens * std::mem::size_of::<u32>()];
         ids.copy_to_host(&mut raw)
