@@ -107,12 +107,20 @@ whose spread is at most 0.19; the cache's own top two there are exactly tied.
 budget; `scripts/pi0fast_musa_compare.py --compare-tokens 256` prints where the
 fork lands.
 
-The window's `|` terminator is 235371, and it never appears in this stream, so
-the fixture cannot exercise an early stop on a real terminator. The policy's
-`stop_token` path is covered by `stop_token_ends_the_decode_early`, which uses
-two ids from the stream itself; on a real LIBERO frame the terminator lands at
-token 12-30 of 256 and ends the decode there. `scripts/pi0fast_musa_compare.py`
-runs the same comparison through the Python binding.
+The window's `|` terminator is 235371, and the from-zero stream on the
+synthetic prompt never emits it. `terminator_ends_the_stream_at_the_reference_step_and_a_limit_shortens_it`
+therefore uses a second fixture recorded from a real LIBERO frame, with the
+prompt teacher-forced: the policy's prompt for that episode plus `Action: `
+plus the reference's own first 21 action ids. Decoding from there, the
+reference emits `|` on its next step (the 23rd generated token, inside the
+12-30 range real requests terminate in), and the port reproduces that short
+stream exactly -- the teacher-forced tail has a top-2 margin of 10.0 there,
+unlike the from-zero stream. The same test pins the CUDA `max_new_tokens`
+rule: a budget ending one token before `|` cannot emit it, one more step
+includes it, and 0/257 are rejected. `stop_token_ends_the_decode_early`
+covers the same seam on the synthetic frame. Both fixtures record the exact
+command and the checkpoint/frame digests; `scripts/pi0fast_musa_compare.py`
+replays them through the Python binding, including the image-backed one.
 
 ## Enabling it
 

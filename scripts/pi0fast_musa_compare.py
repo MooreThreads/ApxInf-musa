@@ -4,10 +4,12 @@
 The reference JSON comes from `scripts/pi0fast_torch_reference.py`; this builds
 the same observation (the two views the caller supplies, NHWC) and runs
 `infer_action_tokens_rgb`, then compares the prefix of the decoded stream token
-by token. It needs the `apxinf_py` wheel on the machine that owns the M1000.
-The two streams fork at step 146 of the checked-in frame (the reference itself
-is undecidable there); pass `--expect-fork 146 --compare-tokens 256` to accept
-that fork as known.
+by token. A reference recorded with `--image-file` carries its PNGs under
+`input.image_files`, resolved from the repository root. It needs the
+`apxinf_py` wheel on the machine that owns the M1000. The two streams fork at
+step 146 of the checked-in synthetic frame (the reference itself is undecidable
+there); pass `--expect-fork 146 --compare-tokens 256` to accept that fork as
+known.
 """
 
 from __future__ import annotations
@@ -16,13 +18,43 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
 import apxinf_py
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
-def build_rgb(views: int, image_size: int, image: str) -> np.ndarray:
+
+def load_png_views(files: list[str], views: int, image_size: int) -> np.ndarray:
+    from PIL import Image
+
+    paths = files * views if len(files) == 1 else files
+    if len(paths) != views:
+        raise SystemExit(f"need one or {views} image files, got {len(paths)}")
+    frames = []
+    for path in paths:
+        resolved = Path(path)
+        if not resolved.is_absolute():
+            resolved = REPO_ROOT / resolved
+        with Image.open(resolved) as handle:
+            frame = handle.convert("RGB")
+            if frame.size != (image_size, image_size):
+                raise SystemExit(
+                    f"{resolved} is {frame.size}, expected {image_size}x{image_size}"
+                )
+            frames.append(np.asarray(frame, dtype=np.uint8))
+    return np.stack(frames)
+
+
+def build_rgb(views: int, image_size: int, document: dict) -> np.ndarray:
+    image = document["image"]
+    if image == "file":
+        files = document.get("image_files")
+        if not files:
+            raise SystemExit("reference says image=file but carries no image_files")
+        return load_png_views(files, views, image_size)
     size = views * image_size * image_size * 3
     if image == "const":
         return np.full(size, 128, np.uint8).reshape(views, image_size, image_size, 3)
@@ -59,7 +91,7 @@ def main() -> int:
     model = apxinf_py.ModelRunner.load("pi0_fast-cuda", args.checkpoint, device=args.device)
     print(f"load {time.time() - started:.1f}s views={model.num_views} image={model.image_size}", flush=True)
 
-    rgb = build_rgb(model.num_views, model.image_size, document["image"])
+    rgb = build_rgb(model.num_views, model.image_size, document)
     ids = np.asarray(document["token_ids"], np.uint32)
     started = time.time()
     decoded = np.asarray(model.infer_action_tokens_rgb(rgb, "nhwc", ids, stop_token=None))

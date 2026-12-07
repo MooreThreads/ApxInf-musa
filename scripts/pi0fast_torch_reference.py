@@ -25,10 +25,10 @@ The two are mathematically identical, but their BF16 reduction orders can pick
 different ids once a near-tied argmax comes up, so the cached stream is what
 isolates "cache vs recompute" from "port vs torch".
 
-The output records the checkpoint path, the exact command and (unless
-`--no-sha256`) the checkpoint's SHA-256, and the script asserts that its
-hand-built PaliGemma config agrees with the checkpoint's LeRobot `config.json`
-on the fields that file declares.
+The output records the checkpoint path, the exact command, the SHA-256 of the
+checkpoint (unless `--no-sha256`) and of each `--image-file`, and the script
+asserts that its hand-built PaliGemma config agrees with the checkpoint's
+LeRobot `config.json` on the fields that file declares.
 
 Usage: `python scripts/pi0fast_torch_reference.py [--steps N] [--decode cache]
 [--no-sha256] [--out FILE]`. Needs torch (a MUSA build works on M1000),
@@ -338,12 +338,16 @@ def checkpoint_file(checkpoint: str) -> Path:
     return path
 
 
-def checkpoint_sha256(checkpoint: str) -> str:
+def file_sha256(path: str) -> str:
     digest = hashlib.sha256()
-    with open(checkpoint_file(checkpoint), "rb") as handle:
+    with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 24), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def checkpoint_sha256(checkpoint: str) -> str:
+    return file_sha256(str(checkpoint_file(checkpoint)))
 
 
 def check_checkpoint_config(checkpoint: str, views: int, steps: int) -> None:
@@ -443,6 +447,11 @@ def main() -> None:
             "image_size": IMAGE_SIZE,
             "image": "file" if args.image_file else args.image,
             "image_files": args.image_file.split(",") if args.image_file else None,
+            "image_sha256": (
+                [file_sha256(path) for path in args.image_file.split(",")]
+                if args.image_file
+                else None
+            ),
             "prompt": "ids" if args.prompt_ids else args.prompt,
             "attention": args.attn,
             "decode": args.decode,
