@@ -407,30 +407,11 @@ impl Gr00tPreparedInputs {
         }
     }
 
-    fn update(&self, observation: &Gr00tObservation, stream: *mut std::ffi::c_void) -> Result<()> {
-        // Invariant: callers must not invoke `update` while a replay that
-        // reads these inputs is in flight. Every prepared run synchronizes
-        // before returning its host action; the uploads below are ordered
-        // before the replay on the same stream.
-        let pinned = &self.pinned;
-        transfers::copy_cpu_to_device_pinned(
-            &observation.pixel_values,
-            &self.pixel_values,
-            &pinned.pixel_values,
-            stream,
-        )?;
-        transfers::copy_cpu_to_device_pinned(
-            &observation.state,
-            &self.state,
-            &pinned.state,
-            stream,
-        )?;
-        transfers::copy_cpu_to_device_pinned(
-            &observation.noise,
-            &self.noise,
-            &pinned.noise,
-            stream,
-        )?;
+    unsafe fn update(
+        &self,
+        observation: &Gr00tObservation,
+        stream: *mut std::ffi::c_void,
+    ) -> Result<()> {
         let token_bytes = observation
             .token_ids
             .iter()
@@ -443,9 +424,30 @@ impl Gr00tPreparedInputs {
                 token_bytes.len()
             )));
         }
-        self.token_ids
-            .copy_from_host_pinned(&token_bytes, &pinned.token_ids, stream)
-            .map_err(Error::Cuda)
+        let pinned = &self.pinned;
+        unsafe {
+            transfers::copy_cpu_to_device_pinned(
+                &observation.pixel_values,
+                &self.pixel_values,
+                &pinned.pixel_values,
+                stream,
+            )?;
+            transfers::copy_cpu_to_device_pinned(
+                &observation.state,
+                &self.state,
+                &pinned.state,
+                stream,
+            )?;
+            transfers::copy_cpu_to_device_pinned(
+                &observation.noise,
+                &self.noise,
+                &pinned.noise,
+                stream,
+            )?;
+            self.token_ids
+                .copy_from_host_pinned(&token_bytes, &pinned.token_ids, stream)
+                .map_err(Error::Cuda)
+        }
     }
 }
 
@@ -458,16 +460,21 @@ impl Gr00tCapturedGraph {
         token_cache: &mut Option<(Vec<u32>, DeviceBuffer)>,
     ) -> Result<Tensor> {
         let previous_cache = token_cache.take();
-        self.inputs
-            .update(observation, backend.context().stream().handle())?;
         let mut tokens = previous_cache.map(|(tokens, _)| tokens).unwrap_or_default();
         tokens.clone_from(&observation.token_ids);
+        // SAFETY: the plan owns separate staging and device inputs for each
+        // upload. The replay is on their stream, which is drained on either
+        // result before these buffers can be dropped or reused.
+        let replay =
+            unsafe { self.inputs.update(observation, backend.context().stream().handle()) }
+                .and_then(|()| self.graph.replay());
+        let synchronized = backend.synchronize();
+        replay?;
+        synchronized?;
         // The cached DeviceBuffer is a shallow clone of this plan's token
         // buffer. It must not outlive the plan, and no eager path may reuse
         // that buffer while the plan is live.
         *token_cache = Some((tokens, self.inputs.token_ids.clone()));
-        self.graph.replay()?;
-        backend.synchronize()?;
         let output = self
             .output
             .reshape(vec![1, config.action_horizon, config.max_action_dim])?;
@@ -759,17 +766,24 @@ impl<E: Gr00tPrecisionExecution> Gr00tExecutor<E> {
     ) -> Result<Tensor> {
         let _inference_range = crate::profiling::trace::range("gr00t_infer_prepared_no_graph");
         drop(self.captured_graph.take());
-        inputs.update(observation, self.backend.context().stream().handle())?;
-        let device_observation = inputs.observation(observation);
-        self.prepare_fixed_inputs_with_groups(
-            &device_observation,
-            Some(inputs.token_ids.clone()),
-            token_groups,
-        )?;
-        let actions = kernels::with_workspace_eager(workspace, || {
-            self.infer_device_with_groups(&device_observation, token_groups)
-        })?;
-        self.finish_actions(actions)
+        let actions = (|| {
+            // SAFETY: these fixed buffers are used on the executor's stream,
+            // which is drained below even when an upload or inference fails.
+            unsafe { inputs.update(observation, self.backend.context().stream().handle()) }?;
+            let device_observation = inputs.observation(observation);
+            self.prepare_fixed_inputs_with_groups(
+                &device_observation,
+                Some(inputs.token_ids.clone()),
+                token_groups,
+            )?;
+            kernels::with_workspace_eager(workspace, || {
+                self.infer_device_with_groups(&device_observation, token_groups)
+            })
+        })();
+        let synchronized = self.backend.synchronize();
+        let actions = actions?;
+        synchronized?;
+        self.backend.to_cpu(&actions)
     }
 
     fn validate_observation(&self, observation: &Gr00tObservation) -> Result<()> {

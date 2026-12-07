@@ -19,16 +19,23 @@ graph lifetime, and the flow schedule.
 | --- | --- |
 | Jetson AGX Thor (SM110) | BF16, calibrated FP8 |
 | Jetson AGX Orin (SM87) | BF16, INT8/W8A8 |
+| AMD gfx1151 (HIP) | BF16 |
 | MTT M1000 (MP22) | BF16 (preprocessed two-view); FP8/INT8 rejected at load |
 | MTT S5000 (MP31) | BF16, calibrated static FP8; INT8 rejected at load |
 
 Not validated: single-camera input, and sequence lengths other than the
 measured 145-token profile.
 
-`precision="auto"` selects BF16 on every platform. Unsupported combinations
-fail at load time; they never silently fall back to another precision. Static
-FP8 is an explicit deployment choice that also requires a calibration profile
-matching the weights and processor resources.
+`model_variant="auto"` selects BF16 on every supported platform. Unsupported
+combinations fail at load time; they never silently fall back to another
+precision. Static FP8 is an explicit deployment choice that also requires a
+calibration profile matching the weights and processor resources.
+
+AMD GPUs run the independent HIP port `hip_gr00t/` (registered as
+`Gr00tN1d7-hip`), not the CUDA executor pair below — the same accuracy
+fixtures gate both; see [the HIP port notes](hip-gr00t.md). It is BF16 only:
+gfx1151 has no FP8 tensor cores, so quantization requests are refused with
+the hardware reason rather than silently falling back.
 
 The loader selects the precision exactly once and constructs a concrete
 runtime/executor pair:
@@ -87,7 +94,7 @@ from apxinf import AutoPolicy
 
 policy = AutoPolicy.from_pretrained(
     "/models/GR00T-N1.7-LIBERO/libero_10",
-    precision="bf16",
+    model_variant="bf16",
 )
 
 result = policy.infer({
@@ -129,7 +136,7 @@ The generic command-line example uses the same default resource directory:
 
 ```bash
 python python/apxinf/examples/autopolicy_infer.py \
-  --model-dir /models/GR00T-N1.7-LIBERO/libero_10 --precision bf16
+  --model-dir /models/GR00T-N1.7-LIBERO/libero_10 --model-variant bf16
 ```
 
 For LIBERO, GR00T's official state contract has eight values: XYZ, axis-angle
@@ -207,12 +214,13 @@ not copied into the read-only checkpoint and is not committed to this tree.
 | Thor | FP8 | 32.557 ms | 35.436 ms |
 | Orin | BF16 | 75.778 ms | 84.864 ms |
 | Orin | W8A8 | 56.711 ms | 64.924 ms |
-| MTT M1000 (MUSA) | BF16 | — | 266.735 ms  |
-| MTT S5000 (MUSA) | BF16 | — | 21.8226 ms  |
-| MTT S5000 (MUSA) | static FP8 | — | **16.0896 ms**  |
+| gfx1151 (HIP, BF16, graph) | BF16 | — | 73.1 ms |
+| MTT M1000 (MUSA) | BF16 | — | 269.0079 ms |
+| MTT S5000 (MUSA) | BF16 | — | 21.8372 ms |
+| MTT S5000 (MUSA) | static FP8 | — | **16.0338 ms** |
 
 The MUSA rows are the 145-token preprocessed fixture, two views, `require-graph`,
-warmup 10 / iterations 100, 3 repetitions, on commit `8e0fac0`; the M1000 data
+warmup 10 / iterations 100, 3 repetitions, on commit `7bca333`; the M1000 data
 uses the MTT E300 64 GB module with compute-only high-performance mode enabled
 (the card held ~6.4 GiB), and the S5000 was idle. They are not the LIBERO simulator;
 see `doc/musa-backend.md#performance` for the route, tactics database, capture
@@ -232,22 +240,28 @@ executed actions per chunk.
 
 ## Fixed-input benchmark
 
-The maintained runner uses tensors produced by the official NVIDIA processor.
-Its timing boundary starts at those host tensors and ends after model-core
-action D2H; it excludes simulator and raw-observation preprocessing time.
+The benchmark constructs deterministic tensors in memory. No dataset, saved
+input tensors, processor installation, or separate backbone path is needed.
+Use a prepared checkpoint containing `assets/cosmos`; see [Loading](#loading).
+The workload has 256 patches per view, 90/156 tokens for one/two views,
+LIBERO embodiment 2, and zero diffusion noise. It measures host tensors through
+CUDA Graph execution and action D2H, excluding raw-observation preprocessing.
+Synthetic outputs are used only for timing, not accuracy evaluation.
 
-```bash
+Build the example once; later runs reuse it:
+
+```sh
+cargo build --release -p apxinf-model --features cuda --example gr00t_bench
 python scripts/bench_gr00t.py \
-  --checkpoint /models/GR00T-N1.7-LIBERO/libero_10 \
-  --backbone /models/GR00T-N1.7-LIBERO/libero_10/assets/cosmos \
-  --fixture devlocal/gr00t/fixtures/libero-two-view \
-  --precision bf16 \
-  --warmup 10 \
-  --iterations 50
+  --model-dir /models/GR00T-N1.7-LIBERO/libero_10 \
+  --model-variant bf16 --views 2 --warmup 30 --samples 200 \
+  --binary target/release/examples/gr00t_bench \
+  --tactics devlocal/gr00t/results/thor-bf16-2v-tactics.json --autotune \
+  --out devlocal/gr00t/results/thor-bf16-2v.json
 ```
 
-Use `--calibration` for FP8, `--tactics` for an explicit tactic database, and
-`--reference` for a numerical parity gate. When the installed CUDA/cuBLAS or
+Use `--calibration` for FP8 and `--tactics` for an explicit tactic database.
+When the installed CUDA/cuBLAS or
 kernel implementation version does not match a stored database, pass an
 explicit new `--tactics` path together with `--autotune`; never rewrite the
 bundled database merely to bypass provenance validation. The report records
@@ -264,8 +278,8 @@ grids, explicit processor-owned initial noise, and preprocessed tensors from
 the official processor. BF16 runs on every generation; calibrated static
 FP8 runs only on native-E4M3 hardware (`MP31`, S5000/S4000) and is rejected at
 load on `MP22` and on builds without the muDNN FP8 route. INT8 is rejected on
-MUSA. `precision="auto"` stays BF16; FP8 is an explicit choice that requires a
-calibration profile matching the weights and processor resources.
+MUSA. `model_variant="auto"` stays BF16; FP8 is an explicit choice that requires
+a calibration profile matching the weights and processor resources.
 
 Build the native runner for the target MUSA generation, then use the Python
 script only as a launcher and report/parity wrapper:
@@ -418,8 +432,8 @@ normalization, and RoPE fallbacks; 145 is a measured profile, not a required
 constant. MUSA-specific assembly images are selected inside the backend
 dispatcher and never by model-layer kernel names.
 
-The repository's shared LIBERO evaluator selects the GR00T state adapter while
-leaving the existing OpenPI state wire format unchanged for other policies:
+On MUSA, the shared LIBERO evaluator uses the GR00T state adapter and the
+checkpoint's official processor:
 
 ```bash
 python scripts/eval_libero.py \
@@ -430,9 +444,46 @@ python scripts/eval_libero.py \
   --trials-per-task 10 \
   --max-steps 720 \
   --replan-steps 8 \
-  --results-jsonl <out>/libero-bf16.jsonl \
-  --summary-json <out>/libero-bf16-summary.json
+  --results-jsonl devlocal/gr00t/results/libero-musa-bf16.jsonl \
+  --summary-json devlocal/gr00t/results/libero-musa-bf16-summary.json
 ```
+
+For the CUDA [fixed-input benchmark](#fixed-input-benchmark), run `--views 1`
+and `--views 2` for every supported table row:
+
+| Hardware | `--model-variant` | Additional input |
+|---|---|---|
+| Thor | `bf16` | None |
+| Thor | `fp8_static` | `--calibration /path/to/matching-calibration.json` |
+| Orin | `bf16` | None |
+| Orin | `int8_dynamic` | None |
+
+Give each hardware/precision/view combination its own tactic and output path.
+The first run uses `--autotune`; repeat with the same `--tactics` and omit
+`--autotune` to measure reuse. A database must match the actual CUDA/cuBLAS,
+GPU and kernel build; do not edit its identity to force compatibility.
+The report must say `cuda-graph`, contain finite actions, and preserve all raw
+samples. Lock CPU/GPU/EMC clocks and fan, exclude competing GPU work, and record
+the source commit, binary hash and calibration/tactic hashes with each run.
+
+Robo's `scripts/bench_gr00t.py` forwards to this same implementation in its
+pinned ApxInf checkout. It takes the same arguments. The table retains the
+previously published results; use the fixed-input benchmark for new measurements.
+
+Real LIBERO task evaluation uses simulator observations through the shared
+evaluator. It selects GR00T's named state and decoded-gripper adapter:
+
+```sh
+python scripts/eval_libero.py --backend in-process \
+  --model-dir /models/GR00T-N1.7-LIBERO/libero_10 --precision bf16 \
+  --suite libero_10 --trials-per-task 10 --seed 7 \
+  --max-steps 720 --replan-steps 8 \
+  --results-jsonl devlocal/gr00t-eval/results.jsonl \
+  --summary-json devlocal/gr00t-eval/summary.json
+```
+
+Use the matching FP8 calibration or Orin INT8 precision for those campaigns.
+The constructed benchmark tensors are never scored as task observations.
 
 ## Validation contract
 
@@ -456,8 +507,8 @@ The current Orin gold parity on the 145-token fixture is cosine
 `0.9999962154`, relative L2 `0.0027513`, and maximum absolute error
 `0.01953125`.
 
-One-view fixtures are used only for fixed-input numerical accuracy and
-performance; they are never used for LIBERO closed-loop task evaluation. The
+One-view constructed inputs are used for performance; they are never used
+for LIBERO closed-loop task evaluation. The
 two-view release campaign uses 10 episodes for each of the 10 LIBERO-10 tasks
 and each supported platform/precision pair. GR00T LIBERO rollouts explicitly
 use the NVIDIA N1.7 evaluation protocol of 720 maximum simulator steps and 8

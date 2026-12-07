@@ -59,14 +59,29 @@ entry from the compiler cache of the thread that created it. Dropping a Rust
 `Compiled` uses that ownership path;
 the bridge does not clear other functions' compiler caches.
 
+`Stream::async_eval` enqueues evaluation and returns, so host work such as a
+Neural Engine prediction overlaps the GPU; a later evaluation, download or
+dependent operation waits for it.
+
 `Stream::counters()` snapshots cumulative trace callbacks, explicit upload and
 download bytes, and evaluation boundaries (including downloads). Cloned streams
 share counters; separate logical streams do not. Byte counters report bridge
-host IO, not driver transfers. `memory_stats`, `reset_peak_memory` and
-`clear_cache` observe or change the process-wide MLX allocator. Synchronize before
+host IO, not driver transfers. `memory_stats`, `reset_peak_memory`, `set_cache_limit`
+and `clear_cache` observe or change the process-wide MLX allocator. Synchronize before
 comparing release observations and run memory qualification in an isolated
 process. The ignored `metal_memory` integration executable checks repeated
 compiled-instance release and pool reuse when run under the shared Metal lock.
+
+MLX keeps freed buffers in that allocator for reuse, and its own cache limit is
+its memory limit. Every new input shape adds buffers that later shapes rarely
+reuse, so a workload with many prompt lengths or image sizes grows the cache
+far past its live memory. `Stream::metal` therefore sets the cache limit to
+`DEFAULT_CACHE_LIMIT_BYTES` (1 GiB) unless the caller has already set one. A
+caller that wants another bound calls `set_cache_limit` before or after loading;
+creating another stream does not replace it. `set_cache_limit(usize::MAX)`
+removes the bound. MLX has no getter for the cache limit, so a stream treats a
+limit equal to MLX's memory limit, MLX's own initial value, as not chosen. The
+ignored `metal_cache_limit` executable checks both cases.
 
 Native `Array` operations use MLX semantics, including broadcasting. Metal
 models compose them directly and own their rounding, fusion and compilation
@@ -131,8 +146,41 @@ Kernel templates take dtype, integer and boolean arguments (`TemplateArg`).
 An integer template is a specialization fact: each distinct value builds and
 caches a separate Metal pipeline the first time it is used.
 
-The Clef-derived fusions are `Q4TransposeDecode`, `PadRowsF16`,
-`SplitF16Gemm`, `GatedDeltaRecurrence` and `HalfSplitRope`. They decode affine Q4 group-64
-weights to FP16 for one call only; they keep no decoded weight resident.
+The Clef fusions are `Q4TransposeDecode`, `PadRowsF16`, `SplitF16Gemm`,
+`GatedDeltaRecurrence`, `HalfSplitRope`, `Q4RowDecodeF16`, `F16Gemm`,
+`F16GateSwiglu` and `CausalDepthwiseConv`, with the wm1/wn2 tile of
+`SplitF16Gemm` and the `GatedDeltaLayout::EightLanes` recurrence. They decode affine Q4 group-64 weights to FP16 for one call
+only; they keep no decoded weight resident. `F16GateSwiglu` includes MLX
+0.32.3's Steel loader, MMA and transform headers as installed (MIT). The two
+recurrence layouts change only the reduction order, not the operation.
 Their tests compare each kernel with MLX operators or a host reference on
 small shapes. They do not qualify the Clef model.
+
+The Neural Engine boundary kernels are `AneTileHandoff` (padded FP16 rows
+and channel-first tiles) and `AneTileMerge` (both per-token scales plus the
+GPU share); `MppF16Gemm` and `SplitMppF16Gemm` are the Metal 4 projection
+pair. `Array::to_bytes_ready` waits for one row-contiguous array only and
+leaves later work on its stream running.
+
+`InterleavedQkNormRope` adapts the mflux Qwen-Image attention prologue:
+per-head RMSNorm, interleaved-pair RoPE from FP32 tables and the
+`[B, L, H * D]` to `[B, H, L, D]` layout change in one kernel.
+`Array::random_key` and `Array::random_normal` expose the MLX threefry
+generator, so seeded noise matches `mx.random.normal(..., key=mx.random.key(seed))`.
+
+`SwigluMlpGemv` runs a BF16 SwiGLU MLP for one or two rows at width 1024
+and inner width 3072 (the Qwen3-TTS code predictor MLP): row4-packed weights
+for one row, a fused gate/up kernel for two. Its reduction order differs from
+MLX matmul, so its test compares within a tolerance of the composed operators.
+
+Sampling families use `Array::random_split` and `Array::categorical`. MLX's
+global key sequence (`mx.random.seed`, then key-less random calls) splits the
+state key before each call, passes the second key to the call and keeps the
+first; a family that owns the key reproduces the same stream by doing the
+same. MLX 0.32.3 samples a single row of logits by inverse CDF, whereas 0.31.2
+used Gumbel-max, so seeded samples depend on the pinned MLX version.
+`top_k_mask` keeps partition-generated indices on the device. `put_along_axis`
+accepts a host index slice and its shape, validates every index before upload,
+and rejects out-of-range indices instead of forwarding unchecked device indices
+to MLX. Negative indices count from the end. `pad` and
+`conv_transpose1d` cover causal audio codecs.

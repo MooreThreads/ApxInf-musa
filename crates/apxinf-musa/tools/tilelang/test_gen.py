@@ -33,6 +33,13 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gen.generated_source(obj)
 
+    def test_wrapper_init_tables_have_unique_symbols(self):
+        source = 'void init_table() {} int init() { init_table(); return 0; }'
+        for entry in ('kTl0_part', 'kTl0_reduce'):
+            renamed = gen.rename_symbols(source, entry)
+            self.assertEqual(renamed.count(f'{entry}_init_table()'), 2)
+            self.assertNotIn(' init_table(', renamed)
+
     def test_target_identity_invalidates_cache(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'op.py'
