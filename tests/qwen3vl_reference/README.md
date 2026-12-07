@@ -48,17 +48,25 @@ Use the same Qwen3-VL-2B-Instruct checkpoint for reference generation and native
 inference. There are **two different oracles**: Hugging Face for accuracy, and
 an older generic-MUSA implementation for the saved-baseline comparison.
 
-From the current repository root, prepare the HF NPZs. In a CUDA environment
-with the Python dependencies above, run `python scripts/hf_reference_dump.py
---only qwen3vl_text` and `python scripts/hf_reference_dump.py --only qwen3vl_image`
-(with `APXINF_QWEN3VL_MODEL_DIR` set there), then copy the NPZs to the M1000.
-Alternatively, on a checkout with PR #11 history, use the corrected tracked
-text reference and the repository image reference **without overwriting either**:
+From the current repository root, fetch the pinned legacy runner and prepare a
+directory for the fixtures:
 
 ```bash
 export FIX="$PWD/devlocal/qwen3vl/native-fixtures"
 mkdir -p "$FIX"
-git show 106634c:tests/qwen3vl_reference/qwen3vl_text.npz > "$FIX/text.npz"
+git fetch --no-tags https://github.com/MooreThreads/ApxInf-musa.git refs/pull/11/head
+export QWEN_LEGACY_REV=106634cde0c8a2621388fbf62b4dc5eefe49a7f8
+```
+
+Prepare the HF NPZs. In a CUDA environment
+with the Python dependencies above, run `python scripts/hf_reference_dump.py
+--only qwen3vl_text` and `python scripts/hf_reference_dump.py --only qwen3vl_image`
+(with `APXINF_QWEN3VL_MODEL_DIR` set there), then copy the NPZs to the M1000.
+Alternatively, use the corrected text reference from PR #11 and the repository
+image reference **without overwriting either**:
+
+```bash
+git show "$QWEN_LEGACY_REV:tests/qwen3vl_reference/qwen3vl_text.npz" > "$FIX/text.npz"
 cp tests/qwen3vl_reference/qwen3vl_image.npz "$FIX/image.npz"
 ```
 
@@ -83,7 +91,7 @@ separate Cargo target directory to avoid stale native objects across revisions:
 
 ```bash
 legacy=$(mktemp -d "$FIX/legacy-src.XXXXXX")
-git archive 106634c | tar -x -C "$legacy"
+git archive "$QWEN_LEGACY_REV" | tar -x -C "$legacy"
 (cd "$legacy" && CARGO_TARGET_DIR="$FIX/legacy-target" cargo run --release \
   -p apxinf-model --features musa --example qwen3vl_musa_check -- \
   "$APXINF_QWEN3VL_MODEL_DIR" "$QWEN_IMAGE_INPUT" "$QWEN_IMAGE_BASELINE")

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -214,14 +215,11 @@ struct ReaderEntry {
 
 /// A checkpoint read one tensor at a time.
 ///
-/// `open` reads only headers; `take` reads the named tensor's bytes with
-/// `read_exact_at`, so a caller that consumes tensors as it builds device state
+/// `open` reads only headers; `take` reads the named tensor's bytes,
+/// so a caller that consumes tensors as it builds device state
 /// never materialises the whole checkpoint. This is the streaming counterpart
 /// of [`load_native_path`], and it preserves the same sharded-index validation,
 /// duplicate/missing checks, unsafe-path rejection and metadata union.
-///
-/// `take` uses `std::os::unix::fs::FileExt::read_exact_at`, so streaming
-/// requires a Unix target.
 pub struct CheckpointReader {
     shards: Vec<ReaderShard>,
     entries: HashMap<String, ReaderEntry>,
@@ -329,21 +327,22 @@ impl CheckpointReader {
     /// Read one tensor, removing it from the reader. `Ok(None)` when the name is
     /// absent or was already taken, matching a map's `remove` semantics.
     pub fn take(&mut self, name: &str) -> Result<Option<Tensor>, String> {
-        use std::os::unix::fs::FileExt;
-
         let Some(entry) = self.entries.remove(name) else {
             return Ok(None);
         };
         let mut bytes = vec![0u8; entry.len];
-        self.shards[entry.shard]
-            .file
-            .read_exact_at(&mut bytes, entry.abs_start as u64)
+        read_exact_at(&mut self.shards[entry.shard].file, &mut bytes, entry.abs_start)
             .map_err(|e| format!("failed to read tensor '{name}': {e}"))?;
         let tensor = Tensor::from_raw(Shape::from(entry.shape), entry.dtype, Device::Cpu, bytes)
             .map_err(|e| format!("tensor '{name}' construction error: {e}"))?;
         Ok(Some(tensor))
     }
 
+}
+
+fn read_exact_at(file: &mut File, bytes: &mut [u8], offset: usize) -> io::Result<()> {
+    file.seek(SeekFrom::Start(offset as u64))?;
+    file.read_exact(bytes)
 }
 
 /// One tensor's validated absolute range in its shard.
@@ -366,9 +365,7 @@ struct ShardHeader {
 /// reader and a whole-file load produce the same error for the same malformed
 /// header. The returned file is read with absolute offsets by the caller.
 fn parse_shard_header(path: &Path) -> Result<(File, ShardHeader), String> {
-    use std::os::unix::fs::FileExt;
-
-    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let file_len = usize::try_from(
         file.metadata()
             .map_err(|e| format!("failed to stat {}: {e}", path.display()))?
@@ -380,7 +377,7 @@ fn parse_shard_header(path: &Path) -> Result<(File, ShardHeader), String> {
     }
 
     let mut length_bytes = [0u8; 8];
-    file.read_exact_at(&mut length_bytes, 0)
+    file.read_exact(&mut length_bytes)
         .map_err(|e| format!("failed to read header length: {e}"))?;
     let header_len = u64::from_le_bytes(length_bytes);
     let data_start_u64 = 8u64
@@ -398,7 +395,7 @@ fn parse_shard_header(path: &Path) -> Result<(File, ShardHeader), String> {
         .map_err(|_| format!("header length {header_len} is too large for this platform"))?;
 
     let mut header_bytes = vec![0u8; header_len];
-    file.read_exact_at(&mut header_bytes, 8)
+    file.read_exact(&mut header_bytes)
         .map_err(|e| format!("failed to read header: {e}"))?;
     let header_json = std::str::from_utf8(&header_bytes)
         .map_err(|e| format!("invalid UTF-8 in header: {e}"))?;
@@ -483,17 +480,15 @@ fn load_impl(
     path: &Path,
     upcast_bf16: bool,
 ) -> Result<(HashMap<String, Tensor>, HashMap<String, String>), String> {
-    use std::os::unix::fs::FileExt;
-
     // Read each tensor instead of mapping the file: a mapping keeps the whole
     // checkpoint resident while every tensor is copied to the heap, so the load
     // peaks at roughly twice the checkpoint size instead of once.
-    let (file, ShardHeader { entries, metadata }) = parse_shard_header(path)?;
+    let (mut file, ShardHeader { entries, metadata }) = parse_shard_header(path)?;
     let mut tensors = HashMap::new();
 
     for (name, range) in entries {
         let mut bytes = vec![0u8; range.len];
-        file.read_exact_at(&mut bytes, range.abs_start as u64)
+        read_exact_at(&mut file, &mut bytes, range.abs_start)
             .map_err(|e| format!("failed to read tensor '{name}': {e}"))?;
         let shape = Shape::from(range.shape);
 

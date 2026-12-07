@@ -1335,6 +1335,16 @@ mod shipped_tests {
         crate::MUSA_ARCH.strip_prefix("mp_")?.parse().ok()
     }
 
+    fn linked_toolkit() -> Option<(i32, usize)> {
+        #[cfg(apxinf_musa_available)]
+        {
+            let versions = MusaLibraryVersions::query();
+            Some((versions.musa, versions.mublas_lt))
+        }
+        #[cfg(not(apxinf_musa_available))]
+        None
+    }
+
     /// The capabilities a database lists for itself.
     ///
     /// Only `device_name` and `mp` take part in the directory name; the rest is
@@ -1380,8 +1390,12 @@ mod shipped_tests {
             .as_object()
             .ok_or_else(|| "the database carries no binaries map".to_string())?;
         Ok(MusaLibraryVersions {
-            musa: stored["musa"].as_i64().unwrap_or_default() as i32,
-            mublas_lt: stored["mublas_lt"].as_u64().unwrap_or_default() as usize,
+            musa: stored["musa"]
+                .as_i64()
+                .ok_or_else(|| "the database carries no MUSA version".to_string())? as i32,
+            mublas_lt: stored["mublas_lt"]
+                .as_u64()
+                .ok_or_else(|| "the database carries no muBLASLt version".to_string())? as usize,
             binaries: binaries
                 .iter()
                 .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
@@ -1411,14 +1425,30 @@ mod shipped_tests {
             ));
         }
 
-        // A database for another generation is another binary's
-        // (`KERNEL_BUILD_ID` hashes the offload arch), so only this
-        // generation's can carry this build's id. Checked before the load
-        // below, which a stale id empties out and so would report as "no
-        // record loaded" — true, and not the reason.
-        if Some(caps.mp) == built_mp()
-            && db.fingerprint.kernel_build_id.as_deref() != Some(crate::KERNEL_BUILD_ID)
+        let versions = recorded_versions(&db)?;
+        let mut shapes = HashSet::new();
+        for record in &db.records {
+            if record["op"] != "bf16_gemm" {
+                return Err(format!("{tactics:?} has a non-BF16 GEMM tactic"));
+            }
+            let (shape, _) =
+                parse_record(record).map_err(|reason| format!("{tactics:?}: {reason}"))?;
+            if !shapes.insert(shape) {
+                return Err(format!(
+                    "{tactics:?} has a duplicate BF16 tactic shape {shape:?}"
+                ));
+            }
+        }
+        if shapes.is_empty() {
+            return Err(format!("{tactics:?} carries no records"));
+        }
+
+        if Some(caps.mp) != built_mp()
+            || linked_toolkit() != Some((versions.musa, versions.mublas_lt))
         {
+            return Ok(());
+        }
+        if db.fingerprint.kernel_build_id.as_deref() != Some(crate::KERNEL_BUILD_ID) {
             return Err(format!(
                 "{tactics:?} was tuned for another kernel build. Editing anything under \
                  `crates/apxinf-musa/adapters/` — including a comment — rewrites the id; \
@@ -1426,23 +1456,7 @@ mod shipped_tests {
             ));
         }
 
-        // Counted rather than hardcoded, so a database covering more shapes
-        // is fine and a database that lost a record is not.
-        if db.record_count() == 0 {
-            return Err(format!("{tactics:?} carries no records"));
-        }
-        // `build_store` binds the records to *this binary's* kernel build id
-        // (`stale_reason`), so a database for another generation — which the
-        // id check above deliberately let through — always comes back empty.
-        // This build will never load it; parse, path and record count above
-        // are the checks that apply, and reporting the cross-generation
-        // mismatch as "records did not load" would name the wrong cause. The
-        // same-generation case below still catches a stale database through
-        // `stale_reason`.
-        if Some(caps.mp) != built_mp() {
-            return Ok(());
-        }
-        let store = db.build_store(&caps, &recorded_versions(&db)?);
+        let store = db.build_store(&caps, &versions);
         if store.bf16.len() != db.record_count() {
             return Err(format!(
                 "{} of {} records in {tactics:?} did not load",
@@ -1524,7 +1538,7 @@ mod shipped_tests {
     /// build, where `check_shipped_database` deliberately lets another
     /// generation's file through. A no-toolkit build has no generation to
     /// match and keeps the historical M1000 shape for the parse/path checks.
-    fn write_fixture_database(root: &Path, kernel_build_id: &str) -> PathBuf {
+    fn write_fixture_database(root: &Path, kernel_build_id: &str, toolkit: (i32, usize)) -> PathBuf {
         let mp = built_mp().unwrap_or(22);
         let device_name = match mp {
             22 => "M1000".to_string(),
@@ -1548,8 +1562,8 @@ mod shipped_tests {
             "mp": mp,
             "kernel_build_id": kernel_build_id,
             "library_versions": {
-                "musa": 1,
-                "mublas_lt": 0,
+                "musa": toolkit.0,
+                "mublas_lt": toolkit.1,
                 "binaries": {"libmublas.so": "fixture"}
             },
             "records": [
@@ -1568,7 +1582,11 @@ mod shipped_tests {
     #[test]
     fn a_database_this_build_can_load_passes_the_shipped_check() {
         let root = fixture_root("valid");
-        let tactics = write_fixture_database(&root, crate::KERNEL_BUILD_ID);
+        let tactics = write_fixture_database(
+            &root,
+            crate::KERNEL_BUILD_ID,
+            linked_toolkit().unwrap_or((1, 0)),
+        );
         let result = check_shipped_database(&root, &tactics);
         std::fs::remove_dir_all(&root).ok();
         result.unwrap_or_else(|reason| panic!("{reason}"));
@@ -1579,11 +1597,11 @@ mod shipped_tests {
         // A no-toolkit build has no generation to compare against;
         // `check_shipped_database` deliberately lets another generation's file
         // through, and there is no same-generation id that can be stale.
-        if built_mp().is_none() {
+        let Some(toolkit) = linked_toolkit() else {
             return;
-        }
+        };
         let root = fixture_root("stale");
-        let tactics = write_fixture_database(&root, "kb-another-build");
+        let tactics = write_fixture_database(&root, "kb-another-build", toolkit);
         let result = check_shipped_database(&root, &tactics);
         std::fs::remove_dir_all(&root).ok();
         let reason = result.expect_err("a database for another build must not load");
@@ -1591,5 +1609,15 @@ mod shipped_tests {
             reason.contains("another kernel build"),
             "the refusal does not name the kernel build: {reason}"
         );
+    }
+
+    #[test]
+    fn a_database_from_another_toolkit_is_only_checked_for_structure() {
+        let root = fixture_root("other-toolkit");
+        let (musa, mublas_lt) = linked_toolkit().unwrap_or((1, 0));
+        let tactics = write_fixture_database(&root, "kb-another-build", (musa + 1, mublas_lt));
+        let result = check_shipped_database(&root, &tactics);
+        std::fs::remove_dir_all(&root).ok();
+        result.unwrap_or_else(|reason| panic!("{reason}"));
     }
 }
