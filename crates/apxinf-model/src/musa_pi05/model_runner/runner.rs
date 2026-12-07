@@ -391,6 +391,7 @@ impl Pi05ModelRunner {
             "eager",
             required,
             spec.token_count,
+            self.model.name() == "w4a16_bf16_expert",
             |session| {
                 // The caller's buffers are driver allocations; clone them so a
                 // failed rung leaves the next attempt whole.

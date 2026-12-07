@@ -36,6 +36,9 @@ enum KernelId {
     Mp22Bf16Nn256_128x256WideMFast,
     Mp22Bf16Nn128_128x128NormalMFast,
     Mp22Bf16Nn256_256x128WideNFast,
+    Mp22Bf16Nn128_128x128W4a16,
+    Mp22Bf16Nt64_32x64,
+    Mp22Bf16Nn64_32x64,
 }
 
 #[cfg(apxinf_musa_available)]
@@ -218,6 +221,51 @@ const EXACT_KERNELS: &[ExactKernel] = &[
         kernel_id: KernelId::Mp22Bf16Nn256_256x64,
         transpose: false,
     },
+    // Shapes still measured on muBLAS (`tactics: miss` in a real run).
+    // `mub_shapes.mu` times each at its real M against the NN tiles:
+    // 0.3966 -> 0.2853 ms (kid13), 0.1056 -> 0.0749 (kid8), 0.0489 -> 0.0449.
+    ExactKernel {
+        m_min: 512,
+        m_max: 512,
+        n: 2048,
+        k: 1152,
+        kernel_id: KernelId::Mp22Bf16Nn256_128x256WideMFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 1,
+        m_max: 1,
+        n: 3072,
+        k: 1024,
+        kernel_id: KernelId::Mp22Bf16Nn128_32x128,
+        transpose: false,
+    },
+    // Vision MLP with its width padded 4304 -> 4320 so the same tiles apply:
+    // `vis_fc2.mu` timed fc2 at 0.5602 ms on kid12 against 0.7231 on muBLAS.
+    ExactKernel {
+        m_min: 512,
+        m_max: 512,
+        n: 4320,
+        k: 1152,
+        kernel_id: KernelId::Mp22Bf16Nn128_128x128WideMFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 512,
+        m_max: 512,
+        n: 1152,
+        k: 4320,
+        kernel_id: KernelId::Mp22Bf16Nn128_128x128WideMFast,
+        transpose: false,
+    },
+    ExactKernel {
+        m_min: 1,
+        m_max: 1,
+        n: 1024,
+        k: 1024,
+        kernel_id: KernelId::Mp22Bf16Nn128_32x128,
+        transpose: false,
+    },
 ];
 
 #[cfg(apxinf_musa_available)]
@@ -232,12 +280,49 @@ fn encode_kernel(m: usize, n: usize, k: usize) -> Option<KernelId> {
 }
 
 #[cfg(apxinf_musa_available)]
-fn select_kernel(m: usize, n: usize, k: usize, nt: bool) -> KernelId {
+/// Diagnostic: pin the kernel family used by the action expert's m<=32 GEMMs.
+///
+/// APXINF_BF16_M32_KID pins every m<=32 GEMM; APXINF_BF16_M32_KID_MAP pins
+/// individual shapes as n x k : family, and wins over the global pin.
+fn m32_kid_override(nt: bool, n: usize, k: usize) -> Option<KernelId> {
+    if let Ok(map) = std::env::var("APXINF_BF16_M32_KID_MAP") {
+        let key = format!("{n}x{k}");
+        for entry in map.split(',') {
+            if let Some((shape, family)) = entry.split_once(':') {
+                if shape == key {
+                    return m32_family(family, nt);
+                }
+            }
+        }
+    }
+    let value = std::env::var("APXINF_BF16_M32_KID").ok()?;
+    m32_family(&value, nt)
+}
+
+#[cfg(apxinf_musa_available)]
+fn m32_family(value: &str, nt: bool) -> Option<KernelId> {
+    Some(match value {
+        "128x64" => if nt { KernelId::Mp22Bf16Nt128_128x64 } else { KernelId::Mp22Bf16Nn128_128x64 },
+        "128x128" => if nt { KernelId::Mp22Bf16Nt128_128x128 } else { KernelId::Mp22Bf16Nn128_128x128 },
+        "256x64" => if nt { KernelId::Mp22Bf16Nt256_256x64 } else { KernelId::Mp22Bf16Nn256_256x64 },
+        "256x128" => if nt { KernelId::Mp22Bf16Nt256_256x128 } else { KernelId::Mp22Bf16Nn256_256x128 },
+        "512x256" => if nt { KernelId::Mp22Bf16Nt512_256x256 } else { KernelId::Mp22Bf16Nn512_256x256 },
+        "32x64" => if nt { KernelId::Mp22Bf16Nt64_32x64 } else { KernelId::Mp22Bf16Nn64_32x64 },
+        _ => return None,
+    })
+}
+
+fn select_kernel_impl(m: usize, n: usize, k: usize, nt: bool) -> KernelId {
     if !nt {
         if let Some(kernel) = encode_kernel(m, n, k) {
             return kernel;
         }
     }
+  if m <= 32 {
+      if let Some(kernel) = m32_kid_override(nt, n, k) {
+          return kernel;
+      }
+  }
   let block_512_256x256 = m.div_ceil(256) * n.div_ceil(256);
   let block_256_256x128 = m.div_ceil(256) * n.div_ceil(128);
   let block_128_128x128 = m.div_ceil(128) * n.div_ceil(128);
@@ -290,6 +375,10 @@ fn select_kernel(m: usize, n: usize, k: usize, nt: bool) -> KernelId {
     return if nt { KernelId::Mp22Bf16Nt256_256x128 } else { KernelId::Mp22Bf16Nn256_256x128 };
   }
   return if nt { KernelId::Mp22Bf16Nt256_256x64 } else { KernelId::Mp22Bf16Nn256_256x64 };
+}
+
+fn select_kernel(m: usize, n: usize, k: usize, nt: bool) -> KernelId {
+    select_kernel_impl(m, n, k, nt)
 }
 
 #[cfg(apxinf_musa_available)]
@@ -547,6 +636,18 @@ fn launch_impl(
 ) -> Result<bool> {
     use super::super::contracts::tensor_ptr;
     use crate::{error::musa_error, ffi::mubin};
+    if m <= 32 {
+        if let Some(list) = std::env::var_os("APXINF_BF16_M32_SKIP") {
+            let list = list.to_string_lossy().into_owned();
+            let key = format!("{n}x{k}");
+            if list == "*" || list.split(',').any(|entry| entry == key) {
+                return Ok(true);
+            }
+        }
+        if std::env::var_os("APXINF_BF16_M32_MUBLAS").is_some() {
+            return Ok(false);
+        }
+    }
     if !supports(m, n, k) {
         return Ok(false);
     }
@@ -569,24 +670,60 @@ fn launch_impl(
         return Ok(false);
     }
     let weight = transposed.as_ref().unwrap_or(&source);
+    let nt = transposed.is_some();
+    let layout = if nt { Layout::Nt } else { Layout::Nn } as i32;
+    let a_ptr = tensor_ptr(a)? as *mut u8;
+    let w_ptr = tensor_ptr(weight)?;
+    let c_ptr = tensor_ptr(out)? as *mut u8;
+    // Ragged-m tail: a row count that leaves at most one warp row over a tile
+    // multiple (m % 128 in 1..=32) is split into the full tiles plus a 32-row
+    // kernel. The padded tile previously ran 128 (or 256) rows of MMA for ~10
+    // live rows; splitting re-reads no more B than the padded tile already
+    // did, because a tile row costs one full B pass either way. Both kernels
+    // are row-major with ld_a = k and ld_c = n, so the split is a pointer bump
+    // and live rows are computed identically.
+    //
+    // Default on: the 522-row prefix GEMMs measured 502.79 -> 499.88 ms with
+    // it (cosine and max_abs unchanged), and rows that leave no tail (vision's
+    // m=512, the expert's m<=32) are untouched.
+    let tail = m % 128;
+    let split = m > 128 && tail > 0 && tail <= 32;
+    let parts: [(usize, usize); 2] = if split {
+        [(m - tail, 0), (tail, m - tail)]
+    } else {
+        [(m, 0), (0, 0)]
+    };
+    let count = if split { 2 } else { 1 };
+    if split && std::env::var_os("APXINF_TAIL_LOG").is_some() {
+        eprintln!("[tail-split] m={} tail={} n={} k={}", m, tail, n, k);
+    }
     // Shape checks above cover the int32 ABI and allocation bounds; the
     // context retains both source and packed weights for graph replay.
-    let status = unsafe {
-        mubin::apxinf_musa_asm_gemm_plan(
-            tensor_ptr(a)?,
-            tensor_ptr(weight)?,
-            tensor_ptr(out)?,
-            m as i32,
-            n as i32,
-            k as i32,
-            Arch::Mp22 as i32,
-            Precision::Bf16 as i32,
-            if transposed.is_some() { Layout::Nt } else { Layout::Nn } as i32,
-            select_kernel(m, n, k, transposed.is_some()) as i32,
-            ctx.stream().handle(),
-        )
-    };
-    mubin::check_asm_gemm(status, "asm bf16 gemm").map_err(musa_error)?;
+    for &(rows, row_offset) in parts[..count].iter() {
+        let a_row = unsafe { a_ptr.add(row_offset * k * 2) };
+        let c_row = unsafe { c_ptr.add(row_offset * n * 2) };
+        let kernel = if row_offset == 0 {
+            select_kernel(m, n, k, nt)
+        } else {
+            select_kernel(rows, n, k, nt)
+        };
+        let status = unsafe {
+            mubin::apxinf_musa_asm_gemm_plan(
+                a_row as *mut std::ffi::c_void,
+                w_ptr,
+                c_row as *mut std::ffi::c_void,
+                rows as i32,
+                n as i32,
+                k as i32,
+                Arch::Mp22 as i32,
+                Precision::Bf16 as i32,
+                layout,
+                kernel as i32,
+                ctx.stream().handle(),
+            )
+        };
+        mubin::check_asm_gemm(status, "asm bf16 gemm").map_err(musa_error)?;
+    }
     Ok(true)
 }
 

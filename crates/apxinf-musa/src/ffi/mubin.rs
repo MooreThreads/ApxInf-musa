@@ -83,6 +83,24 @@ extern "C" {
         kernel_id: i32,
         stream: *mut c_void,
     ) -> i32;
+    pub fn apxinf_musa_asm_gemm_plan_w4(
+        a: *const c_void,
+        b: *const c_void,
+        scales: *const c_void,
+        out: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+        kernel_id: i32,
+        stream: *mut c_void,
+    ) -> i32;
+    pub fn apxinf_musa_asm_gemm_prepare(
+        arch: i32,
+        dtype: i32,
+        layout: i32,
+        kernel_id: i32,
+        stream: *mut c_void,
+    ) -> i32;
     pub fn apxinf_musa_asm_transpose(
         input: *const c_void,
         out: *mut c_void,
