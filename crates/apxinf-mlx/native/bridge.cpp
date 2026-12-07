@@ -39,10 +39,16 @@ int apx_mlx_stream_new(int32_t gpu,int32_t index,void** out){TRY
  // stream-destruction API, so new_stream per model would retain global queues.
  *out=new S(mx::default_stream(d));CATCH}
 void apx_mlx_stream_free(void* p){delete static_cast<S*>(p);}
+// MLX starts with its cache limit equal to its memory limit and has no getter
+// for the cache limit, so any other previous value was set by the caller.
+int apx_mlx_default_cache_limit(size_t limit){TRY
+ const size_t initial=mx::get_memory_limit();const size_t previous=mx::set_cache_limit(limit);
+ if(previous!=initial)mx::set_cache_limit(previous);CATCH}
 int apx_mlx_sync(void* p){TRY mx::synchronize(*static_cast<S*>(p));CATCH}
 int apx_mlx_memory_stats(size_t* active,size_t* cache,size_t* peak){TRY *active=mx::get_active_memory();*cache=mx::get_cache_memory();*peak=mx::get_peak_memory();CATCH}
 int apx_mlx_reset_peak_memory(void){TRY mx::reset_peak_memory();CATCH}
 int apx_mlx_clear_cache(void){TRY mx::clear_cache();CATCH}
+int apx_mlx_set_cache_limit(size_t limit,size_t* previous){TRY *previous=mx::set_cache_limit(limit);CATCH}
 // gpu::device_info returns MLX's function-local static map, so both strings
 // live for the process. `architecture` is what MLX's own Metal dispatch reads.
 int apx_mlx_device_info(int32_t index,const char** name,const char** architecture){TRY
@@ -59,7 +65,11 @@ int apx_mlx_array_info(const void* p,int32_t* dims,size_t capacity,size_t* rank,
  const auto& a=*static_cast<const A*>(p);*rank=a.ndim();*dt=dtype_code(a.dtype());if(capacity<a.ndim())throw std::invalid_argument("shape output too short");for(size_t i=0;i<a.ndim();++i)dims[i]=a.shape(i);CATCH}
 int apx_mlx_array_read(void* s,const void* p,uint8_t* bytes,size_t len){TRY
  auto a=mx::contiguous(*static_cast<const A*>(p),false,*static_cast<S*>(s));if(a.nbytes()!=len)throw std::invalid_argument("download byte length mismatch");mx::eval(a);mx::synchronize(*static_cast<S*>(s));if(len)std::memcpy(bytes,a.data<uint8_t>(),len);CATCH}
+int apx_mlx_array_read_ready(const void* p,uint8_t* bytes,size_t len){TRY
+ auto a=*static_cast<const A*>(p);mx::eval(a);if(!a.flags().row_contiguous||a.nbytes()!=len)throw std::invalid_argument("ready download needs a row-contiguous array of the requested length");if(len)std::memcpy(bytes,a.data<uint8_t>(),len);CATCH}
 int apx_mlx_eval(void* s,const void* const* p,size_t n){TRY mx::eval(arrays(p,n));mx::synchronize(*static_cast<S*>(s));CATCH}
+// Enqueues evaluation and returns; a later eval or read of the same arrays waits for it.
+int apx_mlx_async_eval(const void* const* p,size_t n){TRY mx::async_eval(arrays(p,n));CATCH}
 int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,const int32_t* ints,size_t nints,const float* floats,size_t nfloats,void** out){TRY
  auto s=*static_cast<S*>(stream);auto a=arrays(inputs,count);std::vector<int> iv(ints,ints+nints);
  auto i=[&](size_t n){if(n>=nints)throw std::invalid_argument("missing integer argument");return ints[n];};
@@ -115,6 +125,19 @@ int apx_mlx_op(void* stream,int32_t op,const void* const* inputs,size_t count,co
  case 47:return mx::addmm(a.at(0),a.at(1),a.at(2),f(0),f(1),s);
  case 48:return mx::linalg::norm(a.at(0),std::vector<int>(iv.begin()+1,iv.end()),i(0)!=0,s);
  case 49:return mx::softmax(a.at(0),i(0),i(1)!=0,s);
+ case 50:return mx::tanh(a.at(0),s);
+ case 51:return mx::sqrt(a.at(0),s);
+ case 52:return mx::clip(a.at(0),a.at(1),a.at(2),s);
+ case 53:return mx::conv2d(a.at(0),a.at(1),{i(0),i(1)},{i(2),i(3)},{i(4),i(5)},i(6),s);
+ case 54:return mx::repeat(a.at(0),i(0),i(1),s);
+ case 55:return mx::random::key((uint64_t(uint32_t(i(1)))<<32)|uint64_t(uint32_t(i(0))));
+ case 56:return mx::random::normal(shape(ints+1,nints-1),dtype(i(0)),std::nullopt,std::nullopt,a.at(0),s);
+ case 57:return mx::argpartition(a.at(0),i(0),i(1),s);
+ case 58:return mx::put_along_axis(a.at(0),a.at(1),a.at(2),i(0),s);
+ case 59:{auto rank=size_t(i(0));if(nints!=1+2*rank||a.at(0).ndim()!=rank)throw std::invalid_argument("pad rank mismatch");std::vector<int> axes(rank);for(size_t k=0;k<rank;++k)axes[k]=int(k);return mx::pad(a[0],axes,shape(ints+1,rank),shape(ints+1+rank,rank),a.at(1),"constant",s);}
+ case 60:return mx::conv_transpose1d(a.at(0),a.at(1),i(0),i(1),i(2),i(3),i(4),s);
+ case 61:return mx::random::split(a.at(0),2,s);
+ case 62:return mx::random::categorical(a.at(0),i(0),a.at(1),s);
  default:throw std::invalid_argument("unknown MLX bridge operation");}}();
  *out=new A(std::move(result));CATCH}
 int apx_mlx_compile_new(apx_mlx_callback cb,void* ctx,size_t outputs,int32_t shapeless,void** out){TRY

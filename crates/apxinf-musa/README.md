@@ -18,7 +18,7 @@ Installing the MUSA driver and SDK on an M1000 is covered by Moore Threads'
 | PI0.5 FP8 (static E4M3) route | in place on mp_31: muDNN FP8 MatMul, calibration and `uniform:<scale>` bring-up; mp_22 reports the gap |
 | GR00T N1.7 BF16 port | in place (`crates/apxinf-model/src/musa_gr00t/`), mp_22 and mp_31 |
 | GR00T N1.7 static FP8 route | in place on mp_31 |
-| Qwen3-VL 2B BF16 | experimental bring-up on mp_22; graph capture and GPU token sampling are not supported |
+| Qwen3-VL 2B BF16 | experimental, module-only bring-up on mp_22 (`Qwen3VlMusaExecutor`); no AutoModel, CLI or Python entry; graph capture and GPU token sampling are not supported |
 | Fixed-shape preparation and capture | in place: per-stream vendor handles, same-stream warm-up, per-session shape coverage |
 | Shipped tactics | `configs/tuning/musa/m1000-mp22/tactics.json` (8 records); `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records) |
 

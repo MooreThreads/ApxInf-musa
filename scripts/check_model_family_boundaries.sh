@@ -54,5 +54,9 @@ python3 "$repo_root/scripts/check_sla_module_boundaries.py"
 python3 "$repo_root/scripts/gr00t/check_gr00t_module_boundaries.py"
 python3 "$repo_root/scripts/check_qwen_drive_module_boundaries.py"
 python3 "$repo_root/scripts/check_walloss_module_boundaries.py"
+python3 "$repo_root/scripts/check_hip_gr00t_module_boundaries.py"
+
+python3 "$repo_root/scripts/check_cosmos_policy_module_boundaries.py"
+python3 "$repo_root/scripts/check_minimax_h3_image_module_boundaries.py"
 
 echo 'model-family boundary checks passed'

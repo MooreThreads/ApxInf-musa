@@ -217,15 +217,9 @@ fn launch_qkv_rope(
     kv_output_offset: usize,
     alpha: f32,
 ) -> Result<bool> {
-    use super::super::contracts::{require_device, tensor_ptr};
+    use super::super::contracts::{checked_i32, require_device, tensor_ptr};
     use crate::{error::musa_error, ffi};
-    for (name, tensor) in [
-        ("activation", a),
-        ("weight", w),
-        ("q", q),
-        ("k", k),
-        ("v", v),
-    ] {
+    for (name, tensor) in [("activation", a), ("weight", w), ("q", q)] {
         require_device(ctx, tensor, "MP31 fused qkv-rope", name)?;
     }
     if let Some(bias) = bias {
@@ -245,6 +239,18 @@ fn launch_qkv_rope(
     )) else {
         return Ok(false);
     };
+    super::super::rope::require_kv_cache(ctx, k, v, 10, 256, kv_output_offset)?;
+    let position_offset = checked_i32(
+        "MP31 fused qkv-rope",
+        "last position",
+        position_offset.saturating_add(9),
+    )? - 9;
+    checked_i32(
+        "MP31 fused qkv-rope",
+        "last cache row's element offset",
+        (kv_output_offset + 9).saturating_mul(256),
+    )?;
+    let kv_output_offset = kv_output_offset as i32;
     crate::workspace::note_shape(crate::workspace::OperationShape::Gemm {
         m: 10,
         n: 2560,
@@ -264,8 +270,8 @@ fn launch_qkv_rope(
             1,
             256,
             theta,
-            position_offset as i32,
-            kv_output_offset as i32,
+            position_offset,
+            kv_output_offset,
             alpha,
             ctx.stream().handle(),
         )
@@ -550,6 +556,31 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    #[ignore = "requires MP31"]
+    fn fused_qkv_rope_checks_both_caches_and_offsets() -> Result<()> {
+        let ctx = MusaContext::new(0)?;
+        let activation = e4m3(&ctx, vec![10, 1024], 13);
+        let weight = e4m3(&ctx, vec![1024, 2560], 31);
+        prepare_fp8_weight(&ctx, &weight)?;
+        let query = ctx.allocate_output(Shape::new(vec![10, 8, 256]), DType::BF16)?;
+        let cache = ctx.allocate_output(Shape::new(vec![16, 256]), DType::BF16)?;
+        let short = ctx.allocate_output(Shape::new(vec![9, 256]), DType::BF16)?;
+        let launch = |key, value, position, offset| {
+            try_qkv_rope(
+                &ctx, &activation, &weight, None, &query, key, value, 10_000.0, position, offset,
+                1.0,
+            )
+        };
+        assert!(launch(&short, &cache, 0, 0).is_err());
+        assert!(launch(&cache, &short, 0, 0).is_err());
+        assert!(launch(&cache, &cache, 0, 7).is_err());
+        assert!(launch(&cache, &cache, i32::MAX as usize, 0).is_err());
+        let value = ctx.allocate_output(Shape::new(vec![16, 256]), DType::BF16)?;
+        assert!(launch(&cache, &value, 0, 6)?);
+        ctx.synchronize()
+    }
+
     #[test]
     #[ignore = "requires MP31; set APXINF_MUSA_BENCH_DEVICE"]
     fn prepared_geglu_alpha_coverage_graph_and_shape_switch() {

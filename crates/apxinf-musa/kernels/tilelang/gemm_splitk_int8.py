@@ -46,8 +46,9 @@ def build(op, entry_part, entry_reduce):
     splits = op["tile"]["splits"]
     bm, bn, bk = op["tile"]["bm"], op["tile"]["bn"], op["tile"]["bk"]
     flags = op["flags"]
+    target = tilelang.tvm.target.Target({"kind": "musa", "arch": "mp_22"})
 
-    @tilelang.jit(out_idx=[], target="musa", compile_flags=flags)
+    @tilelang.jit(out_idx=[], target=target, execution_backend="cython", compile_flags=flags)
     def make_part():
         @T.prim_func
         def kernel(
@@ -61,13 +62,18 @@ def build(op, entry_part, entry_reduce):
                 cc = T.alloc_fragment((bm, bn), "int32")
                 T.clear(cc)
                 for i in T.Pipelined(T.ceildiv(k // splits, bk), num_stages=1):
-                    T.copy(A[0, split * (k // splits) + i * bk], aa)
+                    for row, col in T.Parallel(bm, bk):
+                        aa[row, col] = T.if_then_else(
+                            row < m, A[row, split * (k // splits) + i * bk + col], 0
+                        )
                     T.copy(B[split * (k // splits) + i * bk, bx * bn], bb)
                     T.gemm(aa, bb, cc, transpose_B=False)
-                T.copy(cc, P[split, 0, bx * bn])
+                for row, col in T.Parallel(bm, bn):
+                    if row < m:
+                        P[split, row, bx * bn + col] = cc[row, col]
         return kernel
 
-    @tilelang.jit(out_idx=[], target="musa", compile_flags=flags)
+    @tilelang.jit(out_idx=[], target=target, execution_backend="cython", compile_flags=flags)
     def make_reduce():
         @T.prim_func
         def kernel(

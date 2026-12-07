@@ -1,7 +1,7 @@
 {
   "device_name": "M1000",
   "mp": 22,
-  "kernel_build_id": "musa-kb3-51b5c5c11d0ff444a8de886f8e416e84",
+  "kernel_build_id": "musa-kb3-c843cd1fd1b9bc8fc12ce5b88d950665",
   "library_versions": {
     "musa": 50100,
     "mublas_lt": 101200,
