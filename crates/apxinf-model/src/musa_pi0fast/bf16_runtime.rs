@@ -346,8 +346,25 @@ impl Pi0FastBf16Runtime {
         token_count: usize,
         stop_token: Option<u32>,
     ) -> Result<Vec<u32>> {
+        self.infer_with_limit(patches, token_ids, token_count, stop_token, None)
+    }
+
+    /// `infer` with the trait's optional `max_new_tokens` budget.
+    ///
+    /// Mirrors CUDA's `infer_with_limit`: a request may shorten generation but
+    /// cannot exceed the allocated steps. The budget is accepted here rather
+    /// than at the VLA frontend so every caller of the runtime shares the rule.
+    pub fn infer_with_limit(
+        &self,
+        patches: &Tensor,
+        token_ids: &MusaBuffer,
+        token_count: usize,
+        stop_token: Option<u32>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u32>> {
+        let limit = self.config.decode_token_limit(max_new_tokens)?;
         self.with_arena(token_count, || {
-            self.infer_arena(patches, token_ids, token_count, stop_token)
+            self.infer_arena(patches, token_ids, token_count, stop_token, limit)
         })
     }
 
@@ -358,14 +375,12 @@ impl Pi0FastBf16Runtime {
         token_ids: &MusaBuffer,
         token_count: usize,
         stop_token: Option<u32>,
+        limit: usize,
     ) -> Result<Vec<u32>> {
         let step_bytes = std::mem::size_of::<u32>();
-        let tokens = MusaBuffer::alloc(
-            self.config.max_action_tokens * step_bytes,
-            self.ctx().device_id(),
-        )
-        .map_err(Error::Other)?;
-        let produced = self.infer_core(patches, token_ids, token_count, &tokens, stop_token)?;
+        let tokens = MusaBuffer::alloc(limit * step_bytes, self.ctx().device_id())
+            .map_err(Error::Other)?;
+        let produced = self.infer_core(patches, token_ids, token_count, &tokens, stop_token, limit)?;
         self.ctx().synchronize()?;
         let mut bytes = vec![0u8; produced * step_bytes];
         tokens.copy_to_host(&mut bytes).map_err(Error::Other)?;
@@ -375,7 +390,7 @@ impl Pi0FastBf16Runtime {
             .collect())
     }
 
-    /// The traversal both paths share: prefix, then `max_action_tokens` decode
+    /// The traversal both paths share: prefix, then at most `limit` decode
     /// steps written into `tokens`. Returns the number of ids the caller should
     /// read back (a stop token truncates the stream).
     fn infer_core(
@@ -385,9 +400,10 @@ impl Pi0FastBf16Runtime {
         token_count: usize,
         tokens: &MusaBuffer,
         stop_token: Option<u32>,
+        limit: usize,
     ) -> Result<usize> {
         let image = self.embed_images(patches)?;
-        self.infer_core_from_images(image, token_ids, token_count, tokens, stop_token)
+        self.infer_core_from_images(image, token_ids, token_count, tokens, stop_token, limit)
     }
 
     fn infer_core_from_images(
@@ -397,6 +413,7 @@ impl Pi0FastBf16Runtime {
         token_count: usize,
         tokens: &MusaBuffer,
         stop_token: Option<u32>,
+        limit: usize,
     ) -> Result<usize> {
         let config = &self.config;
         if token_count == 0 || token_count > config.max_token_len {
@@ -406,7 +423,7 @@ impl Pi0FastBf16Runtime {
             )));
         }
         let step_bytes = std::mem::size_of::<u32>();
-        let required = config.max_action_tokens * step_bytes;
+        let required = limit * step_bytes;
         if tokens.len() < required {
             return Err(Error::Other(format!(
                 "pi0fast token output holds {} bytes but {required} are required",
@@ -432,8 +449,8 @@ impl Pi0FastBf16Runtime {
         // terminator ends the stream one step after it is emitted; the
         // detokenizer truncates there regardless). Without one -- the
         // benchmark path -- the loop makes no host round trip at all.
-        let mut produced = config.max_action_tokens;
-        for step in 0..config.max_action_tokens {
+        let mut produced = limit;
+        for step in 0..limit {
             let slot = tokens
                 .view(step * step_bytes, step_bytes)
                 .map_err(Error::Other)?;
@@ -456,7 +473,7 @@ impl Pi0FastBf16Runtime {
                     break;
                 }
             }
-            if step + 1 == config.max_action_tokens {
+            if step + 1 == limit {
                 break;
             }
             let mut step_hidden =

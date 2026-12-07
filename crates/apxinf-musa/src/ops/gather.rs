@@ -37,10 +37,11 @@ pub struct GatherArgs<'a> {
     pub input: Option<&'a Tensor>,
     /// Token ids for [`GatherSemantic::EmbeddingLookup`].
     pub ids: Option<&'a MusaBuffer>,
-    /// Stable device address for graph-replayed token ids, mutually exclusive
-    /// with [`Self::ids`]. Not served by this backend yet: the id buffer the
-    /// model publishes is already a mapped allocation it reuses, and accepting
-    /// a bare address would bypass the device check `ids` gets.
+    /// Stable device address for token ids a runtime publishes in one mapped
+    /// buffer, mutually exclusive with [`Self::ids`]. Not served by this backend
+    /// yet: the id buffer the model publishes is already a mapped allocation it
+    /// reuses, and accepting a bare address would bypass the device check `ids`
+    /// gets.
     pub ids_address: Option<MusaDeviceAddress>,
     /// Packed u8 images for [`GatherSemantic::RgbToPatches`].
     pub images: Option<&'a MusaBuffer>,

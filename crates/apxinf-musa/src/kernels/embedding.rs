@@ -162,18 +162,18 @@ fn scaled_sqrt_bf16(width: usize) -> f32 {
 /// It is a **host round trip inside the model's execution**, which
 /// `doc/model-execution-wiring.md`'s residency gate forbids between the public
 /// inputs and the outputs, and a synchronous device-to-host copy cannot appear
-/// inside a capture region at all. So it runs on every traversal **outside**
-/// one -- which includes the prepare pass `ExecutionSession::prepare` runs before
-/// `musaStreamBeginCapture`, on the same stream and the same buffers, so a
-/// prepared plan does validate the ids its buffers hold at preparation time.
+/// inside a capture region at all. So it runs whenever no capture is being
+/// recorded. π0-FAST is eager-only and therefore always checks; the PI0.5
+/// models, which share this operator and still capture, run the check during
+/// preparation -- before `musaStreamBeginCapture`, on the same stream and
+/// buffers -- so their prepared plan does validate the ids the buffers hold.
 ///
-/// What it cannot do is re-validate at replay: a graph owns no host code, so a
-/// caller that overwrites the id buffer afterwards and replays is unguarded
-/// here. That is why the model layer checks ids where it publishes them
-/// (`pi05/model_runner/runner.rs::validate_token_ids`), on every request, and
-/// that check -- not this one -- is what keeps a replayed plan safe.
-/// `graph::is_capturing()` is the seam between the two: it is set only between
-/// `musaStreamBeginCapture` and `musaStreamEndCapture`.
+/// A plan is replayed only by those PI0.5 models, and the validity of its ids
+/// is checked by the model layer where it publishes them
+/// (`pi05/model_runner/runner.rs::validate_token_ids` and the π0-FAST frontend's
+/// `device_tokens`), on every request. That check -- not this one -- is what
+/// keeps a prepared plan safe. `graph::is_capturing()` is the seam: it is set
+/// only between `musaStreamBeginCapture` and `musaStreamEndCapture`.
 #[cfg(apxinf_musa_available)]
 fn launch_lookup(
     ctx: &MusaContext,
@@ -518,14 +518,13 @@ pub fn add_position_f16(
 mod tests {
     //! Device tests for the embedding kernels.
     //!
-    //! The replay harness covers `embedding.lookup_bf16` on the real 1.05 GB
-    //! table with the recorded ids, and it comes out bit-identical -- which is
-    //! the strongest statement available about the multiplier, since a
-    //! `sqrtf(width)` instead of `bf16(sqrt(width))` would move 542 of those
-    //! 20480 elements. What it cannot reach is the **refusal**: the recorded
-    //! ids are all inside the table, so the branch that rejects an out-of-range
-    //! one has no reference to be compared against. That is what this checks,
-    //! along with the gather itself on a table small enough to write down.
+    //! The eager π0-FAST device test runs `embedding.lookup_bf16` against the
+    //! real 1.05 GB table with the checkpoint's weights, so the multiplier has
+    //! an end-to-end reference. What that path cannot reach is the **refusal**:
+    //! every id the model emits is inside the table, so the branch that rejects
+    //! an out-of-range one has no reference to be compared against. That is what
+    //! this checks, along with the gather itself on a table small enough to
+    //! write down.
     //!
     //! `add_position_bf16` gets the same treatment from the other side: its
     //! `position` operand is checked by hand (two ranks, so `require_matrix_bf16`

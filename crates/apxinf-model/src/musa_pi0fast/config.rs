@@ -265,6 +265,22 @@ impl Pi0FastConfig {
         Ok(columns)
     }
 
+    /// A request can shorten generation, but cannot exceed the allocated KV cache.
+    ///
+    /// Same rule as `pi0fast::config::Pi0FastConfig::decode_token_limit`: the
+    /// trait exposes `max_new_tokens` to every VLA, so a MUSA request has to
+    /// accept the same range the CUDA port does.
+    pub fn decode_token_limit(&self, requested: Option<usize>) -> Result<usize> {
+        let limit = requested.unwrap_or(self.max_action_tokens);
+        if limit == 0 || limit > self.max_action_tokens {
+            return Err(Error::Other(format!(
+                "pi0fast max_new_tokens must be in 1..={}, got {limit}",
+                self.max_action_tokens
+            )));
+        }
+        Ok(limit)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.action_dim == 0 || self.action_dim > self.max_action_dim {
             return Err(Error::Other(format!(
@@ -439,5 +455,17 @@ mod tests {
     fn empty_camera_must_leave_a_real_view() {
         let raw = CHECKPOINT.replace("\"empty_cameras\": 1", "\"empty_cameras\": 3");
         assert!(Pi0FastConfig::from_json_str(&raw).is_err());
+    }
+
+    #[test]
+    fn request_limit_preserves_capacity_and_rejects_invalid_lengths() {
+        let config = Pi0FastConfig::from_json_str(CHECKPOINT).expect("parse");
+        assert_eq!(config.decode_token_limit(None).unwrap(), 256);
+        for length in [1, 12, 16, 20, 28, 32, 40, 256] {
+            assert_eq!(config.decode_token_limit(Some(length)).unwrap(), length);
+        }
+        assert!(config.decode_token_limit(Some(0)).is_err());
+        assert!(config.decode_token_limit(Some(257)).is_err());
+        assert_eq!(config.max_action_tokens, 256);
     }
 }

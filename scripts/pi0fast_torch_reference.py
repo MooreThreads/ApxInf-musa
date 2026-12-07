@@ -137,6 +137,37 @@ def deterministic_pixels(image: str) -> np.ndarray:
     return normalized.reshape(VIEWS, IMAGE_SIZE, IMAGE_SIZE, 3)
 
 
+def load_pixels(image_file: str | None, image: str) -> np.ndarray:
+    """NHWC bytes in `[-1, 1]` for the two views.
+
+    `image_file` is one or two PNGs, comma-separated and already at 224x224
+    (a fixture recorded from a real frame); one path is reused for both views.
+    The u8 round trip is deliberate: the Rust device test feeds the same PNG
+    bytes through the contract, so the quantization is shared.
+    """
+    if not image_file:
+        return deterministic_pixels(image)
+    from PIL import Image
+
+    paths = image_file.split(",")
+    if len(paths) == 1:
+        paths = paths * VIEWS
+    if len(paths) != VIEWS:
+        raise SystemExit(f"--image-file needs one or {VIEWS} paths, got {len(paths)}")
+    views = []
+    for path in paths:
+        with Image.open(path) as handle:
+            frame = handle.convert("RGB")
+            if frame.size != (IMAGE_SIZE, IMAGE_SIZE):
+                raise SystemExit(
+                    f"{path} is {frame.size}, expected {IMAGE_SIZE}x{IMAGE_SIZE}"
+                )
+            views.append(np.asarray(frame, dtype=np.uint8))
+    real = np.concatenate([view.reshape(-1) for view in views])
+    normalized = (real.astype(np.float32) / 255.0) * 2.0 - 1.0
+    return normalized.reshape(VIEWS, IMAGE_SIZE, IMAGE_SIZE, 3)
+
+
 def prompt_ids(name: str) -> list[int]:
     if name == "smoke":
         return [2] + [235248] * 38 + [2]
@@ -209,8 +240,9 @@ def run_reference(
     fp32_patch,
     trace_from: int | None = None,
     decode: str = "recompute",
+    image_file: str | None = None,
 ) -> list[int]:
-    pixels = torch.from_numpy(deterministic_pixels(image)).to(model.device)
+    pixels = torch.from_numpy(load_pixels(image_file, image)).to(model.device)
     images = vision_features(model, pixels.permute(0, 3, 1, 2), fp32_patch)
 
     scale = torch.tensor(EMBED_SCALE, dtype=torch.bfloat16, device=model.device)
@@ -349,7 +381,17 @@ def main() -> None:
     parser.add_argument("--checkpoint", default=os.environ.get("APXINF_PI0FAST_CKPT"))
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--image", choices=["pattern", "const"], default="pattern")
+    parser.add_argument(
+        "--image-file",
+        default=None,
+        help="one or two 224x224 PNGs (comma-separated) overriding --image",
+    )
     parser.add_argument("--prompt", choices=["test", "smoke"], default="test")
+    parser.add_argument(
+        "--prompt-ids",
+        default=None,
+        help="comma-separated prompt ids, overriding --prompt (for a recorded fixture)",
+    )
     parser.add_argument("--device", default="musa")
     parser.add_argument("--attn", choices=["eager", "sdpa"], default="eager")
     parser.add_argument(
@@ -375,15 +417,21 @@ def main() -> None:
         parser.error("pass --checkpoint or set APXINF_PI0FAST_CKPT")
 
     check_checkpoint_config(args.checkpoint, VIEWS, args.steps)
+    prompt = (
+        [int(value) for value in args.prompt_ids.split(",")]
+        if args.prompt_ids
+        else prompt_ids(args.prompt)
+    )
     model, fp32_patch = load_reference_model(args.checkpoint, args.device, args.attn)
     tokens = run_reference(
         model,
         args.steps,
         args.image,
-        prompt_ids(args.prompt),
+        prompt,
         fp32_patch,
         trace_from=args.trace_from,
         decode=args.decode,
+        image_file=args.image_file,
     )
     document = {
         "source": "transformers PaliGemma eager, FP32 patch embed + BF16 encoder, MUSA",
@@ -393,11 +441,12 @@ def main() -> None:
         "input": {
             "views": VIEWS,
             "image_size": IMAGE_SIZE,
-            "image": args.image,
-            "prompt": args.prompt,
+            "image": "file" if args.image_file else args.image,
+            "image_files": args.image_file.split(",") if args.image_file else None,
+            "prompt": "ids" if args.prompt_ids else args.prompt,
             "attention": args.attn,
             "decode": args.decode,
-            "token_ids": prompt_ids(args.prompt),
+            "token_ids": prompt,
         },
         "tokens": tokens,
     }

@@ -139,9 +139,24 @@ impl Pi0FastVlaRuntime {
     /// and the graph saved a few milliseconds on a 500 ms request, so the port
     /// keeps the eager loop rather than carrying that machinery.
     fn run(&self, observation: &Observation, stop_token: Option<u32>) -> Result<Vec<u32>> {
+        self.run_with_limit(observation, stop_token, None)
+    }
+
+    /// `run` with the trait's optional decode-step budget.
+    fn run_with_limit(
+        &self,
+        observation: &Observation,
+        stop_token: Option<u32>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Vec<u32>> {
         let (patches, tokens) = self.device_inputs(observation)?;
-        self.runtime
-            .infer(&patches, &tokens, observation.token_ids.len(), stop_token)
+        self.runtime.infer_with_limit(
+            &patches,
+            &tokens,
+            observation.token_ids.len(),
+            stop_token,
+            max_new_tokens,
+        )
     }
 
     fn token_tensor(&self, tokens: &[u32]) -> Result<Tensor> {
@@ -180,6 +195,16 @@ impl VlaRuntime for Pi0FastVlaRuntime {
         stop_token: Option<u32>,
     ) -> Result<Tensor> {
         let tokens = self.run(request.observation, stop_token)?;
+        self.token_tensor(&tokens)
+    }
+
+    fn infer_action_tokens_with_limit(
+        &self,
+        request: &VlaRequest<'_>,
+        stop_token: Option<u32>,
+        max_new_tokens: Option<usize>,
+    ) -> Result<Tensor> {
+        let tokens = self.run_with_limit(request.observation, stop_token, max_new_tokens)?;
         self.token_tensor(&tokens)
     }
 
