@@ -22,7 +22,7 @@ pub(crate) fn create_backend_with_recipe_options(
     recipe_cache_dir: Option<String>,
 ) -> Result<Arc<dyn Backend>> {
     match device {
-        Device::Cpu => Ok(Arc::new(apxinf_core::CpuBackend)),
+        Device::Cpu => Ok(Arc::new(apxinf_cpu::CpuBackend)),
         #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
         Device::Metal(id) => Ok(Arc::new(apxinf_mlx::MlxBackend::new(id)?)),
         #[cfg(not(all(feature = "mlx", target_os = "macos", target_arch = "aarch64")))]
@@ -78,6 +78,14 @@ pub(crate) mod hip {
 #[cfg(all(feature = "musa", not(feature = "cuda")))]
 pub(crate) mod musa {
     pub(crate) use apxinf_musa::mttx;
+}
+
+/// Apple seam. Like MUSA, what `profiling::trace` needs from this backend is
+/// its marker module, and it is compiled exactly when Apple is the backend
+/// that module picks.
+#[cfg(all(feature = "mlx-signpost", not(any(feature = "cuda", feature = "musa"))))]
+pub(crate) mod mlx {
+    pub(crate) use apxinf_mlx::signpost;
 }
 
 /// Create a backend on the `apxinf-cuda-new` runtime.

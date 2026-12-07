@@ -227,7 +227,7 @@ struct GeneralFlash {
   }
   ~GeneralFlash() { if(lse_buffer) musaFree(lse_buffer); }
 };
-// Preserve the host contract: compare as f32 (including i32 rounding), and reject
+// Preserve the host contract: compare as f32 and reject
 // the entire row if ANY lane is non-finite. Mapping those lanes to +inf makes
 // the winning value a validity flag in the same reduction as its token index.
 __global__ void greedy_keys(const void* input, int kind, float* keys, int n) {
@@ -237,8 +237,7 @@ __global__ void greedy_keys(const void* input, int kind, float* keys, int n) {
   switch (kind) {
     case 0: v = __bfloat162float(static_cast<const __mt_bfloat16*>(input)[i]); break;
     case 1: v = __half2float(static_cast<const __half*>(input)[i]); break;
-    case 2: v = static_cast<const float*>(input)[i]; break;
-    default: v = float(static_cast<const int*>(input)[i]); break;
+    default: v = static_cast<const float*>(input)[i]; break;
   }
   keys[i] = isfinite(v) ? v : INFINITY;
 }
@@ -554,7 +553,7 @@ extern "C" int apxinf_musa_mudnn_greedy(const void* input, int n, int kind,
     int* host_index, musaStream_t stream) {
   const char* name = "muDNN greedy argmax";
   try {
-    if (!input || !host_index || n <= 0 || kind < 0 || kind > 3)
+    if (!input || !host_index || n <= 0 || kind < 0 || kind > 2)
       throw StatusError{kStatusInvalidArgument};
     if (capturing(stream)) throw StatusError{kStatusCaptureInProgress};
     auto& st = state(stream);
