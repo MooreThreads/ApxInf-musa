@@ -19,6 +19,7 @@ pub(crate) fn load(path: &Path, device: Device, options: &LoadOptions) -> Result
         return Err(Error::Other(format!("GR00T requires MUSA, not {device}")));
     };
     validate_options(options)?;
+    let requested = requested_precision(options)?;
     let root = artifact_root(path);
     if let Some(name) = options
         .assets
@@ -39,7 +40,7 @@ pub(crate) fn load(path: &Path, device: Device, options: &LoadOptions) -> Result
     let config = Gr00tConfig::from_json_file(&root.join("config.json"))?;
     let backend = backend::create(device)?;
     let calibration = discover_calibration(root, options);
-    let precision = resolve_precision(options.precision, &backend, calibration.as_deref())?;
+    let precision = resolve_precision(requested, &backend, calibration.as_deref())?;
     let (backbone_config, weights) = Gr00tWeights::from_safetensors(&config, &backbone_path, root)?;
     install_tactics(&backend, root, options)?;
     match precision {
@@ -140,7 +141,16 @@ fn install_tactics(runtime: &backend::RuntimeBackend, root: &Path, options: &Loa
         "configs/tuning", context.caps(), context.library_versions(),
     );
     let selected = select_tactics(&defaults.tactics, &root.join("tactics.json"), options);
-    let database = selected.as_deref().map(TuningDb::from_json_file).transpose()?;
+    let database = selected
+        .as_deref()
+        .map(|path| {
+            if options.tuning_path.is_none() && path == defaults.tactics {
+                defaults.load_database()
+            } else {
+                TuningDb::from_json_file(path)
+            }
+        })
+        .transpose()?;
     let paths = options.tuning_path.clone().map(TuningPaths::from_tactics).unwrap_or(defaults);
     let mode = if options.autotune { TuningMode::AutoTune } else { TuningMode::Inference };
     configure_tuning(context, mode, database.as_slice(), Some(paths))
@@ -163,10 +173,29 @@ fn validate_options(options: &LoadOptions) -> Result<()> {
             "GR00T does not support PI0.5 synthetic/config load options".into(),
         ));
     }
-    match options.precision {
-        ModelPrecision::Auto | ModelPrecision::Bf16 | ModelPrecision::Fp8 => Ok(()),
-        precision => Err(Error::Other(format!(
-            "MUSA GR00T supports auto, bf16, and fp8, not {precision:?}"
+    Ok(())
+}
+
+fn requested_precision(options: &LoadOptions) -> Result<ModelPrecision> {
+    if options.model_variant.is_some() && options.precision != ModelPrecision::Auto {
+        return Err(Error::Other(
+            "use model_variant without legacy precision".into(),
+        ));
+    }
+    match options.model_variant.as_deref() {
+        None => match options.precision {
+            ModelPrecision::Auto | ModelPrecision::Bf16 | ModelPrecision::Fp8 => {
+                Ok(options.precision)
+            }
+            precision => Err(Error::Other(format!(
+                "MUSA GR00T supports auto, bf16, and fp8, not {precision:?}"
+            ))),
+        },
+        Some("auto") => Ok(ModelPrecision::Auto),
+        Some("bf16") => Ok(ModelPrecision::Bf16),
+        Some("fp8_static") => Ok(ModelPrecision::Fp8),
+        Some(other) => Err(Error::Other(format!(
+            "MUSA GR00T supports model_variant auto, bf16, or fp8_static, not {other:?}"
         ))),
     }
 }
@@ -192,7 +221,7 @@ mod tests {
                 precision,
                 ..LoadOptions::default()
             };
-            validate_options(&options).unwrap();
+            assert_eq!(requested_precision(&options).unwrap(), precision);
         }
     }
 
@@ -202,7 +231,7 @@ mod tests {
             precision: ModelPrecision::W8A8,
             ..LoadOptions::default()
         };
-        assert!(validate_options(&options).is_err());
+        assert!(requested_precision(&options).is_err());
     }
 
     #[test]
@@ -211,6 +240,22 @@ mod tests {
             precision: ModelPrecision::Fp8,
             ..LoadOptions::default()
         };
-        validate_options(&options).unwrap();
+        assert_eq!(requested_precision(&options).unwrap(), ModelPrecision::Fp8);
+    }
+
+    #[test]
+    fn honors_public_variants() {
+        for (variant, expected) in [
+            ("auto", Some(ModelPrecision::Auto)),
+            ("bf16", Some(ModelPrecision::Bf16)),
+            ("fp8_static", Some(ModelPrecision::Fp8)),
+            ("int8_dynamic", None),
+        ] {
+            let options = LoadOptions {
+                model_variant: Some(variant.into()),
+                ..LoadOptions::default()
+            };
+            assert_eq!(requested_precision(&options).ok(), expected);
+        }
     }
 }

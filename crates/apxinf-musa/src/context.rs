@@ -81,7 +81,7 @@ pub struct MusaLibraryVersions {
 }
 
 impl MusaLibraryVersions {
-    fn query() -> Self {
+    pub(crate) fn query() -> Self {
         let mut musa = 0;
         // SAFETY: a plain out-parameter; a failure leaves it untouched.
         let musa = match unsafe { ffi::musa::musaRuntimeGetVersion(&mut musa) } {

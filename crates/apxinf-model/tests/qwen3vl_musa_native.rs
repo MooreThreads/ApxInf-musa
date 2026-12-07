@@ -343,5 +343,7 @@ fn device_argmax_checks_whole_row_and_uses_first_tie() -> apxinf_core::Result<()
     row[2] = -5.;
     row[151935] = 0.;
     assert_eq!(sample(&row)?, 151935);
+    let integers = Tensor::from_i32(vec![1, 2], &[16_777_216, 16_777_217])?;
+    assert!(greedy_argmax(&ctx, &to_device(&integers, 0)?).is_err());
     Ok(())
 }

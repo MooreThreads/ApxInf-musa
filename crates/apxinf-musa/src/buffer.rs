@@ -488,9 +488,10 @@ impl MusaBuffer {
     /// Copy `src` into this buffer through a page-locked staging allocation and
     /// enqueue the host-to-device copy on `stream`.
     ///
-    /// The caller must not overwrite `staging` until the copy has completed;
-    /// the prepared-input contract synchronizes between calls.
-    pub fn copy_from_host_pinned(
+    /// # Safety
+    /// `stream` must belong to this buffer's device. Keep this buffer and
+    /// `staging` alive, and do not reuse `staging`, until the copy completes.
+    pub unsafe fn copy_from_host_pinned(
         &self,
         src: &[u8],
         staging: &crate::transfers::PinnedBuffer,
@@ -503,7 +504,7 @@ impl MusaBuffer {
                 self.len
             ));
         }
-        staging.stage_and_upload(src, self.ptr, stream)
+        unsafe { staging.stage_and_upload(src, self.ptr, stream) }
     }
 
     /// Copy data from this device buffer to host.

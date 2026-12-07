@@ -195,6 +195,33 @@ pub fn apply_q_write_kv_bf16_into(
             "MUSA rope cache write requires kv_heads == 1, got {kv_heads}"
         )));
     }
+    require_kv_cache(ctx, k_cache, v_cache, tokens, head_dim, output_offset)?;
+    require_output_tensor(ctx, q, &[tokens, q_heads, head_dim], "rope", "q")?;
+    launch_rope(
+        ctx,
+        qkv,
+        bias,
+        q,
+        k_cache,
+        v_cache,
+        tokens,
+        q_heads,
+        kv_heads,
+        head_dim,
+        theta,
+        position_offset,
+        output_offset,
+    )
+}
+
+pub(super) fn require_kv_cache(
+    ctx: &MusaContext,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    tokens: usize,
+    head_dim: usize,
+    output_offset: usize,
+) -> Result<()> {
     for (name, cache) in [("k_cache", k_cache), ("v_cache", v_cache)] {
         let dims = cache.shape().dims();
         // The device is checked here rather than by `require_matrix_bf16`: these
@@ -214,7 +241,10 @@ pub fn apply_q_write_kv_bf16_into(
                 cache.device()
             )));
         }
-        let rows = dims[0];
+        let storage = cache.storage().as_gpu().ok_or_else(|| {
+            Error::Other(format!("MUSA rope cache write requires GPU storage for {name}"))
+        })?;
+        let rows = dims[0].min(storage.len / DType::BF16.size_in_bytes() / head_dim);
         let end = output_offset.checked_add(tokens);
         if end.is_none_or(|end| end > rows) {
             return Err(Error::Other(format!(
@@ -222,22 +252,7 @@ pub fn apply_q_write_kv_bf16_into(
             )));
         }
     }
-    require_output_tensor(ctx, q, &[tokens, q_heads, head_dim], "rope", "q")?;
-    launch_rope(
-        ctx,
-        qkv,
-        bias,
-        q,
-        k_cache,
-        v_cache,
-        tokens,
-        q_heads,
-        kv_heads,
-        head_dim,
-        theta,
-        position_offset,
-        output_offset,
-    )
+    Ok(())
 }
 
 /// The launch, split by whether this build has a MUSA toolkit.
