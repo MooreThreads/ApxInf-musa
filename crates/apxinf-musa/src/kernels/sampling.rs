@@ -164,18 +164,39 @@ mod tests {
         i32::from_le_bytes(bytes)
     }
 
-    /// Ties resolve to the **last** index attaining the maximum: each thread
-    /// keeps the first max in its own strided subsequence, and the reduction
-    /// compares `(ordered(value), index)`, so the higher index wins.
+    /// Mirror the kernel's tie rule: each thread keeps the first maximum in its
+    /// strided subsequence, then the block reduction keeps the candidate with
+    /// the higher ordered bits and, on an exact tie, the higher index. A tie
+    /// inside one thread therefore resolves to the lower index, a tie across
+    /// threads to the higher one.
     fn reference(logits: &[f32], remap: Option<&[i32]>) -> i32 {
-        let mut best = f32::NEG_INFINITY;
-        let mut index = 0usize;
-        for (position, value) in logits.iter().enumerate() {
-            if *value >= best {
-                best = *value;
-                index = position;
+        const THREADS: usize = 256;
+        let ordered = |value: f32| {
+            let bits = value.to_bits();
+            if bits & 0x8000_0000 != 0 {
+                !bits
+            } else {
+                bits | 0x8000_0000
+            }
+        };
+        let mut winner: Option<(u32, usize)> = None;
+        for thread in 0..THREADS {
+            let mut best = f32::NEG_INFINITY;
+            let mut index = 0usize;
+            for position in (thread..logits.len()).step_by(THREADS) {
+                let value = logits[position];
+                if value > best {
+                    best = value;
+                    index = position;
+                }
+            }
+            let candidate = (ordered(best), index);
+            match winner {
+                Some(current) if candidate <= current => {}
+                _ => winner = Some(candidate),
             }
         }
+        let index = winner.map(|(_, index)| index).unwrap_or(0);
         match remap {
             Some(table) => table[index],
             None => index as i32,
@@ -231,10 +252,29 @@ mod tests {
         for value in host.iter_mut() {
             *value = value.min(0.5);
         }
-        // Two columns share the maximum; the kernel keeps the later one.
+        // Two columns share the maximum in different threads; the block
+        // reduction keeps the higher index.
         host[7] = 1.0;
         host[1200] = 1.0;
         let logits = upload(&ctx, &host, Shape::new(vec![1, cols]));
         assert_eq!(select(&ctx, &logits, None), 1200);
+    }
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn argmax_remap_bf16_keeps_the_first_index_inside_one_thread() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let cols = 2112usize;
+        let mut host = rounded(&values(cols, 0x0bad_cafe));
+        for value in host.iter_mut() {
+            *value = value.min(0.5);
+        }
+        // 7 and 263 share thread 7's strided subsequence: that thread keeps the
+        // first maximum and no other thread can beat it.
+        host[7] = 1.0;
+        host[263] = 1.0;
+        let logits = upload(&ctx, &host, Shape::new(vec![1, cols]));
+        assert_eq!(reference(&host, None), 7);
+        assert_eq!(select(&ctx, &logits, None), 7);
     }
 }
