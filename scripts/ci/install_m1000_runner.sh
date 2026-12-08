@@ -68,10 +68,9 @@ curl -fsSI https://github.com >/dev/null || {
     echo "ERROR: cannot reach https://github.com" >&2
     exit 2
 }
-curl -fsSI https://api.github.com >/dev/null || {
-    echo "ERROR: cannot reach https://api.github.com" >&2
-    exit 2
-}
+# Do not probe api.github.com with curl: unauthenticated requests may be
+# rate-limited or blocked by a proxy even though `gh` and the runner's
+# token-authenticated registration work. The runner connects to github.com.
 free_gb=$(df -Pk / | awk 'NR == 2 { print int($4 / 1024 / 1024) }')
 ((free_gb >= 100)) || {
     echo "ERROR: need at least 100 GiB free on /; found ${free_gb} GiB" >&2
