@@ -36,6 +36,11 @@ class _PackedRgbU8:
 class ModelRunner:
     """A loaded VLA model handle exposing its bare-model inference contract."""
 
+    @property
+    def initial_latent_shape(self) -> list[int]:
+        """Complete noise geometry declared by the runtime, including batch if required."""
+        ...
+
     @staticmethod
     def load(
         model: str,
@@ -67,18 +72,14 @@ class ModelRunner:
         host_optimize controls fixed-schedule conditioning, grouped attention
         writes and the MP22 FFN tile.
 
-        ``model_variant`` is the PI0.5 implementation choice: ``auto``,
-        ``bf16``, ``fp8_static``, ``int8_dynamic``, or
-        ``int8_dynamic_no_encode``; ``auto`` resolves per device (on MUSA:
-        ``fp8_static`` on mp_31 when FP8 activation scales are supplied, else
-        ``bf16``).
-        For PI0.5, ``calibration`` is either a calibration JSON path (``str`` or
+        PI0.5 uses ``model_variant``: CUDA accepts ``auto``, ``bf16``,
+        ``fp8_static``, ``int8_dynamic``; CPU accepts ``auto``/``fp32_reference``.
+        MUSA also accepts ``int8_dynamic_no_encode``. On MUSA, ``auto``
+        selects ``fp8_static`` on MP31 when activation scales are available,
+        and ``bf16`` otherwise.
+        Leave legacy ``precision`` at ``auto`` for PI0.5.
+        ``calibration`` is either a calibration JSON path (``str`` or
         ``os.PathLike``) or ``"uniform:<scale>"`` for a uniform bring-up scale.
-        It is consumed by ``model_variant="fp8_static"`` and ignored by the
-        other variants.
-        ``execution`` selects how the MUSA PI0.5 runtime builds cached plans:
-        ``eager``, ``prefer-graph`` (default), or ``require-graph``; the mode a
-        run actually took is available from ``execution_mode``.
         ``config_json`` supplies architecture JSON when it is stored outside the
         checkpoint's ``config.json``. ``None`` leaves loading to AutoModel.
         ``action_horizon`` overrides the checkpoint's chunk length (a sequence
@@ -222,8 +223,10 @@ class ModelRunner:
         token_ids: npt.NDArray[np.uint32],
         noise: npt.NDArray[np.float32] | None = ...,
         action_mask: npt.NDArray[np.float32] | None = ...,
+        state: npt.NDArray[np.float32] | None = ...,
+        image_grid_thw: npt.NDArray[np.uint32] | None = ...,
     ) -> npt.NDArray[np.float32]:
-        """L1: infer from resized RGB uint8. Returns normalized-domain action."""
+        """L1: RGB inference; supplied noise must match ``initial_latent_shape``."""
         ...
 
     def _calibrate_rgb(

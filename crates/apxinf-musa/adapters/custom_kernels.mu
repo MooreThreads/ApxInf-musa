@@ -1133,6 +1133,13 @@ extern "C" musaError_t apxinf_musa_adaptive_layer_norm_bf16_e4m3_dual(
               static_cast<uint8_t*>(quantized), cols, eps, inverse_scale);
       return musaGetLastError();
     }
+    // GR00T N1.7 FP8 runs its DiT at hidden width 1536 (40 action tokens plus
+    // one state row), and each inference executes one dual adaLN per layer per
+    // flow step (16 layers x 4 timesteps = 64 calls). The block_t form below is
+    // vectorized and register-resident; without this branch the call silently
+    // falls to the generic 3-pass scalar kernel. On S5000 that cost 0.9 ms:
+    // fp8/require-graph went 16.05 -> 16.98 ms and crossed the 16.6667 ms
+    // (60 Hz) gate. Keep this width here.
     if (cols == 1536) {
       adaptive_layer_norm_bf16_e4m3_dual_block_t_kernel<384, 1>
           <<<rows, 384, 0, stream>>>(

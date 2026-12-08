@@ -99,11 +99,11 @@ impl PinnedBuffer {
     /// Copy `source` into the staging buffer and enqueue one asynchronous
     /// host-to-device copy into `destination` on `stream`.
     ///
-    /// The destination must belong to the device that owns `stream`. The
-    /// caller must not overwrite the staging bytes again until the copy has
-    /// completed on the stream; the prepared-input contract synchronizes
-    /// between calls.
-    pub fn stage_and_upload(
+    /// # Safety
+    /// `destination` must be writable for `source.len()` bytes on the device
+    /// that owns `stream`. Keep both allocations alive and do not reuse this
+    /// staging buffer until the copy completes.
+    pub unsafe fn stage_and_upload(
         &self,
         source: &[u8],
         destination: *mut std::ffi::c_void,
@@ -149,7 +149,12 @@ impl Drop for PinnedBuffer {
 /// the same requirement as [`copy_cpu_to_device`]. No synchronization happens
 /// here: the caller enqueues everything that reads the destination on
 /// `stream` after this call.
-pub fn copy_cpu_to_device_pinned(
+///
+/// # Safety
+/// The stream must belong to the destination's device, and the destination
+/// must have storage for all source bytes. Keep the destination and staging
+/// allocations alive and do not reuse staging until the copy completes.
+pub unsafe fn copy_cpu_to_device_pinned(
     source: &Tensor,
     destination: &Tensor,
     staging: &PinnedBuffer,
@@ -179,8 +184,7 @@ pub fn copy_cpu_to_device_pinned(
         .storage()
         .as_gpu()
         .ok_or_else(|| Error::Other("expected MUSA storage".into()))?;
-    staging
-        .stage_and_upload(source, destination.ptr as *mut std::ffi::c_void, stream)
+    unsafe { staging.stage_and_upload(source, destination.ptr as *mut std::ffi::c_void, stream) }
         .map_err(musa_error)
 }
 

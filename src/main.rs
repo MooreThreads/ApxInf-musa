@@ -3,10 +3,11 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use apxinf_core::Backend;
 use apxinf_core::{DType, Device, Tensor};
 use apxinf_model::{
-    AutoModel, DecisionInput, GenerationConfigSource, GenerationOptions, ImageInput, LlmInput,
-    LoadOptions, SamplingMode,
+    AutoModel, DecisionInput, GenerationConfigSource, GenerationOptions, ImageInput, ImageRequest,
+    LlmInput, LoadOptions, SamplingMode, TtsRequest, TtsSampling,
 };
 use apxinf_tokenizer::{ChatMessage, Tokenizer};
 use clap::{Parser, Subcommand};
@@ -165,6 +166,168 @@ enum Commands {
         tuning_dir: Option<PathBuf>,
     },
 
+    /// Generate an image from a text prompt and write it as binary PPM
+    GenerateImage {
+        /// Path to the image model directory
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Explicit registry family
+        #[arg(long)]
+        model_name: Option<String>,
+
+        /// Family execution variant (Qwen-Image: auto or reference)
+        #[arg(long)]
+        model_variant: Option<String>,
+
+        /// Text prompt
+        #[arg(short, long)]
+        prompt: String,
+
+        /// Image width in pixels
+        #[arg(long, default_value_t = 1024)]
+        width: usize,
+
+        /// Image height in pixels
+        #[arg(long, default_value_t = 1024)]
+        height: usize,
+
+        /// Noise seed
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+
+        /// Denoising steps; families reject counts they do not support
+        #[arg(long, default_value_t = 40)]
+        steps: usize,
+
+        /// Output file (binary PPM, P6)
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Device to run inference on (metal[:N])
+        #[arg(short, long, default_value = "metal")]
+        device: String,
+    },
+
+    /// Synthesize speech from text and write it as 32-bit float WAV
+    Speak {
+        /// Path to the tts model directory
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Explicit registry family
+        #[arg(long)]
+        model_name: Option<String>,
+
+        /// Family-local implementation variant; unsupported choices are rejected by its loader
+        #[arg(long)]
+        model_variant: Option<String>,
+
+        /// Text to speak
+        #[arg(short, long)]
+        text: String,
+
+        /// Voice name (families list the voices they support)
+        #[arg(long)]
+        voice: String,
+
+        /// Language name, or "auto"
+        #[arg(long, default_value = "auto")]
+        language: String,
+
+        /// Optional speaking-style instruction
+        #[arg(long, default_value = "")]
+        instruction: String,
+
+        /// Sampling seed
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+
+        /// Output WAV file
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Device to run inference on (metal[:N])
+        #[arg(short, long, default_value = "metal")]
+        device: String,
+    },
+
+    /// Serve an LLM/VLM through OpenAI/Anthropic-compatible HTTP APIs
+    #[cfg(feature = "server")]
+    Serve {
+        /// Path to a Hugging Face checkpoint directory
+        #[arg(short, long)]
+        model: PathBuf,
+
+        /// Explicit registry family; omitted to use config.json:model_type
+        #[arg(long)]
+        model_name: Option<String>,
+
+        /// Family-local implementation variant
+        #[arg(long)]
+        model_variant: Option<String>,
+
+        /// Auxiliary checkpoint asset as NAME=PATH
+        #[arg(long, value_parser = parse_asset)]
+        asset: Vec<(String, PathBuf)>,
+
+        /// Model name exposed by /v1/models and accepted in requests
+        #[arg(long)]
+        served_model_name: Option<String>,
+
+        /// Bind address. Use 0.0.0.0 only on a trusted network.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+
+        /// Device to run inference on
+        #[arg(short, long, default_value = "cuda:0")]
+        device: String,
+
+        /// Text weight dtype: auto, fp32, or bf16
+        #[arg(long, default_value = "auto")]
+        dtype: String,
+
+        /// Maximum queued requests behind the active batch-one request
+        #[arg(long, default_value_t = 16)]
+        queue_capacity: usize,
+
+        /// Maximum HTTP request bytes
+        #[arg(long, default_value_t = 12*1024*1024)]
+        max_body_bytes: usize,
+        /// Maximum encoded file bytes per image
+        #[arg(long, default_value_t = 4*1024*1024)]
+        max_image_bytes: usize,
+        /// Maximum decoded image side for container admission
+        #[arg(long, default_value_t = 4096)]
+        max_image_dimension: u32,
+        /// Maximum total decoded image pixels per request
+        #[arg(long, default_value_t = 16*1024*1024)]
+        max_decoded_pixels: usize,
+        /// Log worker request timings
+        #[arg(long)]
+        log_timing: bool,
+
+        /// Maximum prompt tokens accepted by the HTTP layer
+        #[arg(long, default_value_t = 4096)]
+        max_input_tokens: usize,
+
+        /// Maximum generated tokens accepted per request
+        #[arg(long, default_value_t = 1024)]
+        max_output_tokens: usize,
+
+        /// Enable measured operator autotuning on recipe misses. Use only for
+        /// an explicit warmup pass, then restart serving without this flag.
+        #[arg(long)]
+        autotune: bool,
+
+        /// Absolute directory containing persistent operator tuning recipes
+        #[arg(long)]
+        tuning_dir: Option<PathBuf>,
+    },
+
     /// Run a quick test of the engine
     Test,
 }
@@ -286,6 +449,170 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Commands::GenerateImage {
+            model,
+            model_name,
+            model_variant,
+            prompt,
+            width,
+            height,
+            seed,
+            steps,
+            output,
+            device,
+        } => {
+            let request = ImageRequest {
+                prompt: &prompt,
+                width,
+                height,
+                seed,
+                steps,
+            };
+            let result = parse_device(&device).and_then(|device| {
+                run_generate_image(
+                    &model,
+                    model_name.as_deref(),
+                    model_variant.as_deref(),
+                    device,
+                    &request,
+                    &output,
+                )
+            });
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Speak {
+            model,
+            model_name,
+            model_variant,
+            text,
+            voice,
+            language,
+            instruction,
+            seed,
+            output,
+            device,
+        } => {
+            let request = TtsRequest {
+                text: &text,
+                seed,
+                sampling: TtsSampling {
+                    voice: Some(&voice),
+                    language: Some(&language),
+                    instruction: Some(&instruction),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let result = parse_device(&device).and_then(|device| {
+                run_speak(
+                    &model,
+                    model_name.as_deref(),
+                    model_variant.as_deref(),
+                    device,
+                    &request,
+                    &output,
+                )
+            });
+            if let Err(error) = result {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "server")]
+        Commands::Serve {
+            model,
+            model_name,
+            model_variant,
+            asset,
+            served_model_name,
+            host,
+            port,
+            device,
+            dtype,
+            queue_capacity,
+            max_body_bytes, max_image_bytes, max_image_dimension, max_decoded_pixels, log_timing,
+            max_input_tokens,
+            max_output_tokens,
+            autotune,
+            tuning_dir,
+        } => {
+            if queue_capacity == 0 || max_input_tokens == 0 || max_output_tokens == 0 {
+                eprintln!("queue and token limits must be positive");
+                std::process::exit(1);
+            }
+            let device = match parse_device(&device) {
+                Ok(device) => device,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            };
+            let text_weight_dtype = match dtype.to_ascii_lowercase().as_str() {
+                "auto" => None,
+                "fp32" | "f32" => Some(DType::F32),
+                "bf16" => Some(DType::BF16),
+                other => {
+                    eprintln!("unsupported text weight dtype '{other}'; use auto, fp32, or bf16");
+                    std::process::exit(1);
+                }
+            };
+            let mut assets = std::collections::BTreeMap::new();
+            for (name, path) in asset {
+                if assets.insert(name.clone(), path).is_some() {
+                    eprintln!("duplicate auxiliary asset: {name}");
+                    std::process::exit(1);
+                }
+            }
+            if tuning_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+                eprintln!("--tuning-dir must be an absolute path");
+                std::process::exit(1);
+            }
+            if autotune && tuning_dir.is_none() {
+                eprintln!("--autotune requires an explicit absolute --tuning-dir");
+                std::process::exit(1);
+            }
+            let alias = served_model_name.unwrap_or_else(|| {
+                model
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("apxinf-model")
+                    .to_owned()
+            });
+            let load_options = LoadOptions {
+                model_name,
+                model_variant,
+                text_weight_dtype,
+                assets,
+                autotune,
+                tuning_path: tuning_dir,
+                ..LoadOptions::default()
+            };
+            let config = apxinf_serving::ServeConfig {
+                host,
+                port,
+                queue_capacity,
+                media_limits:apxinf_serving::MediaLimits { body_bytes:max_body_bytes,image_bytes:max_image_bytes,image_dimension:max_image_dimension,decoded_pixels:max_decoded_pixels },
+                log_timing,
+                api: apxinf_serving::ApiConfig {
+                    served_model_name: alias,
+                    max_output_tokens,
+                },
+                engine: apxinf_serving::ApxInfEngineConfig {
+                    model_path: model,
+                    device,
+                    load_options,
+                    default_max_tokens: max_output_tokens,
+                    max_input_tokens,
+                },
+            };
+            if let Err(error) = apxinf_serving::serve_blocking(config) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
         Commands::Test => {
             run_test();
         }
@@ -307,7 +634,9 @@ fn parse_device(spec: &str) -> Result<Device, String> {
     let (kind, index) = match normalized.split_once(':') {
         Some((kind, index)) => {
             let index = index.parse::<usize>().map_err(|_| {
-                format!("Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, musa:N, or metal:N")
+                format!(
+                    "Invalid device index in '{spec}'; use cpu, cuda:N, hip:N, musa:N, or metal:N"
+                )
             })?;
             (kind, index)
         }
@@ -371,7 +700,7 @@ mod truncation_tests {
 
 #[cfg(test)]
 mod device_tests {
-    use super::{parse_device, Cli, Commands};
+    use super::{parse_device, run_generate_image, Cli, Commands, ImageRequest};
     use apxinf_core::Device;
     use clap::Parser;
 
@@ -429,6 +758,141 @@ mod device_tests {
         };
         assert_eq!(model_name.as_deref(), Some("minicpm5"));
         assert_eq!(model_variant.as_deref(), Some("bf16-compiled"));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn serving_cli_keeps_generic_model_loading_options() {
+        let cli = Cli::try_parse_from([
+            "apxinf",
+            "serve",
+            "--model",
+            "/checkpoint",
+            "--device",
+            "cpu",
+            "--model-name",
+            "llama",
+            "--model-variant",
+            "reference",
+            "--asset",
+            "aux=/asset",
+            "--served-model-name",
+            "local",
+            "--queue-capacity",
+            "2",
+            "--max-input-tokens",
+            "32",
+            "--max-output-tokens",
+            "4",
+            "--autotune",
+            "--tuning-dir",
+            "/recipes",
+        ])
+        .unwrap();
+        let Commands::Serve {
+            device,
+            model_name,
+            model_variant,
+            asset,
+            served_model_name,
+            queue_capacity,
+            max_input_tokens,
+            max_output_tokens,
+            autotune,
+            tuning_dir,
+            ..
+        } = cli.command
+        else {
+            panic!("expected serve command");
+        };
+        assert_eq!(device, "cpu");
+        assert_eq!(model_name.as_deref(), Some("llama"));
+        assert_eq!(model_variant.as_deref(), Some("reference"));
+        assert_eq!(asset, vec![("aux".into(), std::path::PathBuf::from("/asset"))]);
+        assert_eq!(served_model_name.as_deref(), Some("local"));
+        assert_eq!(
+            (queue_capacity, max_input_tokens, max_output_tokens),
+            (2, 32, 4)
+        );
+        assert!(autotune);
+        assert_eq!(tuning_dir, Some(std::path::PathBuf::from("/recipes")));
+    }
+
+    #[test]
+    fn image_cli_accepts_reference_variant() {
+        let result = Cli::try_parse_from([
+            "apxinf",
+            "generate-image",
+            "--model",
+            "/checkpoint",
+            "--prompt",
+            "a red bicycle",
+            "--output",
+            "image.ppm",
+            "--model-variant",
+            "reference",
+        ]);
+        let cli = result.unwrap_or_else(|error| panic!("reference variant rejected: {error}"));
+        let Commands::GenerateImage {
+            model_variant,
+            width,
+            height,
+            steps,
+            ..
+        } = cli.command
+        else {
+            panic!("expected generate-image command");
+        };
+        assert_eq!(model_variant.as_deref(), Some("reference"));
+        assert_eq!((width, height, steps), (1024, 1024, 40));
+    }
+
+    #[test]
+    fn image_cli_preserves_default_and_auto_variants() {
+        for variant in [None, Some("auto")] {
+            let mut arguments = vec![
+                "apxinf",
+                "generate-image",
+                "--model",
+                "/checkpoint",
+                "--prompt",
+                "a red bicycle",
+                "--output",
+                "image.ppm",
+            ];
+            if let Some(variant) = variant {
+                arguments.extend(["--model-variant", variant]);
+            }
+            let cli = Cli::try_parse_from(arguments).unwrap();
+            let Commands::GenerateImage { model_variant, .. } = cli.command else {
+                panic!("expected generate-image command");
+            };
+            assert_eq!(model_variant.as_deref(), variant);
+        }
+    }
+
+    #[test]
+    fn image_command_forwards_variant_to_loader_before_checkpoint_io() {
+        let request = ImageRequest {
+            prompt: "a red bicycle",
+            width: 512,
+            height: 512,
+            seed: 7,
+            steps: 40,
+        };
+        let error = run_generate_image(
+            &"/missing-qwen-image-checkpoint".into(),
+            Some("qwen_image"),
+            Some("reference"),
+            Device::Cpu,
+            &request,
+            &"/unused-image.ppm".into(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("model qwen_image does not yet support model_variant"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -673,6 +1137,11 @@ fn run_decide_schema(
             .map_err(|error| format!("Failed to detect model type: {error}"))?,
     };
     options.model_name = Some(model_name.clone());
+    #[cfg(all(feature = "mlx", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(device, Device::Metal(_)) {
+        apxinf_mlx::set_cache_limit(1 << 30)
+            .map_err(|error| format!("Failed to set the decision process cache limit: {error}"))?;
+    }
     writeln!(writer, "Loading {model_name} from {:?}...", model_dir)
         .map_err(|error| error.to_string())?;
     let mut model = load_model(device, model_dir, &options)
@@ -958,6 +1427,140 @@ fn run_generate(
     }
     println!("{}", output.profile.summary());
     Ok(())
+}
+
+fn run_generate_image(
+    model_dir: &PathBuf,
+    model_name_override: Option<&str>,
+    model_variant: Option<&str>,
+    device: Device,
+    request: &ImageRequest<'_>,
+    output: &PathBuf,
+) -> Result<(), String> {
+    let model_name = match model_name_override {
+        Some(name) => name.to_owned(),
+        None => AutoModel::detect_model_name(model_dir)
+            .map_err(|error| format!("Failed to detect model type: {error}"))?,
+    };
+    let options = LoadOptions {
+        model_name: Some(model_name.clone()),
+        model_variant: model_variant.map(str::to_owned),
+        ..LoadOptions::default()
+    };
+    eprintln!("Loading {model_name} from {:?}...", model_dir);
+    let started = std::time::Instant::now();
+    let mut model = AutoModel::load_model(device, model_dir, &options)
+        .map_err(|error| format!("Failed to load model: {error}"))?;
+    eprintln!("Loaded in {:.2}s", started.elapsed().as_secs_f64());
+    let started = std::time::Instant::now();
+    let image = model
+        .generate_image(request)
+        .map_err(|error| format!("Image generation failed: {error}"))?;
+    eprintln!("Generated in {:.2}s", started.elapsed().as_secs_f64());
+    let mut ppm = format!("P6\n{} {}\n255\n", image.width, image.height).into_bytes();
+    ppm.extend_from_slice(&image.rgb);
+    std::fs::write(output, ppm)
+        .map_err(|error| format!("Failed to write {}: {error}", output.display()))?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn run_speak(
+    model_dir: &PathBuf,
+    model_name_override: Option<&str>,
+    model_variant: Option<&str>,
+    device: Device,
+    request: &TtsRequest<'_>,
+    output: &PathBuf,
+) -> Result<(), String> {
+    let model_name = match model_name_override {
+        Some(name) => name.to_owned(),
+        None => AutoModel::detect_model_name(model_dir)
+            .map_err(|error| format!("Failed to detect model type: {error}"))?,
+    };
+    let options = LoadOptions {
+        model_name: Some(model_name.clone()),
+        model_variant: model_variant.map(str::to_owned),
+        ..LoadOptions::default()
+    };
+    eprintln!("Loading {model_name} from {:?}...", model_dir);
+    let started = std::time::Instant::now();
+    let mut model = AutoModel::load_model(device, model_dir, &options)
+        .map_err(|error| format!("Failed to load model: {error}"))?;
+    eprintln!("Loaded in {:.2}s", started.elapsed().as_secs_f64());
+    let started = std::time::Instant::now();
+    let audio = model
+        .synthesize(request)
+        .map_err(|error| format!("TTS synthesis failed: {error}"))?;
+    let seconds = audio.samples.len() as f64 / audio.channels as f64 / audio.sample_rate as f64;
+    eprintln!(
+        "Synthesized {seconds:.2}s of audio in {:.2}s{}",
+        started.elapsed().as_secs_f64(),
+        if audio.complete {
+            ""
+        } else {
+            " (stopped at the length limit)"
+        }
+    );
+    std::fs::write(output, float_wav(&audio))
+        .map_err(|error| format!("Failed to write {}: {error}", output.display()))?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+/// RIFF WAVE with IEEE float samples (format 3), so samples are stored exactly.
+fn float_wav(audio: &apxinf_model::GeneratedAudio) -> Vec<u8> {
+    let data = (audio.samples.len() * 4) as u32;
+    let channels = audio.channels as u16;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&audio.sample_rate.to_le_bytes());
+    out.extend_from_slice(&(audio.sample_rate * 4 * channels as u32).to_le_bytes());
+    out.extend_from_slice(&(4 * channels).to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for sample in &audio.samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod wav_tests {
+    use super::float_wav;
+    use apxinf_model::GeneratedAudio;
+
+    #[test]
+    fn float_wav_header_describes_the_samples() {
+        let audio = GeneratedAudio {
+            sample_rate: 24000,
+            channels: 1,
+            samples: vec![0.5, -0.25, 1.0],
+            complete: true,
+        };
+        let wav = float_wav(&audio);
+        let u32_at = |i: usize| u32::from_le_bytes(wav[i..i + 4].try_into().unwrap());
+        let u16_at = |i: usize| u16::from_le_bytes(wav[i..i + 2].try_into().unwrap());
+        assert_eq!(
+            (&wav[0..4], &wav[8..16], &wav[36..40]),
+            (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..])
+        );
+        assert_eq!(
+            (u32_at(4), u16_at(20), u16_at(22), u32_at(24)),
+            (36 + 12, 3, 1, 24000)
+        );
+        assert_eq!(
+            (u32_at(28), u16_at(32), u16_at(34), u32_at(40)),
+            (96000, 4, 32, 12)
+        );
+        assert_eq!(f32::from_le_bytes(wav[48..52].try_into().unwrap()), -0.25);
+    }
 }
 
 fn run_decide(
@@ -1281,7 +1884,7 @@ fn run_test() {
 
     let a = Tensor::from_f32(vec![2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
     let b = Tensor::from_f32(vec![3, 2], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
-    let c_cpu = a.matmul_cpu(&b).unwrap();
+    let c_cpu = apxinf_cpu::CpuBackend.matmul(&a, &b).unwrap();
     println!("[CPU] A: {a}");
     println!("[CPU] B: {b}");
     println!("[CPU] C = A @ B: {c_cpu}");

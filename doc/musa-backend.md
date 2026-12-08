@@ -8,12 +8,13 @@ the current CUDA runtime is `apxinf-cuda-new`, and MUSA owns its allocation,
 stream, tensor, workspace and graph contracts through `musaMalloc`, `musart`
 and `mublas`.
 
-PI0.5, GR00T N1.7 and Qwen3-VL 2B reach it through backend-native ports under
-`crates/apxinf-model/src/musa_pi05/`, `musa_gr00t/` and `musa_qwen3vl/`. The
-ports copy what they need instead of importing a CUDA family; an upstream change
-to a CUDA family cannot alter a MUSA port's numbers. Qwen3-VL 2B is an
-experimental checkpoint: BF16 text/image inference works, but graph capture and
-GPU token sampling are not supported.
+PI0.5 and GR00T N1.7 reach it through backend-native ports under
+`crates/apxinf-model/src/musa_pi05/` and `musa_gr00t/`. The ports copy what they
+need instead of importing a CUDA family; an upstream change to a CUDA family
+cannot alter a MUSA port's numbers. `musa_qwen3vl/` is a standalone experimental
+executor (`Qwen3VlMusaExecutor::load`), not wired into `AutoModel`, the CLI or
+the Python binding, so Qwen3-VL 2B has no MUSA entry point yet; graph capture
+and GPU token sampling are also unsupported.
 
 ## Enabling it
 
@@ -80,39 +81,39 @@ which take the intrinsic only under `__MUSA_ARCH__ >= 310`;
 
 ## Performance
 
-Measured on commit `8e0fac0`, two camera views. PI0.5 is L0 model-layer p50;
+Measured on commit `7bca333`, two camera views. PI0.5 is L0 model-layer p50;
 GR00T N1.7 is model-core p50. Measured p50 by precision:
 
 | Model | Device | Precision | p50 | Accuracy |
 |---|---|---|---:|---|
-| PI0.5 | M1000 `mp_22` | `bf16`, graph | 454.97 ms | cosine 0.99996157 |
-| PI0.5 | M1000 `mp_22` | `int8_dynamic`, graph+tactics | **304.96 ms** | cosine 0.99936157 |
-| PI0.5 | MTT S5000 `mp_31` | `bf16`, graph | 35.10 ms | cosine 0.99995741 |
-| PI0.5 | MTT S5000 `mp_31` | `fp8_static`, graph | **21.92 ms** | cosine 0.99931780 |
-| GR00T N1.7 | M1000 `mp_22` | `bf16`, require-graph | 266.7350 ms | cosine 0.99999710 |
-| GR00T N1.7 | MTT S5000 `mp_31` | `bf16`, require-graph | 21.8226 ms | cosine 0.99999597 |
-| GR00T N1.7 | MTT S5000 `mp_31` | `fp8`, require-graph | **16.0896 ms** | cosine 0.99994476 |
+| PI0.5 | M1000 `mp_22` | `bf16`, graph | 456.41 ms | cosine 0.99996157 |
+| PI0.5 | M1000 `mp_22` | `int8_dynamic`, graph+tactics | **306.13 ms** | cosine 0.99936157 |
+| PI0.5 | MTT S5000 `mp_31` | `bf16`, graph | 35.05 ms | cosine 0.99995741 |
+| PI0.5 | MTT S5000 `mp_31` | `fp8_static`, graph | **21.88 ms** | cosine 0.99931780 |
+| GR00T N1.7 | M1000 `mp_22` | `bf16`, require-graph | 269.0079 ms | cosine 0.99999710 |
+| GR00T N1.7 | MTT S5000 `mp_31` | `bf16`, require-graph | 21.8372 ms | cosine 0.99999597 |
+| GR00T N1.7 | MTT S5000 `mp_31` | `fp8`, require-graph | **16.0338 ms** | cosine 0.99994476 |
 
 Conditions:
 
 - PI0.5: warmup 5 / samples 20, 10 PaliGemma tokens, 10 flow steps, action
-  horizon 10; M1000 and S5000 both measured 2026-12-02.
+  horizon 10; M1000 and S5000 both measured 2026-12-05.
 - GR00T: warmup 10 / iterations 100, 3 repetitions, 145-token preprocessed fixture;
-  M1000 measured 2026-12-02, S5000 remeasured 2026-12-03 with the full
-  48-record tactics database.
+  M1000 and S5000 both measured 2026-12-05.
 - M1000 data: MTT E300 64 GB module with compute-only high-performance mode
   enabled; the card held ~6.4 GiB at measurement time (preflight busy, 0%
   utilization). S5000 results on an idle card.
-- Kernel build id: `musa-kb3-51b5c5c11d0ff444a8de886f8e416e84` (M1000),
-  `musa-kb3-1ef92981ac790b19d0ffd67151f2a81b` (S5000).
+- Kernel build id: `musa-kb3-c843cd1fd1b9bc8fc12ce5b88d950665` (M1000),
+  `musa-kb3-beb000d8664d26d79e9d05cefaf4730c` (S5000).
 - Tactics: `configs/tuning/musa/m1000-mp22/tactics.json` (8 records, sha256
-  `97c61cfb…`); `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
-  sha256 `e4096f01…`). The PI0.5 S5000 run used the 18-record subset
-  `7d2ca4c8…`; the 48-record file preserves those records unchanged and adds 30
-  GR00T BF16 shapes.
+  `1d6c8050…`); `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
+  sha256 `3f3abc13…`). Both files were regenerated on their target machines
+  with the new kernel build id: the S5000 PI0.5 autotune produced the 18
+  PI0.5 records, and the GR00T BF16 autotune merged the 30 GR00T records into
+  the same file.
 - Accuracy gate: PI0.5 needs cosine ≥ 0.999; GR00T's recorded gates pass 12/12.
 - PI0.5 still misses 16.67 ms / 60 Hz on both devices. GR00T N1.7 FP8 passes
-  60 Hz with +0.5771 ms margin.
+  60 Hz with +0.6329 ms margin.
 
 Result records use `apxinf.pi05.latency.v2` and
 `apxinf.gr00t-n1.7.benchmark.v2`. They are not part of this repository; the
@@ -121,7 +122,7 @@ reader can check against the tree.
 
 ## PI0.5 on MUSA
 
-`crates/apxinf-model/src/musa_pi05/` is self-contained: 22 files, no import of
+`crates/apxinf-model/src/musa_pi05/` is self-contained: 24 files, no import of
 `crate::pi05`. The BF16 layers follow the upstream operator order and rounding
 points; the INT8 and FP8 routes are described below. Immutable weights are
 registered once at load by `prepare_assembly_weights`; there is no per-call
@@ -202,7 +203,7 @@ query rows; the native BF16 QK/PV path is enabled for the PI0.5 decoder shape
 `(T=10, q_heads=8, kv_heads=1, head_dim=256, valid_kv=532)`, with BN64 and
 split-KV=5. Unsupported shapes keep the MATE fallback.
 
-The measured PI0.5 S5000 result is 21.92 ms `fp8_static` graph against 35.10 ms
+The measured PI0.5 S5000 result is 21.88 ms `fp8_static` graph against 35.05 ms
 BF16 graph, cosine 0.99931780. It still misses 16.67 ms / 60 Hz.
 
 ## TileLang operators
@@ -210,9 +211,11 @@ BF16 graph, cosine 0.99931780. It still misses 16.67 ms / 60 Hz.
 Assembly, MUSA-C and the vendor libraries are the standing operator sources;
 TileLang adds a fourth, generated. `crates/apxinf-musa/kernels/tilelang/` holds
 the definitions, and `tools/tilelang/gen.py` (driven from `build.rs`) compiles
-them and emits the shape-exact `TILELANG_GEMMS` inventory. `tilelang` is on by
-default for the crate; a missing toolchain with the feature on is a hard error.
-At run time `launch_quantized` consults the table before the assembly tiles;
+them and emits the shape-exact `TILELANG_GEMMS` inventory. TileLang is opt-in:
+`--features tilelang` (or `musa-tilelang` through the model layer) enables it,
+and a missing toolchain with the feature on is a hard error. `tools/tilelang/gen.py`
+is part of the kernel build id, so changing the generator changes the id even
+though the recipes are generated. At run time `launch_quantized` consults the table before the assembly tiles;
 `APXINF_TILELANG=off` empties the route without a rebuild. See
 [TileLang kernels](tilelang-kernels.md).
 
@@ -234,17 +237,17 @@ the model-neutral Python `CalibrationRunner` through
 `ModelRunner._calibrate_preprocessed`; the Rust loader recomputes the checkpoint
 identity.
 
-Measured on commit `8e0fac0`, 145-token preprocessed fixture, two views,
+Measured on commit `7bca333`, 145-token preprocessed fixture, two views,
 `require-graph`, 3 repetitions of warmup 10 / iterations 100:
 
 | Device | Precision | p50 (median of 3) | Accuracy |
 |---|---|---:|---|
-| M1000 `mp_22` | BF16 | 266.7350 ms | cosine 0.99999710 |
-| MTT S5000 `mp_31` | BF16 | 21.8226 ms | cosine 0.99999597 |
-| MTT S5000 `mp_31` | static FP8 | **16.0896 ms** | cosine 0.99994476 |
+| M1000 `mp_22` | BF16 | 269.0079 ms | cosine 0.99999710 |
+| MTT S5000 `mp_31` | BF16 | 21.8372 ms | cosine 0.99999597 |
+| MTT S5000 `mp_31` | static FP8 | **16.0338 ms** | cosine 0.99994476 |
 
-FP8 passes 60 Hz with +0.5771 ms margin; its p50 is 16.0896 ms against
-21.8226 ms BF16 on S5000.
+FP8 passes 60 Hz with +0.6329 ms margin; its p50 is 16.0338 ms against
+21.8372 ms BF16 on S5000.
 The 48-record S5000 tactics database covers the GR00T BF16 shapes that the
 18-record PI0.5 subset did not; those shapes therefore stay on the tuned
 provider instead of falling back to muBLAS.
@@ -342,6 +345,16 @@ does not match is ignored with a printed reason rather than silently used. A
 clean checkout has both files; `TuningPaths::resolve_for_device` resolves
 `configs/tuning` against the process working directory, so run benchmarks from
 the repository root.
+
+The unversioned `<device>-mp<mp>/` directory loaded through the default device
+path is **portable**: the machine-local `library_versions.binaries`
+fingerprints are skipped, while `kernel_build_id`, the MP generation, the
+device name and the `musa`/`mublas_lt` version numbers are still checked. A
+version-qualified `musa<ver>-mublaslt<ver>/` directory and an explicit
+`--tactics`/`from_tactics` path are **strict** and also compare the binary
+fingerprints. Because `kernel_build_id` covers the kernel sources and the
+toolkit's `version.json`, changing either invalidates the database whole; each
+machine regenerates its own file after such a change.
 
 `scripts/bench_pi05_musa.py --autotune` (or `ModelRunner.load(autotune=True)`)
 writes a database; `--tactics DIR` names one explicitly. Autotune in eager mode:
