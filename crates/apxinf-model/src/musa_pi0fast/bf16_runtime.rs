@@ -87,9 +87,14 @@ fn embedding_lookup_generated(
         ));
     }
     let mut output = ctx.allocate_output(Shape::new(vec![tokens, dims[1]]), table.dtype())?;
-    apxinf_musa::kernels::embedding::lookup_bf16_into_trusted(
-        ctx, table, ids, &mut output, tokens,
-    )?;
+    // SAFETY: `slot` holds the previous step's argmax output after the remap
+    // table mapped the column to a FAST token id, and every such id is a row
+    // of `token_embedding`.
+    unsafe {
+        apxinf_musa::kernels::embedding::lookup_bf16_into_trusted(
+            ctx, table, ids, &mut output, tokens,
+        )?;
+    }
     Ok(output)
 }
 
@@ -122,8 +127,10 @@ fn last_row(hidden: &Tensor) -> Result<Tensor> {
 /// to cover the **peak** live set, not everything the traversal ever allocates.
 /// Layer loops are therefore counted once and the decode loop is counted for a
 /// single step. `APXINF_MUSA_WORKSPACE_POOL=0` selects the monotonic bump
-/// allocator, whose `used()` really is the sum of every intermediate; the
-/// second figure is that bound, and `with_arena` picks by the active allocator.
+/// allocator, whose `used()` really is the sum of every intermediate: the
+/// second figure expands the vision/language loops by their depth and the
+/// decode loop by `max_action_tokens` steps, and `with_arena` picks by the
+/// active allocator.
 pub(super) fn arena_bytes(config: &Pi0FastConfig, token_count: usize) -> (usize, usize) {
     const BF16: usize = 2;
     const F32: usize = 4;
@@ -154,14 +161,23 @@ pub(super) fn arena_bytes(config: &Pi0FastConfig, token_count: usize) -> (usize,
     let language_input = byte_block(token_count * lw * BF16) + byte_block(prefix * lw * BF16);
     let cache = byte_block(2 * config.language.depth * cache_rows * kv_cols * BF16);
     // One decode step: a layer's buffers, the step hidden, and its logits row.
-    let decode_step = byte_block(7 * lw * BF16)
-        + byte_block(3 * lmlp * BF16)
-        + byte_block(config.action_head_width() * BF16);
+    let decode_layer = byte_block(7 * lw * BF16) + byte_block(3 * lmlp * BF16);
+    let decode_step = decode_layer + byte_block(config.action_head_width() * BF16);
 
     let prefix_peak = embed + vision_layer + vision_tail + language_input + language_layer + cache;
     let decode_peak = cache + decode_step;
     let peak = prefix_peak.max(decode_peak);
-    let sum = prefix_peak + decode_step * config.max_action_tokens;
+    // Bump allocation keeps every extent live, so the layers of each loop add
+    // up instead of being reused.
+    let prefix_sum = embed
+        + vision_layer * config.vision_depth
+        + vision_tail
+        + language_input
+        + language_layer * config.language.depth
+        + cache;
+    let decode_sum =
+        decode_layer * config.language.depth + byte_block(config.action_head_width() * BF16);
+    let sum = prefix_sum + decode_sum * config.max_action_tokens;
     // A quarter margin absorbs the rounding the block sums above approximate.
     (peak + peak / 4, sum + sum / 4)
 }

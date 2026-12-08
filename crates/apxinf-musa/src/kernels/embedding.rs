@@ -88,7 +88,13 @@ pub fn lookup_bf16_into(
 /// the table's rows -- straight back in. Re-reading those ids to host-check them
 /// would put a device-to-host round trip inside every generated token, which
 /// dominates an m=1 step, so this entry point skips the check.
-pub fn lookup_bf16_into_trusted(
+///
+/// # Safety
+///
+/// Every id in the first `tokens` entries of `ids` must be `< table.rows`. The
+/// kernel indexes `table[ids[token] * width + col]` without a bounds check, so
+/// an out-of-range id is an out-of-bounds device read.
+pub unsafe fn lookup_bf16_into_trusted(
     ctx: &MusaContext,
     table: &Tensor,
     ids: &MusaBuffer,
