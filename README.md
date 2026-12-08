@@ -12,10 +12,18 @@ with an evolving agentic workflow that radically simplifies custom model develop
 - embodied AI is highest priority, VLA/WAM models on Jetson/DriveOS Thor/Orin
 - Agentically optimized CUDA Kernels
 
+This repository carries the Moore Threads MUSA backend (`apxinf-musa`) next to
+the CUDA, HIP and MLX backends: MUSA-native PI0.5, GR00T N1.7 and experimental
+Qwen3-VL runners, with BF16, INT8 and static FP8 inference on MTT M1000
+(`mp_22`) and MTT S5000 (`mp_31`). See the
+[MUSA backend guide](doc/musa-backend.md) for the build contract, generation
+selection and measurement boundaries.
+
 The first version of ApxInf ships with highly optimized PI-0.5 VLA model on Jetson Thor &
 Orin devices, and supports BF16, FP8 and INT8 precisions.
 
 ## What's NEW!
+- [2026/11] 🔥 ApxInf supports Moore Threads MUSA as Backend.
 - [2026/10] 🔥 ApxInf supports Decision 3.0 mini and Qwen3.8-27B with image inference.
 - [2026/10] 🔥 ApxInf supoorts SmolVLA, deployable on Jetson Xavier / Thor / Orin / RTX 4090.
 - [2026/09] 🔥 ApxInf supports PI0-FAST, GR00T-N1.7, Qwen-Drive, Qwen3.8-27B.
@@ -46,7 +54,7 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
       <td>
         <ul style="margin-left: 0; padding-left: 16px;">
           <li>Qwen3.8-27B ✅</li>
-          <li>Qwen3-VL ✅</li>
+          <li>Qwen3-VL (experimental, module-only) ⚠️</li>
         </ul>
       </td>
       <td>
@@ -58,11 +66,11 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
         <ul style="margin-left: 0; padding-left: 16px;">
           <li>NVIDIA CUDA ✅
           </li>
-          <li>AMD ROCm
+          <li>Moore Threads MUSA ✅
+          </li>
+          <li>AMD HIP/ROCm
           </li>
           <li>Apple Metal
-          </li>
-          <li>Moore Threads MUSA
           </li>
         </ul>
       </td>
@@ -70,9 +78,22 @@ Orin devices, and supports BF16, FP8 and INT8 precisions.
   </tbody>
 </table>
 
+### Moore Threads MUSA support
+
+| Model | MTT M1000 (`mp_22`) | MTT S5000 (`mp_31`) |
+|---|---|---|
+| PI0.5 | BF16, INT8 W8A8 | BF16, static FP8 |
+| GR00T N1.7 | BF16 | BF16, static FP8 |
+| Qwen3-VL 2B | BF16 (experimental, module-only) | BF16 (experimental, module-only) |
+
 ## Quick start
 
 Make sure you have ApxInf built and installed, see [Build ApxInf](#build-apxinf) for instructions.
+
+A device is `musa` or `musa:<index>` wherever a device string is taken (`cuda:N`
+and `metal:N` select the other backends). Use one card per process; the MUSA
+execution context belongs to the thread that created it. MUSA builds are
+described under [Build ApxInf](#build-apxinf).
 
 ### Native Apple Silicon text inference
 
@@ -98,6 +119,15 @@ cargo build --release --features mlx
 See the [MLX architecture and supported profiles](doc/mlx-backend.md) and
 [native SDK setup](crates/apxinf-mlx/README.md) for build requirements,
 MiniCPM/DSpark commands and supported options.
+
+### Serve an LLM/VLM over HTTP
+
+Build with `--features server,cuda` and run `apxinf serve --model /path/to/checkpoint
+--device cuda:0` to expose OpenAI Chat Completions and Anthropic Messages APIs.
+The optional server supports streaming, Qwen3 XML tool calls, and inline PNG/JPEG
+input for native vision-capable models through a bounded, serial worker.
+See [LLM/VLM HTTP serving](crates/apxinf-serving/README.md) for CPU/Metal builds,
+processor setup, request examples and supported protocol limits.
 
 ### Run a d3-mini text decision
 
@@ -171,6 +201,60 @@ and that model's tokenizer/normalizer assets); none ships with this package.
 Resize, tokenization, normalization, and the flow sampler all run inside `infer`
 — pass raw frames.
 
+On MUSA, pass the device explicitly and, for static FP8, the calibration:
+
+```python
+policy = AutoPolicy.from_pretrained(
+    "<path-to-model>",
+    model_variant="fp8_static",   # bf16 | int8_dynamic | fp8_static
+    device="musa:0",
+    calibration="<path-to-calibration.json>",
+)
+```
+
+For INT8 W8A8, set the equalization table before loading:
+
+```bash
+export APXINF_INT8_EQUALIZATION=configs/pi05_int8_equalization_q50_g60_d60.json
+```
+
+### Run X-VLA
+
+X-VLA checkpoints dispatch through the same `AutoPolicy` entry point
+(`config.json` declares `model_type: "xvla"`).
+
+```python
+import numpy as np
+from apxinf import AutoPolicy
+
+policy = AutoPolicy.from_pretrained("<path-to-X-VLA-Libero>")
+
+observation = {
+    "image0": np.zeros((224, 224, 3), np.uint8),      # base camera, RGB
+    "image1": np.zeros((224, 224, 3), np.uint8),      # wrist camera, RGB
+    "proprio": np.zeros(20, np.float32),              # optional, zero-padded
+    "language_instruction": "put both moka pots on the stove",
+}
+
+result = policy.infer(observation)
+result["actions"]   # (30, 20) float32 ee6d chunk, raw model output
+policy.close()
+```
+
+The checkpoint directory needs `model.safetensors`, `config.json`, `tokenizer.json`
+(BART) and `preprocessor_config.json` (CLIPImageProcessor, bicubic 224); none ships
+with this package. Pass raw `uint8` RGB frames: the policy resizes them to 224 with
+PIL bicubic, and the runtime normalizes and patchifies on device.
+
+- `image_keys` defaults to `("image0", "image1")`; one to three views are accepted.
+  Views that are not supplied are zero-padded by the model.
+- `proprio` is the end-effector state (20 values for LIBERO); shorter vectors are
+  zero-padded.
+- `domain_id` defaults to `3` (LIBERO); set it for another embodiment.
+- The first call captures the vision tower, the language encoder and the 10-step
+  flow loop into CUDA graphs; later calls replay them. If capture is unavailable
+  the runtime reports the reason and runs eagerly.
+
 ### Serve it with OpenPI compatible websocket server
 
 ```bash
@@ -188,6 +272,12 @@ from openpi_client import websocket_client_policy
 client = websocket_client_policy.WebsocketClientPolicy("127.0.0.1", 8000)
 actions = client.infer(observation)["actions"]
 ```
+
+On MUSA the server is serial (one request at a time) because the engine handle
+is thread-bound; run one server per card. A request that carries a fixed
+`"noise"` latent is reproducible within that server. See
+[MUSA serving](doc/musa-backend.md#serving-on-musa) for the load-bearing flags
+on OpenPI exports.
 
 ## Performance
 
@@ -242,6 +332,12 @@ Two views, 224x224 NHWC `uint8`, batch 1.
 | Jetson AGX Orin | BF16 | 117.3 ms | 25.34 ms |
 | RTX 4090 | BF16 | 20.9 ms | 5.24 ms |
 
+[Benchmark and task evaluation commands](doc/pi0-fast-benchmark.md).
+For a benchmark without recorded inputs, use `--layer l1 --mode fixed` with the
+survey-derived 12/16/20/28/32/40-token grid described there. It measures controlled
+decode lengths; the historical table above uses the natural-stop measurement
+and has not been replaced by results from this new mode.
+
 ### GR00T N1.7
 
 One or two views, batch 1. Best recorded P50.
@@ -254,6 +350,30 @@ One or two views, batch 1. Best recorded P50.
 | Jetson AGX Orin | W8A8 | 56.711 ms | 64.924 ms |
 
 [Details](doc/gr00t-n1.7.md).
+
+### Moore Threads MUSA
+
+Measured p50 on commit `7bca333`; PI0.5 is L0 model latency and GR00T is
+model-core latency, both with two camera views:
+
+| Model | Device | Precision | p50 |
+|---|---|---|---:|
+| PI0.5 | M1000 (`mp_22`) | BF16, graph | 456.41 ms |
+| PI0.5 | M1000 (`mp_22`) | INT8 W8A8, graph+tactics | **306.13 ms** |
+| PI0.5 | MTT S5000 (`mp_31`) | BF16, graph | 35.05 ms |
+| PI0.5 | MTT S5000 (`mp_31`) | static FP8, graph | **21.88 ms** |
+| GR00T N1.7 | M1000 (`mp_22`) | BF16, graph | 269.0079 ms |
+| GR00T N1.7 | MTT S5000 (`mp_31`) | BF16, graph | 21.8372 ms |
+| GR00T N1.7 | MTT S5000 (`mp_31`) | static FP8, graph | **16.0338 ms** |
+
+Conditions: PI0.5 warmup 5 / samples 20 (2026-12-05), GR00T warmup 10 /
+iterations 100, 3 repetitions (M1000 and S5000 2026-12-05). PI0.5 uses 10
+PaliGemma tokens, 10 flow steps and action horizon 10; GR00T uses the 145-token
+preprocessed fixture. Accuracy cosine: PI0.5 INT8
+0.99936157 / FP8 0.99931780; GR00T FP8 0.99994476 (gate 0.999). PI0.5 remains
+above 16.67 ms on both devices. M1000 data: MTT E300 64 GB module with
+compute-only high-performance mode enabled. Full matrix, tactics provenance and
+measurement commands: [MUSA backend](doc/musa-backend.md#performance).
 
 ### Qwen3.8-27B-NVFP4
 
@@ -294,6 +414,22 @@ Two views, 512x512 NHWC `uint8`, batch 1.
 | Jetson AGX Orin | BF16 | 67.4 ms | 14.8 Hz |
 | Jetson Xavier NX | FP16 | 312.38 ms | 3.2 Hz |
 | RTX 4090 | BF16 | 13.47 ms | 74.2 Hz |
+
+
+### X-VLA
+
+Two views, 224x224 NHWC `uint8`, batch 1, `X-VLA-Libero` checkpoint. Latency is
+steady-state CUDA-graph replay P50 over 30 samples after 10 warm-ups (3 runs);
+the cold first inference, including eager warm-up and graph capture, is 482 ms.
+The Python surface always selects `PreferGraph`. Reproduce with
+`scripts/bench_xvla.py`; parity method and limits in [doc/xvla.md](doc/xvla.md).
+
+These numbers were measured before the port moved from the removed legacy CUDA
+runtime to `apxinf-cuda-new`; they are pending re-measurement.
+
+| Hardware | Precision | Latency | Throughput |
+|---|---|---:|---:|
+| RTX 4090 | BF16 | 39.95 ms | 25.0 Hz |
 
 
 ## Port a new model with an agent
@@ -343,8 +479,10 @@ pip install -e "python/apxinf[serving]"
 Activate a venv or conda env before installing. The `serving` extra adds msgpack/websockets.
 
 `--features cuda` is a Cargo feature, not a CUDA installation: it compiles the
-CUDA backend into the binding, and it is required — the PI0.5 runtime is only
-registered on CUDA devices, as is WallOSS.
+CUDA backend into the binding for GPU inference. WallOSS requires CUDA.
+PI0.5 also supports an eager [FP32 CPU reference](doc/pi05-cpu-reference.md):
+build with `openblas` on Linux or macOS, then select `device="cpu"`
+and `model_variant="fp32_reference"`.
 
 The build queries the visible GPU for its compute capability and compiles the
 kernels for exactly that architecture, so build on the machine you deploy to;
@@ -363,6 +501,47 @@ toolchain. If `nvcc --version` or `cargo --version` fails, set them up first:
 
 - [NVIDIA build environment](#nvidia-build-environment)
 - [Rust toolchain](#rust-toolchain)
+
+### Moore Threads MUSA build
+
+Prerequisites: a Linux x86_64 host, a MUSA driver and toolkit, and a Rust
+toolchain. `MUSA_PATH` selects the toolkit; without it `apxinf-musa` builds an
+inert no-device configuration and reports `MUSA_AVAILABLE = false`. The build
+targets one generation: set `APXINF_MUSA_ARCH=mp_22` for M1000 or `mp_31` for
+S5000; an unknown explicit value is refused rather than guessed.
+
+```bash
+export MUSA_PATH=<path-to-musa-toolkit>
+export APXINF_MUSA_ARCH=mp_22          # or mp_31
+cargo build --release --features musa  # CLI / Rust examples
+```
+
+Build and install the Python wheel:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install maturin
+CARGO_TARGET_DIR=target/wheel maturin build --release --features musa \
+  --auditwheel skip -m crates/apxinf-py/Cargo.toml
+pip install --force-reinstall --no-deps target/wheel/wheels/apxinf_py-*.whl
+pip install -e "python/apxinf[serving]"
+```
+
+Feature variants:
+
+- `musa-mttx` links the MTTX range markers for profiling; see
+  [MUSA profiling with MTTX](doc/pi05-mttx.md).
+- `musa-tilelang` generates the TileLang operators and requires the TileLang
+  toolchain; a missing toolchain with the feature on is a hard error.
+
+Confirm the build reaches the card without loading weights:
+
+```bash
+cargo run -p apxinf-musa --example device_report 0
+```
+
+The [MUSA backend guide](doc/musa-backend.md) lists the supported model
+variants, the INT8/FP8 routes, capture, tactics and launch examples.
 
 
 ## Using ApxInf from Python
@@ -516,6 +695,9 @@ format, native LIBERO sampling, and output options.
 
 ## LIBERO evaluation
 
+Linux: [Get the checkpoint](#get-the-checkpoint), [Run](#run), and [Options](#options) below.
+Native Windows: [Native Windows](#native-windows); details in [Windows + CUDA, LIBERO closed loop](doc/windows-cuda.md#libero-closed-loop).
+
 ### Get the checkpoint
 
 The published accuracy is `pi05_libero_base`, π0.5 fine-tuned on LIBERO — an
@@ -532,6 +714,10 @@ The `lerobot/pi05_libero_base` checkpoint lost its normalization statistics
 during repository updates. To reproduce the officially reported performance,
 download OpenPI's LIBERO `norm_stats.json` separately as shown above and pass it
 explicitly with `--norm-stats`.
+
+On MUSA, evaluate in process with `--device musa:0`; FP8 evaluation uses
+`--precision fp8_static --calibration <profile>`. No MUSA LIBERO success-rate
+result is published here.
 
 ### Run
 
@@ -584,6 +770,16 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
 - Runs are resumable: completed task/trial rows in the JSONL ledger are skipped,
   and the summary reports success rate alongside per-segment latency.
 
+### Native Windows
+
+On native Windows the closed loop is:
+
+1. `scripts\build-win.ps1 -Wheel -Libero` — build `apxinf_py` and install the pinned simulator
+2. Download the checkpoint and `norm_stats.json` (same files as **Get the checkpoint**)
+3. `scripts\run-libero-win.ps1 -ModelDir <path-to-model>` — wraps `eval_libero.py --backend in-process` with `MUJOCO_GL=glfw`
+
+Full prerequisites, flags, and troubleshooting: [Windows + CUDA, LIBERO closed loop](doc/windows-cuda.md#libero-closed-loop).
+
 
 ## π0-FAST
 
@@ -596,9 +792,7 @@ entry point — the raw tokens — and L2 turns them into actions:
 from apxinf import AutoPolicy
 
 policy = AutoPolicy.from_pretrained(
-    "<path-to-model>",
-    precision="bf16",
-    state_key="observation/state",
+    "<path-to-model>", model_variant="bf16", state_key="observation/state",
 )
 
 # L1: raw FAST action tokens, uint32 [max_action_tokens]
@@ -660,17 +854,74 @@ python scripts/bench_pi05.py --model-dir <path-to-model> --model-variant bf16 --
   select the synthetic workload.
 - `--calibration` is FP8-only and synthetic-only; a checkpoint reads
   `calibration.json` from its own directory.
-- `--action-horizon` also applies to a checkpoint — the horizon is a sequence
+- `--action-horizon` also applies to a PI0.5 checkpoint — the horizon is a sequence
   length, not a weight dimension — which is what makes a real checkpoint
   comparable to a synthetic run.
 - `--warmup` / `--samples` set the sampling protocol (default 10 and 30);
   `--out` writes the report as JSON.
 
-Any registered model type works: `AutoPolicy` dispatches on the checkpoint's
-`config.json`, so the same command benchmarks the next model without a flag
-change.
+The command above supports PI0.5 and WallOSS through `AutoPolicy` checkpoint
+selection. `l1` measures `ModelRunner.infer_rgb`; `l2` measures `policy.infer`,
+including preprocessing and postprocessing. These are benchmark labels, not
+separate inference APIs. Both policies expose `prepare_rgb_inputs` so the
+benchmark uses their normal preprocessing, including WallOSS grids and masks.
+The legacy `l0` patch diagnostic remains PI0.5-only.
+
+Use `--model-variant bf16` for either model, or `--model-variant fp8_dynamic`
+for WallOSS dynamic FP8. All built-in policy loaders use `model_variant`;
+unsupported variants fail explicitly. Its specialized shape/stage benchmark is
+`scripts/bench_walloss.py --model-dir <path> --model-variant bf16`.
+Other families' maintained benchmark commands are linked in their model docs;
+registration alone does not guarantee compatibility with this script's
+synthetic observation or measurement layers.
 
 For one-step evaluation, please refer to `doc/run_warmstart_with_onestep.md`
+
+### Moore Threads MUSA
+
+Run MUSA benchmarks from the repository root so `configs/tuning` resolves. Use
+`--execution require-graph` for the published numbers and do not run two
+measurements on the same card concurrently.
+
+PI0.5, M1000, INT8 W8A8 (best):
+
+```bash
+APXINF_INT8_EQUALIZATION=configs/pi05_int8_equalization_q50_g60_d60.json \
+python scripts/bench_pi05_musa.py --layer l0,l1 \
+  --checkpoint <checkpoint> --device musa:0 --model-variant int8_dynamic \
+  --execution require-graph --tactics configs/tuning/musa/m1000-mp22 \
+  --warmup 5 --samples 20 --reference <gold-bundle> \
+  --out <out>/pi05-m1000-int8.json
+```
+
+PI0.5, MTT S5000, static FP8 (best):
+
+```bash
+python scripts/bench_pi05_musa.py --layer l0,l1 \
+  --checkpoint <checkpoint> --device musa:0 --model-variant fp8_static \
+  --calibration <calibration.json> --execution require-graph \
+  --warmup 5 --samples 20 --reference <gold-bundle> \
+  --out <out>/pi05-s5000-fp8.json
+```
+
+GR00T N1.7, MTT S5000, static FP8 (best; repeat three times and take the median):
+
+```bash
+APXINF_MUSA_ARCH=mp_31 cargo build --release -p apxinf-model --features musa \
+  --example gr00t_bench_musa
+
+python scripts/gr00t/bench_apxinf_musa_rust.py --precision fp8 \
+  --binary target/release/examples/gr00t_bench_musa --device 0 \
+  --checkpoint <checkpoint> --backbone <backbone> --fixture <fixture> \
+  --calibration <profile> --execution require-graph \
+  --warmup 10 --iterations 100 --reference <debug.npz> \
+  --output <out>/gr00t-s5000-fp8-r1.json
+```
+
+For M1000 use `APXINF_MUSA_ARCH=mp_22` and `--precision bf16`. The shared
+database at `configs/tuning/musa/` is loaded by default; pass `--tactics` only
+to name a different directory. The scripts write JSON reports; generated
+results are not part of this repository.
 
 
 ## NVIDIA build environment
@@ -703,7 +954,28 @@ rustup default stable
 
 Built with Rust 1.95 and 1.96; no minimum supported version is declared.
 
+## Documentation
+
+MUSA-specific authorities:
+
+- [MUSA backend](doc/musa-backend.md) — build, generations, BF16/INT8/FP8 routes, capture, tactics and performance.
+- [GR00T N1.7](doc/gr00t-n1.7.md) — model scope, MUSA runner, FP8 calibration and benchmark.
+- [PI0.5 FP8 calibration](doc/pi05-fp8-calibration.md) — calibration JSON, observation sampling and loading.
+- [TileLang kernels](doc/tilelang-kernels.md) — definitions, generation, inventory and dispatch.
+- [MUSA profiling with MTTX](doc/pi05-mttx.md) — markers, `msys` capture and known reading defects.
+- [apxinf-musa status](crates/apxinf-musa/README.md) — backend status summary.
+- [Tuning databases](configs/tuning/README.md) — layout, binding and autotune.
+
 ## Acknowledgement
+
+> [!TIP]
+> <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/MTLOGO-PNG/horizontal-color1.png" alt="Moore Threads logo" width="128px" />
+>
+> We sincerely thank **Moore Threads** for providing the hardware platform, software ecosystem, and engineering support for adapting APXInf to the MTT E300. This effort focuses on the deployment and inference of the PI 0.5 model, further extending APXInf’s capabilities across diverse computing platforms and contributing valuable practical experience to the efficient on-device deployment of embodied AI models. We look forward to deeper collaboration with Moore Threads across cloud, edge, and on-device computing, jointly exploring new possibilities for efficient on-device AI deployment and applications at scale.
+>
+> <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/vendor/drobotics/logo.png" alt="D-Robotics logo" width="128px" />
+>
+> We sincerely thank **D-Robotics** for its support and collaboration during the adaptation of APXInf-robo to the RDK S600. We look forward to jointly exploring further opportunities for efficient on-device AI deployment and applications at scale.
 
 The development of APXInf has been inspired by, and benefits from, the ideas and tooling of the broader open-source community.
 In particular, we would like to thank the teams and contributors behind
@@ -720,7 +992,8 @@ please open an issue or a pull request so we can properly credit you.
 
 ## License
 
-Apache 2.0. Vendored third-party components retain their own licenses.
+Apache 2.0. Vendored third-party components retain their own licenses; see
+`LICENSE` and `NOTICE`.
 
 
 ## Community
@@ -730,4 +1003,5 @@ Scan the QR Code to join our Wechat Group
 
 <div align="left">
   <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/wechat.jpg" alt="wechat-group" width="256"/>
+  <img src="https://media.githubusercontent.com/media/apxinf/apxinf.brand/refs/heads/main/qrcode.xhs.jpg" alt="xhs-account" width="256"/>
 </div>

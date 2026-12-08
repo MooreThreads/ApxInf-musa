@@ -153,7 +153,11 @@ const KERNEL_INPUT_TREES: &[KernelTree] = &[
     },
 ];
 
-const KERNEL_INPUT_FILES: &[&str] = &["src/ffi/custom.rs", "src/ffi/mutlass_fa.rs"];
+const KERNEL_INPUT_FILES: &[&str] = &[
+    "src/ffi/custom.rs",
+    "src/ffi/mutlass_fa.rs",
+    "tools/tilelang/gen.py",
+];
 
 /// Inputs that must trigger a rebuild but must not enter the build id.
 ///
@@ -284,7 +288,7 @@ fn hash_bytes(hash: &mut u128, bytes: &[u8]) {
 /// nothing else.
 const NON_CODE_EXTENSIONS: &[&str] = &[
     "md", "rst", "txt", "json", "toml", "ini", "cfg", "yaml", "yml", "csv", "log", "patch",
-    "diff", "py", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf", "gitignore",
+    "diff", "sh", "bash", "png", "jpg", "jpeg", "svg", "pdf", "gitignore",
 ];
 
 /// Whether a file can reach code generation, and so whether its bytes belong in
@@ -601,6 +605,7 @@ fn main() {
 
     for directory in &library_directories {
         println!("cargo:rustc-link-search=native={}", directory.display());
+        println!("cargo:rustc-link-arg=-Wl,-rpath-link={}", directory.display());
     }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());

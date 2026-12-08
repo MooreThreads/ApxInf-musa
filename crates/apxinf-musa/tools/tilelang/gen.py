@@ -70,15 +70,11 @@ def load_module(py: Path):
     return mod
 
 
-def tilelang_root() -> Path:
-    import tilelang
-    return Path(tilelang.__file__).resolve().parent.parent
-
-
 def rename_symbols(source: str, entry: str) -> str:
-    """把固定入口符号改成 kTl<N> 唯一入口（Task 1 实验证实的四个替换）。"""
+    """把固定入口符号改成 kTl<N> 唯一入口。"""
     source = re.sub(r"\bcall\b", entry, source)
     source = re.sub(r"\binit\b", f"{entry}_init", source)
+    source = re.sub(r"\binit_table\b", f"{entry}_init_table", source)
     source = re.sub(r"\bget_last_error\b", f"{entry}_last_error", source)
     source = re.sub(r"\bkernel_kernel\b", f"{entry}_kernel", source)
     return source
@@ -86,13 +82,15 @@ def rename_symbols(source: str, entry: str) -> str:
 
 def compile_object(mu_file: Path, out_o: Path, flags: list,
                     mcc: Path, arch: str, arch_num: str) -> None:
-    tl = tilelang_root()
+    from tilelang.env import TILELANG_TEMPLATE_PATH
+
+    templates = Path(TILELANG_TEMPLATE_PATH).resolve()
     cmd = [
         str(mcc), str(mu_file), "-std=c++17", "-c", "-fPIC",
         f"--offload-arch={arch}", f"-D__MUSA_ARCH_LIST__={arch_num}",
         "-mllvm", "-mtgpu-alloc-shared-memory-from-zero=1",
-        f"-I{tl / 'src'}",
-        f"-I{tl / '3rdparty' / 'mutlass' / 'include'}",
+        f"-I{templates}",
+        f"-I{templates.parent / '3rdparty' / 'mutlass' / 'include'}",
         *flags,
         "-o", str(out_o),
     ]

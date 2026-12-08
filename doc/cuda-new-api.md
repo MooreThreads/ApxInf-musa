@@ -34,7 +34,8 @@ Contents:
 ```rust
 use apxinf_cuda_new::{
     // §2 infrastructure
-    CudaContext, CudaStream, CudaBuffer, CudaDeviceAddress, HostMappedBuffer,
+    CudaContext, CudaStream, CudaEvent, CudaBuffer, CudaDeviceAddress, HostMappedBuffer,
+    PinnedRegion,
     // §5 sessions and graphs
     ExecutionSession, GraphWorkspace, PreparedPhase, CapturedGraph, capture,
     // §6 build-time constants: tell dependents whether an optional kernel was
@@ -96,6 +97,38 @@ buf.view(byte_offset, len) -> Result<Self, String>        // zero-copy slice
 CudaBuffer::from_tensor(&Tensor) -> Result<Self, String>  // borrows the Tensor's storage
 buf.as_tensor(shape, dtype) -> Result<Tensor, String>
 ```
+
+### 2.3a Copy streams, events and streamed weights
+
+For models whose weights do not fit beside the rest of the pipeline and must pass through the
+device once per request. Three pieces, all outside any graph:
+
+```rust
+CudaStream::new_on(device) -> Result<Self, String>          // a second, non-blocking stream
+stream.record(&event) / stream.wait_for(&event)             // order work between two streams
+CudaEvent::new(device) -> Result<Self, String>              // timing disabled
+
+PinnedRegion::register(owner: Arc<dyn AsRef<[u8]> + Send + Sync>, device) -> Result<Self, String>
+PinnedRegion::unregistered(owner, device) -> Self           // pageable fallback, same API
+buf.copy_from_region_async(dst_offset, &region, src_offset, len, &stream)   // enqueue, no wait
+
+ops::OutputMajorSlot::new(ctx, n, k) -> Result<Self>       // reusable W8A8 weight address
+slot.weight / slot.layout                                   // logical [K, N] tensor + shared layout state
+slot.fill(&region, offset, &stream)                         // checkpoint [N, K] bytes into the slot
+```
+
+`PinnedRegion::register` page-locks the owner's bytes (`cudaHostRegister`, read-only), so a copy from
+a file map is a DMA from the page cache with no staging copy; dropping the region waits for the
+device and unregisters. Registration pins host memory and may be refused by the driver or the
+container limit: callers fall back to `unregistered`, which is correct but about 3x slower. The
+owner must not change while registered (a read-only file map satisfies this).
+
+An `OutputMajorSlot` is filled in place for the next weight of the same shape. Executions bind the
+slot's address, so a prepared GEMM or a captured graph reads whatever the slot holds when it runs;
+order a fill before its readers with an event and do not refill until the readers have completed.
+On a device with no output-major candidate for this K/N the slot is canonical `[K, N]` and each
+fill transposes on the host first (`is_direct()` reports which). A copy stream that runs one weight
+ahead of the compute stream, with two slot sets used alternately, overlaps transfer and compute.
 
 ### 2.4 `HostMappedBuffer` — fixed-address host-mapped memory
 
@@ -273,6 +306,7 @@ The preserved `_seq` and `_interleaved` native launch details are not public L3 
 ### 4.2 RoPE and attention companions
 
 ```rust
+ops::rope::apply_precomputed(ctx, input, table, output)    // BF16 half-split, FP32 cosine/sine table
 partial_rope(ctx, data, positions, rotary_width, theta)    // partial rotary embedding, in place
 decode_rotation(ctx, DecodeRotationArgs { ... })           // one-token 1-D/multimodal rotation
 decode_rope(ctx, DecodeRopeArgs::new(...))                 // rotate Q/K and append head-major K/V
@@ -284,6 +318,11 @@ split_grouped_qkv(ctx, GroupedQkvRopeArgs { ... })         // group-major Q/G/K/
 split_query_and_gate(ctx, fused, query, gate)              // q_proj output split
 apply_output_gate(ctx, OutputGateArgs { ... })             // sigmoid output gate, source/numerics in the contract
 ```
+
+Precomputed BF16 half-split rotation uses compile-time indexing for H=16,
+D=128 and the generic runtime-index path for other supported geometries. Both
+preserve staged FP32 products/sums, BF16 rounding and exact in-place behavior;
+this dispatch adds no workspace or model-visible contract.
 
 Decode callers bind caller-owned Tensor views. The raw fixed-workspace
 launchers are private to the RoPE family. `DecodeRopeArgs` preserves the
@@ -340,7 +379,7 @@ gemv(ctx, GemvArgs {                                       // M=1 projection
 })
 ```
 
-The common norm family ABI uses Spec version 6. `operation`, `statistic`,
+The common norm family ABI uses Spec version 10. `operation`, `statistic`,
 `affine`, `gate`, `quantization`, and `numerics` are independent fields; dtype
 is inferred from the Tensor bindings. Weight-offset RMSNorm is selected with
 `NormArgs::with_weight_offset()`. `NormNumerics::StableDecode` and
@@ -350,6 +389,22 @@ unit-offset residual gating, and strided GDN gating likewise remain behind the
 formal semantic entries; their exact kernels are private candidates/launchers,
 not additional public functions. Input/output aliasing selects the preserved
 head candidate without creating another public function.
+
+Channel L2 normalization internally uses one warp per row for BF16 widths
+96/192/384 when at least 1024 rows are present. It preserves the 256-thread
+reduction tree and staged BF16 sqrt/clamp/divide/scale/weight arithmetic. Smaller
+row counts and other widths keep the generic path; this does not change the
+`ChannelL2NormArgs` / unified norm contract. The additive `channel_l2_norm_silu`
+semantic accepts those same arguments and applies SiLU after rounding the
+weighted normalization result to BF16. Its Norm operation is distinct from
+plain normalization; both support exact input/output aliasing.
+
+Plain weighted RMSNorm internally uses one warp per row for 128-column
+FP16/BF16 inputs, with eight rows per block. Its reduction retains the four
+32-element partial sums and the previous 256-thread combination order; exact
+input/output aliasing is supported. Other widths and stable/fused/quantized
+numerical contracts keep their existing dispatch. This is an implementation
+choice behind `NormArgs`, not a new model-facing API.
 
 `elementwise::add`, `elementwise::mul`, and `elementwise::scale` infer dtype
 from their Tensor bindings. They do not allocate output storage; models and
@@ -382,10 +437,30 @@ embedding_gather(ctx, table, ids, output)                  // embedding row gath
 argmax(ctx, ArgmaxArgs::new(logits, index))                // index is a 1-element I32
 argmax(ctx, ArgmaxArgs::new(logits, index).with_remap(remap))
                                                             // optional I32 token-id remap
+softmax(ctx, input)                                        // [rows, cols] -> [rows, cols]
 ```
 
 The logits dtype is inferred from the tensor. Unsupported dtypes are rejected by
 the sampling family instead of selecting a dtype-named L3 entry point.
+
+`softmax` is an unmasked row normalization for BF16 or F32 score matrices: it
+reaches the preserved decode softmax with a single head and a full-width offset, so
+no causal window is applied. The kernel recomputes each row's maximum and sum per
+thread, which suits the narrow score matrices channel attention produces.
+
+### 4.5a `ops::conv`
+
+```rust
+im2col(ctx, Im2colArgs { input, out, height, width, kernel, stride, padding })
+depthwise_conv2d(ctx, DepthwiseConv2dArgs { input, weight, bias, out, height, width, kernel })
+```
+
+Both read and write token-major `[height * width, channels]` BF16 matrices.
+`im2col` unfolds every kernel tap into `[out_h * out_w, channels * kh * kw]` in the
+order `(c * kh + ky) * kw + kx`, with out-of-image taps read as zero; `out_h` and
+`out_w` are derived from the arguments rather than supplied. `depthwise_conv2d` has
+unit stride and `(kernel - 1) / 2` padding, weight `[channels, kh * kw]` and an
+optional bias `[channels]`. Accumulation is FP32 in both.
 
 ### 4.6 `ops::` block quantization (`quantization/block.rs`)
 
@@ -526,3 +601,17 @@ ops::kv_cache_attention(&ctx, args)?;
 // (before each replay)
 meta.update(position + 1, position)?;
 ```
+
+Aligned BF16 `embedding_gather` copies eight adjacent elements per thread when
+row width is divisible by eight and the vector count fits uint32. Other widths,
+BF16-aligned but not 16-byte-aligned views, and larger counts retain the scalar
+path. Invalid IDs retain the existing clamp-to-row-zero behavior. The public
+shape, allocation and Graph contracts are unchanged.
+
+Grouped staged BF16 `fused_add_norm` accepts `ResidualGate::GroupedStyle`
+and `Affine::GroupedAdaptive` together with `NormKind::Layer`. The gate and
+normalization styles share group geometry but are separate mutable tensors.
+Hidden and normalized outputs must be disjoint; each may exactly alias an
+activation input. The backend preserves the two-stage BF16 gate/residual
+rounding and grouped normalization semantics, with an aligned 2048-column
+vectorized path and a general two-kernel fallback.

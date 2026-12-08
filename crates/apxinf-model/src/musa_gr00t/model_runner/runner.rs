@@ -463,6 +463,13 @@ impl<E: Gr00tPrecisionExecution> PreparedInference for Gr00tPreparedInference<E>
     }
 }
 
+fn model_variant_name<E: Gr00tPrecisionExecution>() -> &'static str {
+    match E::NAME {
+        "fp8" => "fp8_static",
+        _ => E::NAME,
+    }
+}
+
 impl<E: Gr00tPrecisionExecution> VlaRuntime for Gr00tModelRunner<E> {
     fn contract(&self) -> VlaContract {
         let engine = self.engine.borrow();
@@ -478,6 +485,10 @@ impl<E: Gr00tPrecisionExecution> VlaRuntime for Gr00tModelRunner<E> {
             patch_size: engine.patch_size(),
             accepts_rgb_u8: false,
         }
+    }
+
+    fn model_variant(&self) -> Option<&'static str> {
+        Some(model_variant_name::<E>())
     }
 
     fn infer(&self, request: &VlaRequest<'_>) -> Result<Action> {
@@ -700,6 +711,17 @@ mod lifecycle_tests {
         assert!(Gr00tPreparedStrategy::RuntimeManaged
             .take_workspace()
             .is_none());
+    }
+
+    #[test]
+    fn model_variant_names_follow_the_precision() {
+        use crate::musa_gr00t::model::precision::{Gr00tBf16Execution, Gr00tFp8Execution};
+
+        assert_eq!(super::model_variant_name::<Gr00tBf16Execution>(), "bf16");
+        assert_eq!(
+            super::model_variant_name::<Gr00tFp8Execution>(),
+            "fp8_static"
+        );
     }
 }
 

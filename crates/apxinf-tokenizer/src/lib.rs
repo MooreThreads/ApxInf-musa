@@ -221,6 +221,84 @@ impl ChatMessage {
     }
 }
 
+/// Transformers 5 `Qwen2Tokenizer` pre-tokenization pattern.
+const QWEN2_PRETOKENIZE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Function payload attached to an assistant message in a tool-use turn.
+///
+/// Hugging Face provider templates expect `arguments` as an object even though
+/// OpenAI carries the same value as a JSON string on the wire. The serving layer
+/// validates and parses that string before constructing this representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatToolCallFunction {
+    pub name: String,
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A previous assistant tool call rendered back into a provider chat template.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatToolCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub function: ChatToolCallFunction,
+}
+
+/// Rich chat message used by network serving and multi-turn tool use.
+///
+/// The original [`ChatMessage`] remains the compact, source-compatible text
+/// API. This type adds the fields consumed by modern Hugging Face templates:
+/// nullable content, assistant `tool_calls`, tool response IDs, and optional
+/// reasoning content.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatTemplateMessage {
+    pub role: String,
+    pub content: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ChatToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatTemplateMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(serde_json::Value::String(content.into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn assistant_tool_calls(
+        content: Option<String>,
+        reasoning_content: Option<String>,
+        tool_calls: Vec<ChatToolCall>,
+    ) -> Self {
+        Self {
+            role: "assistant".into(),
+            content: content.map(serde_json::Value::String),
+            reasoning_content,
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool(content: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: Some(serde_json::Value::String(content.into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
+    }
+}
+
 /// Configuration loaded from tokenizer_config.json.
 #[derive(Debug, Deserialize, Default)]
 struct TokenizerConfig {
@@ -273,6 +351,103 @@ impl Tokenizer {
                 .and_then(|candidate| std::fs::read_to_string(candidate).ok())
         });
 
+        Ok(Self {
+            inner,
+            config,
+            chat_template,
+        })
+    }
+
+    /// Load packaged tokenizer assets without filesystem or network access.
+    pub fn from_json_assets(tokenizer: &[u8], config: &[u8], template: Option<&str>) -> Result<Self> {
+        let inner=HfTokenizer::from_bytes(tokenizer).map_err(|e| Error::Other(format!("tokenizer load: {e}")))?;
+        let config:TokenizerConfig=serde_json::from_slice(config).map_err(|e| Error::Other(format!("tokenizer config: {e}")))?;
+        let chat_template=config.chat_template.clone().or_else(|| template.map(str::to_owned));
+        Ok(Self {inner,config,chat_template})
+    }
+
+    /// Build the byte-level BPE tokenizer that Transformers 5 `Qwen2Tokenizer`
+    /// constructs from `vocab.json`, `merges.txt` and the added tokens of
+    /// `tokenizer_config.json`, for Qwen checkpoints that ship no
+    /// `tokenizer.json`: NFC, the Qwen2 split pattern, byte-level BPE.
+    /// Added tokens keep their configured ids; a mismatch fails loading.
+    pub fn from_qwen2_vocab<P: AsRef<Path>>(dir: P) -> Result<Self> {
+        let dir = dir.as_ref();
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .map_err(|e| Error::Other(format!("read {}: {e}", dir.join(name).display())))
+        };
+        let parse = |name: &str| -> Result<serde_json::Value> {
+            serde_json::from_str(&read(name)?)
+                .map_err(|e| Error::Other(format!("parse {}: {e}", dir.join(name).display())))
+        };
+        let raw = parse("tokenizer_config.json")?;
+        if raw.get("tokenizer_class").and_then(|v| v.as_str()) != Some("Qwen2Tokenizer")
+            || raw.get("add_prefix_space").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return Err(Error::Other(
+                "vocab.json/merges.txt loading supports Qwen2Tokenizer without add_prefix_space"
+                    .into(),
+            ));
+        }
+        let merges = read("merges.txt")?
+            .lines()
+            .filter(|line| !line.starts_with("#version"))
+            .map(|line| match line.split(' ').collect::<Vec<_>>()[..] {
+                [_, _] => Ok(serde_json::Value::from(line)),
+                _ => Err(Error::Other(format!("malformed merge `{line}`"))),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut added = Vec::new();
+        if let Some(map) = raw.get("added_tokens_decoder").and_then(|v| v.as_object()) {
+            for (id, token) in map {
+                let id: u32 = id.parse().map_err(|_| {
+                    Error::Other(format!("added token id `{id}` is not an integer"))
+                })?;
+                let mut token = token.clone();
+                token["id"] = id.into();
+                added.push((id, token));
+            }
+        }
+        added.sort_by_key(|(id, _)| *id);
+        let json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(),
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": QWEN2_PRETOKENIZE},
+                 "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true,
+                 "use_regex": false},
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true,
+                        "use_regex": true},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                      "continuing_subword_prefix": "", "end_of_word_suffix": "",
+                      "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": parse("vocab.json")?, "merges": merges},
+        });
+        let inner: HfTokenizer = json
+            .to_string()
+            .parse()
+            .map_err(|e| Error::Other(format!("tokenizer build: {e}")))?;
+        for (id, token) in &added {
+            let content = token["content"].as_str().unwrap_or_default();
+            if inner.token_to_id(content) != Some(*id) {
+                return Err(Error::Other(format!(
+                    "added token `{content}` did not receive its configured id {id}"
+                )));
+            }
+        }
+        let config: TokenizerConfig = serde_json::from_value(raw).unwrap_or_default();
+        let template = dir.join("chat_template.jinja");
+        let chat_template = config
+            .chat_template
+            .clone()
+            .or_else(|| std::fs::read_to_string(template).ok());
         Ok(Self {
             inner,
             config,
@@ -421,9 +596,20 @@ impl Tokenizer {
         self.render_chat_template(messages, options, true)
     }
 
-    fn render_chat_template(
+    /// Render rich multi-turn messages exactly as the checkpoint template sees
+    /// them. This is the serving counterpart of
+    /// [`Self::apply_chat_template_with_options`].
+    pub fn apply_chat_template_messages_with_options(
         &self,
-        messages: &[ChatMessage],
+        messages: &[ChatTemplateMessage],
+        options: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<String> {
+        self.render_chat_template(messages, options, true)
+    }
+
+    fn render_chat_template<T: Serialize + ?Sized>(
+        &self,
+        messages: &T,
         options: &serde_json::Map<String, serde_json::Value>,
         hf_whitespace: bool,
     ) -> Result<String> {
@@ -457,31 +643,36 @@ impl Tokenizer {
             .map_err(|e| Error::Other(format!("template error: {e}")))?;
 
         // Build template context
-        let bos = self
-            .config
-            .bos_token
-            .clone()
-            .or_else(|| {
-                self.inner
-                    .get_vocab(true)
-                    .iter()
-                    .find(|(t, _)| *t == "<s>" || *t == "<|begin_of_text|>")
-                    .map(|(t, _)| t.clone())
-            })
-            .unwrap_or_default();
-
-        let eos = self
-            .config
-            .eos_token
-            .clone()
-            .or_else(|| {
-                self.inner
-                    .get_vocab(true)
-                    .iter()
-                    .find(|(t, _)| *t == "</s>" || *t == "<|eot_id|>" || *t == "<|end_of_text|>")
-                    .map(|(t, _)| t.clone())
-            })
-            .unwrap_or_default();
+        let resolve = |configured: Option<&str>, spellings: &[&str]| -> String {
+            if let Some(token) = configured {
+                return token.to_owned();
+            }
+            let mut matches = spellings
+                .iter()
+                .copied()
+                .filter(|token| self.inner.token_to_id(token).is_some());
+            let Some(first) = matches.next() else {
+                return String::new();
+            };
+            if matches.next().is_none() {
+                return first.to_owned();
+            }
+            // Preserve legacy map-iteration selection for ambiguous spellings.
+            self.inner
+                .get_vocab(true)
+                .iter()
+                .find(|(token, _)| spellings.contains(&token.as_str()))
+                .map(|(token, _)| token.clone())
+                .unwrap_or_default()
+        };
+        let bos = resolve(
+            self.config.bos_token.as_deref(),
+            &["<s>", "<|begin_of_text|>"],
+        );
+        let eos = resolve(
+            self.config.eos_token.as_deref(),
+            &["</s>", "<|eot_id|>", "<|end_of_text|>"],
+        );
 
         // Create context as serde Value (map)
         let mut context = serde_json::json!({
@@ -575,6 +766,83 @@ mod tests {
         .unwrap();
         env.render_str(template, serde_json::json!({"data":data}))
             .unwrap()
+    }
+
+    fn qwen2_dir(name: &str, config: serde_json::Value) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("apxinf-qwen2-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab = [
+            "h", "i", "t", "e", "r", "Ġ", "hi", "Ġt", "Ġth", "er", "Ġther", "Ġthere", "!",
+        ];
+        let vocab: serde_json::Map<_, _> = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.to_string(), serde_json::Value::from(i)))
+            .collect();
+        std::fs::write(
+            dir.join("vocab.json"),
+            serde_json::Value::from(vocab).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("merges.txt"),
+            "#version: 0.2\nh i\nĠ t\nĠt h\ne r\nĠth er\nĠther e\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), config.to_string()).unwrap();
+        dir
+    }
+
+    fn qwen2_config(first_added: u32) -> serde_json::Value {
+        let token = |content: &str, special: bool| {
+            serde_json::json!({"content": content, "lstrip": false, "rstrip": false,
+                               "normalized": false, "single_word": false, "special": special})
+        };
+        serde_json::json!({
+            "tokenizer_class": "Qwen2Tokenizer",
+            "add_prefix_space": false,
+            "eos_token": "<|im_end|>",
+            "added_tokens_decoder": {
+                first_added.to_string(): token("<|im_start|>", true),
+                (first_added + 1).to_string(): token("<|im_end|>", true),
+                (first_added + 2).to_string(): token("<think>", false),
+            }
+        })
+    }
+
+    #[test]
+    fn qwen2_vocab_files_build_the_transformers_tokenizer() {
+        let dir = qwen2_dir("ok", qwen2_config(13));
+        let tokenizer = Tokenizer::from_qwen2_vocab(&dir).unwrap();
+        // Special and ordinary added tokens split before BPE; byte-level maps
+        // the space to Ġ and the merges join "Ġthere".
+        assert_eq!(
+            tokenizer
+                .encode_with_special_tokens("<|im_start|>hi there!<think><|im_end|>", true)
+                .unwrap(),
+            [13, 6, 11, 12, 15, 14]
+        );
+        assert_eq!(tokenizer.token_to_id("<think>"), Some(15));
+        assert_eq!(tokenizer.eos_token_id(), Some(14));
+        assert_eq!(tokenizer.decode(&[6, 11]).unwrap(), "hi there");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Added tokens must receive their configured ids.
+        let dir = qwen2_dir("gap", qwen2_config(20));
+        assert!(Tokenizer::from_qwen2_vocab(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+        let mut other = qwen2_config(13);
+        other["tokenizer_class"] = "GPT2Tokenizer".into();
+        let dir = qwen2_dir("class", other);
+        assert!(Tokenizer::from_qwen2_vocab(&dir).is_err());
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            qwen2_config(13).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("merges.txt"), "h i x\n").unwrap();
+        assert!(Tokenizer::from_qwen2_vocab(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -690,6 +958,269 @@ mod tests {
         assert!(tokenizer
             .apply_chat_template_with_options(&messages, &options)
             .is_err());
+    }
+
+    fn special_token_template(tokens: &[&str]) -> Tokenizer {
+        let vocab = tokens
+            .iter()
+            .copied()
+            .chain(std::iter::once("[UNK]"))
+            .enumerate()
+            .map(|(id, token)| (token.to_owned(), id as u32))
+            .collect();
+        let model = WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("[UNK]".to_owned())
+            .build()
+            .unwrap();
+        Tokenizer {
+            inner: HfTokenizer::new(model),
+            config: TokenizerConfig::default(),
+            chat_template: Some("{{ bos_token }}|{{ eos_token }}".to_owned()),
+        }
+    }
+
+    fn legacy_fallback_prompt(tokenizer: &Tokenizer) -> String {
+        let snapshot = || {
+            tokenizer
+                .inner
+                .get_vocab(true)
+                .iter()
+                .map(|(token, id)| (token.clone(), *id))
+                .collect::<Vec<_>>()
+        };
+        let order = snapshot();
+        for _ in 0..3 {
+            assert_eq!(
+                snapshot(),
+                order,
+                "legacy oracle requires stable snapshot traversal on this unchanged fixture"
+            );
+        }
+        let bos = tokenizer
+            .inner
+            .get_vocab(true)
+            .iter()
+            .find(|(t, _)| *t == "<s>" || *t == "<|begin_of_text|>")
+            .map(|(t, _)| t.clone())
+            .unwrap_or_default();
+        let eos = tokenizer
+            .inner
+            .get_vocab(true)
+            .iter()
+            .find(|(t, _)| *t == "</s>" || *t == "<|eot_id|>" || *t == "<|end_of_text|>")
+            .map(|(t, _)| t.clone())
+            .unwrap_or_default();
+        format!("{bos}|{eos}")
+    }
+
+    #[test]
+    fn template_special_tokens_preserve_configured_strings() {
+        for tokens in [
+            &[][..],
+            &["<s>", "</s>"][..],
+            &[
+                "<s>",
+                "<|begin_of_text|>",
+                "</s>",
+                "<|eot_id|>",
+                "<|end_of_text|>",
+            ][..],
+        ] {
+            let mut tokenizer = special_token_template(tokens);
+            tokenizer.config.bos_token = Some("configured-bos".to_owned());
+            tokenizer.config.eos_token = Some("configured-eos".to_owned());
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                "configured-bos|configured-eos"
+            );
+            tokenizer.config.bos_token = Some(String::new());
+            tokenizer.config.eos_token = Some(String::new());
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                "|"
+            );
+        }
+    }
+
+    #[test]
+    fn template_special_tokens_return_empty_without_candidates() {
+        let tokenizer = special_token_template(&[]);
+        assert_eq!(
+            tokenizer
+                .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                .unwrap(),
+            "|"
+        );
+    }
+
+    #[test]
+    fn template_special_tokens_resolve_each_sole_spelling_at_id_zero() {
+        for spelling in ["<s>", "<|begin_of_text|>"] {
+            let mut tokenizer = special_token_template(&[spelling]);
+            tokenizer.config.eos_token = Some("configured-eos".to_owned());
+            assert_eq!(tokenizer.token_to_id(spelling), Some(0));
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                format!("{spelling}|configured-eos")
+            );
+        }
+        for spelling in ["</s>", "<|eot_id|>", "<|end_of_text|>"] {
+            let mut tokenizer = special_token_template(&[spelling]);
+            tokenizer.config.bos_token = Some("configured-bos".to_owned());
+            assert_eq!(tokenizer.token_to_id(spelling), Some(0));
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                format!("configured-bos|{spelling}")
+            );
+        }
+    }
+
+    #[test]
+    fn template_special_tokens_keep_legacy_selection_for_ambiguous_vocabularies() {
+        for tokens in [
+            &["<s>", "<|begin_of_text|>"][..],
+            &["</s>", "<|eot_id|>"][..],
+            &["</s>", "<|end_of_text|>"][..],
+            &["<|eot_id|>", "<|end_of_text|>"][..],
+            &["</s>", "<|eot_id|>", "<|end_of_text|>"][..],
+            &[
+                "<s>",
+                "<|begin_of_text|>",
+                "</s>",
+                "<|eot_id|>",
+                "<|end_of_text|>",
+            ][..],
+        ] {
+            let tokenizer = special_token_template(tokens);
+            let expected = legacy_fallback_prompt(&tokenizer);
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                expected,
+                "{tokens:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_special_tokens_follow_added_token_mutations() {
+        for (first, second, unique_prompt) in [
+            ("<s>", "<|begin_of_text|>", "<s>|"),
+            ("<|begin_of_text|>", "<s>", "<|begin_of_text|>|"),
+            ("</s>", "<|eot_id|>", "|</s>"),
+            ("<|eot_id|>", "<|end_of_text|>", "|<|eot_id|>"),
+            ("<|end_of_text|>", "</s>", "|<|end_of_text|>"),
+        ] {
+            let mut tokenizer = special_token_template(&[]);
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                "|"
+            );
+            assert_eq!(tokenizer.add_tokens(&[first.to_owned()]), 1);
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                unique_prompt
+            );
+            assert_eq!(tokenizer.add_tokens(&[second.to_owned()]), 1);
+            let expected = legacy_fallback_prompt(&tokenizer);
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                    .unwrap(),
+                expected,
+                "{first}, {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_special_tokens_allow_base_and_added_overlap() {
+        for spelling in [
+            "<s>",
+            "<|begin_of_text|>",
+            "</s>",
+            "<|eot_id|>",
+            "<|end_of_text|>",
+        ] {
+            let mut tokenizer = special_token_template(&[spelling]);
+            tokenizer.chat_template = Some("{{ bos_token }}{{ eos_token }}".to_owned());
+            assert_eq!(tokenizer.add_tokens(&[spelling.to_owned()]), 1);
+            let prompt = tokenizer
+                .apply_chat_template_with_options(&[], &serde_json::Map::new())
+                .unwrap();
+            assert_eq!(prompt, spelling);
+            assert_eq!(tokenizer.token_to_id(&prompt), Some(0));
+            assert_eq!(tokenizer.encode(&prompt).unwrap(), [0]);
+        }
+    }
+
+    #[test]
+    fn template_special_tokens_preserve_legacy_whitespace() {
+        let mut tokenizer = special_token_template(&["<s>", "</s>"]);
+        tokenizer.chat_template = Some(
+            " \n{{ bos_token }}\n\n{{ messages[0].content }}\n\n{{ eos_token }}\n\n ".to_owned(),
+        );
+        let messages = [ChatMessage::user("hello")];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template_with_options(&messages, &serde_json::Map::new())
+                .unwrap(),
+            " \n<s>\n\nhello\n\n</s>\n\n "
+        );
+        assert_eq!(
+            tokenizer.apply_chat_template(&messages).unwrap(),
+            "<s>\nhello\n</s>\n"
+        );
+    }
+
+    #[test]
+    fn rich_messages_render_tool_calls_and_tool_responses() {
+        let tokenizer = Tokenizer {
+            inner: HfTokenizer::new(WordLevel::default()),
+            config: TokenizerConfig::default(),
+            chat_template: Some(
+                "{{ messages[0].role }}|{{ messages[0].tool_calls[0].function.name }}|{{ messages[0].tool_calls[0].function.arguments.city }}|{{ messages[1].role }}|{{ messages[1].tool_call_id }}|{{ messages[1].content }}"
+                    .into(),
+            ),
+        };
+        let messages = [
+            ChatTemplateMessage::assistant_tool_calls(
+                None,
+                Some("checking weather".into()),
+                vec![ChatToolCall {
+                    id: Some("call-1".into()),
+                    kind: Some("function".into()),
+                    function: ChatToolCallFunction {
+                        name: "weather.get".into(),
+                        arguments: serde_json::Map::from_iter([(
+                            "city".into(),
+                            serde_json::Value::String("上海".into()),
+                        )]),
+                    },
+                }],
+            ),
+            ChatTemplateMessage::tool(r#"{"temperature":21}"#, "call-1"),
+        ];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template_messages_with_options(&messages, &serde_json::Map::new())
+                .unwrap(),
+            r#"assistant|weather.get|上海|tool|call-1|{"temperature":21}"#
+        );
     }
 
     #[test]
