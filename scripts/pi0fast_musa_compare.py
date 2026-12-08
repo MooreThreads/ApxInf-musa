@@ -96,6 +96,14 @@ def main() -> int:
     started = time.time()
     decoded = np.asarray(model.infer_action_tokens_rgb(rgb, "nhwc", ids, stop_token=None))
     print(f"infer {time.time() - started:.1f}s n={decoded.size}", flush=True)
+    # No stop token is passed, so a short stream is a decode bug, not an early
+    # stop; comparing the shared prefix would otherwise report MATCH.
+    if decoded.size < len(expected):
+        print(
+            f"MISMATCH: decoded {decoded.size} of {len(expected)} tokens; "
+            "no stop token was requested"
+        )
+        return 1
 
     steps = min(len(expected), decoded.size)
     compared = min(steps, args.compare_tokens)
