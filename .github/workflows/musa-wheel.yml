@@ -47,6 +47,7 @@ jobs:
       - run: python -m pip install maturin
       - name: Build the inert MUSA wheel
         run: |
+          unset APXINF_MUSA_ARCH MUSA_HOME APXINF_KERNEL_BUILD_ID
           CARGO_TARGET_DIR=target/wheel maturin build --release --features musa \
             --auditwheel skip -m crates/apxinf-py/Cargo.toml
       - name: Import smoke
