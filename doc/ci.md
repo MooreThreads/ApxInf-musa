@@ -118,9 +118,11 @@ sudo scripts/ci/install_m1000_runner.sh \
 sudo rm -f /root/runner-token
 ```
 
-`install_m1000_runner.sh` verifies the runner archive checksum, creates
-`apxinf-ci`, writes `/srv/apxinf-ci/runner/.env`, installs rustup and the venv,
-registers with labels `musa-mp22,m1000`, and starts the systemd service
+`install_m1000_runner.sh` verifies the runner archive checksum when the
+release publishes one, selects the asset from `uname -m` (`linux-x64` or
+`linux-arm64`), creates `apxinf-ci`, writes `/srv/apxinf-ci/runner/.env`,
+installs rustup and the venv, registers with labels `musa-mp22,m1000`, and
+starts the systemd service
 (`actions.runner.MooreThreads-ApxInf-musa.m1000-mp22-01`). Pin the runner
 version; never install `latest`.
 

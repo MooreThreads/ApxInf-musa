@@ -94,7 +94,16 @@ chmod 750 "$ROOT" "$ROOT/home" "$ROOT/assets"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-name="actions-runner-linux-x64-$RUNNER_VERSION.tar.gz"
+case "$(uname -m)" in
+    x86_64 | amd64) runner_arch=x64 ;;
+    aarch64 | arm64) runner_arch=arm64 ;;
+    armv7l | armv6l) runner_arch=arm ;;
+    *)
+        echo "ERROR: unsupported runner architecture: $(uname -m)" >&2
+        exit 2
+        ;;
+esac
+name="actions-runner-linux-$runner_arch-$RUNNER_VERSION.tar.gz"
 base="https://github.com/actions/runner/releases/download/v$RUNNER_VERSION"
 curl -fsSL -o "$tmp/$name" "$base/$name"
 if curl -fsSL -o "$tmp/$name.sha256" "$base/$name.sha256" 2>/dev/null; then
@@ -102,6 +111,8 @@ if curl -fsSL -o "$tmp/$name.sha256" "$base/$name.sha256" 2>/dev/null; then
 else
     echo "WARNING: no .sha256 asset published for runner $RUNNER_VERSION; computed $(sha256sum "$tmp/$name" | awk '{print $1}')" >&2
 fi
+rm -rf "$ROOT/runner"
+install -d -o "$USER_NAME" -g "$USER_NAME" "$ROOT/runner"
 tar -xzf "$tmp/$name" -C "$ROOT/runner"
 chown -R "$USER_NAME":"$USER_NAME" "$ROOT/runner"
 
