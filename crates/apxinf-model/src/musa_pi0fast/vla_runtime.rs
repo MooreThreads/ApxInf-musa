@@ -86,6 +86,16 @@ impl Pi0FastVlaRuntime {
                         tensor.dtype()
                     )));
                 }
+                // The decoder trusts the contract's patch count: a short tensor
+                // attends to unwritten cache rows, a long one overwrites the
+                // prefix and shifts every RoPE position.
+                let expected = self.patch_shape();
+                if tensor.shape().dims() != expected.as_slice() {
+                    return Err(Error::Other(format!(
+                        "π0-FAST expects patches of shape {expected:?}, got {:?}",
+                        tensor.shape().dims()
+                    )));
+                }
                 apxinf_musa::transfers::to_device(tensor, self.backend.device_id())
             }
             VisionObservation::RgbU8 { bytes, layout } => {
