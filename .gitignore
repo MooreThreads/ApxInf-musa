@@ -10,6 +10,7 @@ __pycache__/
 # Native Python extension / in-tree build products
 *.so
 build/
+.pytest_cache/
 *.egg-info/
 
 # Local model-port worktrees
@@ -46,3 +47,9 @@ target-p92i/
 # per device and never belong in the tree.
 /crates/*/configs/tuning/**/*.recipe
 /crates/*/configs/tuning/**/*.recipe.*.tmp
+
+# Python virtualenv (also ignored globally on some developer machines)
+.venv/
+
+# Performance results if APXINF_PERF_ROOT points inside the repository
+scripts/perf/**/results/

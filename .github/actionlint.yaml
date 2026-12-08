@@ -1,5 +1,10 @@
+# Labels used by self-hosted runners beyond GitHub's automatic
+# self-hosted/Linux/X64 set. Keep this list in sync with the runner install
+# script and docs.
 self-hosted-runner:
   labels:
     - thor
     - orin
     - pi05-ci
+    - musa-mp22
+    - m1000

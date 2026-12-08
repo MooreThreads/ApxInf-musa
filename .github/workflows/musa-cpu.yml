@@ -1,0 +1,111 @@
+name: MUSA small CI
+
+# Every pull request runs the compile and CPU checks MUSA changes need.
+# This workflow installs no MUSA toolkit and needs no device: --no-toolkit
+# makes apxinf-musa build its inert no-device configuration. Kernel
+# compilation, device tests and performance runs are separate, device-backed
+# jobs; they do not belong in a per-PR gate.
+on:
+  pull_request:
+  push:
+    branches: [musa-dev]
+  workflow_dispatch:
+  schedule:
+    # Weekly drift check against dependency updates. Merges already run on
+    # push; a nightly hosted run would only duplicate that.
+    - cron: '0 0 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: bash scripts/ci/musa_small_ci.sh repo-checks
+      - name: Compile Python sources
+        run: python -m compileall -q scripts python tests
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      # apxinf-py's PyO3 build script needs an interpreter for `cargo check`;
+      # it does not link libpython, so no python-dev package is required.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: bash scripts/ci/musa_small_ci.sh --no-toolkit rust-checks
+      - run: bash scripts/ci/musa_small_ci.sh --no-toolkit rust-tests
+
+  rust-all-targets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      # Force every backend build script down its inert branch, as in
+      # musa_small_ci.sh --no-toolkit.
+      MUSA_PATH: /nonexistent/apxinf-ci-musa
+      CUDA_PATH: /nonexistent/apxinf-ci-cuda
+      CUDA_HOME: /nonexistent/apxinf-ci-cuda
+      ROCM_PATH: /nonexistent/apxinf-ci-rocm
+      MLX_ROOT: /nonexistent/apxinf-ci-mlx
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check every target (examples with required features are skipped)
+        run: cargo check --locked --workspace --all-targets
+      - name: Link the workspace binaries
+        run: cargo build --locked --workspace --bins
+
+  python-light:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: python/apxinf/pyproject.toml
+      - run: python -m pip install -e "python/apxinf[serving]" pytest sentencepiece
+      - run: bash scripts/ci/musa_small_ci.sh python-tests
+
+  python-torch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHON: python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: python/apxinf/pyproject.toml
+      - run: python -m pip install -e "python/apxinf[test,serving]"
+      - run: bash scripts/ci/musa_small_ci.sh python-tests

@@ -6,12 +6,18 @@ on:
       - 'crates/apxinf-model/**'
       - 'scripts/check_model_family_boundaries.sh'
       - '.github/workflows/qwen-drive-contracts.yml'
+  push:
+    branches: [musa-dev]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   cpu-contracts:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

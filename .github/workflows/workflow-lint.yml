@@ -1,0 +1,37 @@
+name: Workflow lint
+
+# actionlint catches broken expressions and invalid runner labels before a
+# workflow reaches GitHub. shellcheck starts advisory: the repository predates
+# a clean shell baseline, so it reports without blocking.
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+      - 'scripts/**/*.sh'
+  push:
+    branches: [musa-dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: raven-actions/actionlint@v2
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck -S warning $(git ls-files '*.sh')

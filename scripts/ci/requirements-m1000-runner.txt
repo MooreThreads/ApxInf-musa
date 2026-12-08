@@ -1,0 +1,11 @@
+# Python packages installed into /srv/apxinf-ci/venv on the M1000 runner.
+# The benchmark harness imports the checkout through `pip install -e python/apxinf`
+# at run time; these are the version-pinned dependencies that change rarely.
+maturin>=1.7,<2
+numpy>=1.21
+Pillow>=9.0.0
+PyYAML>=6
+msgpack>=1.0.5
+websockets>=15.0
+pytest>=7
+sentencepiece>=0.1.99

@@ -20,6 +20,10 @@
 - Keep maintained product code, tests, reusable tools, and formal documentation
   in their established project locations. When promoting an intermediate
   artifact into a maintained deliverable, curate it and update its references.
+- CI and performance tooling is a maintained deliverable: shell orchestration
+  lives in `scripts/ci/`, the performance harness in `scripts/perf/`, and the
+  report skill in `skills/musa-perf-report/`. Their results and evidence still
+  go to `devlocal/` or `APXINF_PERF_ROOT`; do not commit generated results.
 - `devlocal/` is ignored by Git. Do not force-add its contents; keep the review
   diff limited to maintained deliverables. Verify ignore rules and the diff
   before preparing a review.

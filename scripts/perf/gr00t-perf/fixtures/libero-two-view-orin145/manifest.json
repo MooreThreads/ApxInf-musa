@@ -1,0 +1,55 @@
+{
+  "schema": "apxinf.gr00t-n1.7.preprocessed-fixture.v1",
+  "fixture": "libero-two-view-orin145",
+  "embodiment_id": 2,
+  "tensors": {
+    "pixel_values": {
+      "dtype": "bfloat16",
+      "shape": [
+        512,
+        1536
+      ],
+      "file": "pixel_values.bin"
+    },
+    "image_grid_thw": {
+      "dtype": "uint32",
+      "shape": [
+        2,
+        3
+      ],
+      "file": "image_grid_thw.bin"
+    },
+    "token_ids": {
+      "dtype": "uint32",
+      "shape": [
+        145
+      ],
+      "file": "token_ids.bin"
+    },
+    "attention_mask": {
+      "dtype": "uint8",
+      "shape": [
+        145
+      ],
+      "file": "attention_mask.bin"
+    },
+    "state": {
+      "dtype": "bfloat16",
+      "shape": [
+        1,
+        1,
+        132
+      ],
+      "file": "state.bin"
+    },
+    "noise": {
+      "dtype": "bfloat16",
+      "shape": [
+        1,
+        40,
+        132
+      ],
+      "file": "noise.bin"
+    }
+  }
+}

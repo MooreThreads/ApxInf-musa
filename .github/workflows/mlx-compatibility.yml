@@ -11,12 +11,18 @@ on:
       - 'crates/apxinf-model/**'
       - 'crates/apxinf-tokenizer/**'
       - '.github/workflows/mlx-compatibility.yml'
+  push:
+    branches: [musa-dev]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   linux-feature-isolation:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

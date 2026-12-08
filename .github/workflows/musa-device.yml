@@ -1,0 +1,125 @@
+name: MUSA device performance (M1000)
+
+# Nightly performance/accuracy gate on the lab M1000.
+#
+# SECURITY: this repository is public. This workflow must never run on
+# `pull_request` or `pull_request_target`: a self-hosted runner executes
+# workflow code on the lab machine. It is reachable only through the default
+# branch schedule and through workflow_dispatch (write access required).
+#
+# Busy semantics: preflight exit 3 means the card is occupied. A scheduled run
+# stays green but says "not measured" in the summary and status JSON; a manual
+# dispatch fails unless allow_busy=true, in which case the run gets a
+# contended-<hhmm> label and never enters the baseline.
+on:
+  schedule:
+    # UTC 18:00 = 02:00 Asia/Shanghai.
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      model:
+        type: choice
+        options: [all, pi05, gr00t]
+        default: all
+      mode:
+        type: choice
+        options: [full, smoke, report-only]
+        default: full
+      device:
+        type: string
+        default: 'musa:0'
+      label:
+        type: string
+        default: ''
+      allow_busy:
+        type: boolean
+        default: false
+      regression_mode:
+        type: choice
+        options: [warn, fail, off]
+        default: warn
+
+permissions:
+  contents: read
+
+concurrency:
+  group: musa-device-m1000
+  cancel-in-progress: false
+
+jobs:
+  perf:
+    # Requires a runner registered with these labels; see doc/ci.md.
+    runs-on: [self-hosted, musa-mp22, m1000]
+    timeout-minutes: 150
+    # Create this environment in Settings -> Environments and restrict its
+    # deployment branches to musa-dev. Without that rule it is only a label.
+    environment: musa-device
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Host and toolkit preflight
+        run: bash scripts/ci/check_m1000_host.sh
+
+      - name: Run device CI
+        id: device
+        env:
+          INPUT_MODEL: ${{ inputs.model || 'all' }}
+          INPUT_MODE: ${{ inputs.mode || 'full' }}
+          INPUT_DEVICE: ${{ inputs.device || 'musa:0' }}
+          INPUT_LABEL: ${{ inputs.label || '' }}
+          ALLOW_BUSY: ${{ inputs.allow_busy && '1' || '0' }}
+          REGRESSION_MODE: ${{ inputs.regression_mode || 'warn' }}
+        run: |
+          set +e
+          bash scripts/ci/musa_device_ci.sh
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" = "3" ]; then
+            echo "busy=true" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Device busy, not measured::preflight returned 3; no performance data this run"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Busy summary
+        if: steps.device.outputs.busy == 'true'
+        run: |
+          {
+            echo "## Not measured: M1000 is occupied"
+            echo
+            echo "mthreads-gmi reported utilization > 0 or memory > 1024 MiB."
+            echo "The matrix did not run and no report was produced."
+            echo
+            echo "status: \`not measured\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Job summary
+        if: steps.device.outputs.busy != 'true'
+        run: bash scripts/ci/musa_device_summary.sh >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect artifacts
+        if: always()
+        run: |
+          DATE=$(date +%F)
+          OUT="$GITHUB_WORKSPACE/ci-artifacts"
+          mkdir -p "$OUT/status" "$OUT/artifacts" "$OUT/reports" "$OUT/results"
+          cp -a /srv/apxinf-ci/perf/status/. "$OUT/status/" 2>/dev/null || true
+          cp -a "/srv/apxinf-ci/perf/artifacts/$DATE" "$OUT/artifacts/" 2>/dev/null || true
+          for model in pi05 gr00t; do
+            cp -a "/srv/apxinf-ci/perf/$model-perf/E300_64/results/$DATE" \
+              "$OUT/results/$model-$DATE" 2>/dev/null || true
+            cp -a "/srv/apxinf-ci/perf/$model-perf/E300_64/$DATE.md" \
+              "$OUT/reports/$model-$DATE.md" 2>/dev/null || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: musa-perf-${{ github.run_id }}
+          path: ci-artifacts
+          if-no-files-found: warn
+          retention-days: 30

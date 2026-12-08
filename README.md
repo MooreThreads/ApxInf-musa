@@ -543,6 +543,36 @@ cargo run -p apxinf-musa --example device_report 0
 The [MUSA backend guide](doc/musa-backend.md) lists the supported model
 variants, the INT8/FP8 routes, capture, tactics and launch examples.
 
+## CI
+
+Every pull request runs `.github/workflows/musa-cpu.yml`, a compile and CPU
+gate that needs no MUSA toolkit and no device:
+
+- the four repository checks under `scripts/`, shell syntax and Python
+  byte-compilation;
+- `cargo check` for the workspace and with `--features musa`, every target,
+  and a linking build of the workspace binaries;
+- CPU unit tests plus the device-free `apxinf-musa` integration tests
+  (`arch_gate`, `backend_parity`, `vendor_tree`);
+- `python/apxinf`, top-level, GR00T and reference tests on Python 3.10/3.12,
+  with torch-backed cases in a separate job.
+
+`musa-wheel.yml` builds the PyO3 wheel against the inert no-device
+configuration, imports it and links the CLI. `workflow-lint.yml` runs
+actionlint and advisory shellcheck.
+
+Run the same stages locally with `bash scripts/ci/musa_small_ci.sh all`. On a
+machine with a MUSA toolkit installed, `--with-toolkit` also runs the MUSA
+runtime host tests; their test binaries link `musart`/`mublas`, so the
+toolkit-less CI skips them.
+
+The nightly device gate is `.github/workflows/musa-device.yml`: on the lab
+M1000 it builds the wheel and GR00T benchmark, runs the PI0.5 + GR00T matrix
+through `scripts/perf/ci.sh`, checks the accuracy/execution gates and the
+relative performance regression gate, and uploads the report. It is triggered
+only by schedule (02:00 Asia/Shanghai) and `workflow_dispatch`; it never runs
+on pull requests. See [CI and the M1000 device runner](doc/ci.md).
+
 
 ## Using ApxInf from Python
 

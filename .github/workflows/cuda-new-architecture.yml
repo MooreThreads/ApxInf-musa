@@ -8,14 +8,21 @@ on:
       - 'doc/cuda-new-*.md'
       - 'scripts/check_cuda_new_architecture.py'
       - '.github/workflows/cuda-new-architecture.yml'
+  push:
+    branches: [musa-dev]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   layering:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

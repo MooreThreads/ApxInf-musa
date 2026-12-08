@@ -48,6 +48,12 @@ carried in a typed extension. Its
 checkpoint converter, the Python text frontend boundary and the quality gates
 run against the official eager backend.
 
+## CI and device runners
+
+| Read when | Guide / authority |
+| --- | --- |
+| Running, changing or debugging CI, or installing the M1000 performance runner | [CI and the M1000 device runner](ci.md) — hosted jobs, nightly gate, runner installation, assets, busy semantics and security boundaries |
+
 ## Agent workflows
 
 - [model-port-workflow](../skills/model-port-workflow/SKILL.md): a complete new-family port, including module ownership, registration, public integration and GPU evidence.

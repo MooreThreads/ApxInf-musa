@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /python/apxinf
+    schedule:
+      interval: monthly
+
+  - package-ecosystem: pip
+    directory: /crates/apxinf-py
+    schedule:
+      interval: monthly

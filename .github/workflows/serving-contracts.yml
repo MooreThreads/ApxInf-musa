@@ -12,12 +12,18 @@ on:
       - 'crates/apxinf-cpu/**'
       - 'crates/apxinf-loader/**'
       - '.github/workflows/serving-contracts.yml'
+  push:
+    branches: [musa-dev]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   serving-contracts:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

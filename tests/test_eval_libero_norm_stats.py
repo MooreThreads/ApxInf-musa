@@ -349,6 +349,9 @@ def test_run_episode_obeys_explicit_max_steps(monkeypatch):
     observation = {
         "agentview_image": np.zeros((2, 2, 3), dtype=np.uint8),
         "robot0_eye_in_hand_image": np.zeros((2, 2, 3), dtype=np.uint8),
+        "robot0_eef_pos": np.array([0.1, 0.2, 0.3], dtype=np.float32),
+        "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        "robot0_gripper_qpos": np.array([0.04, -0.04], dtype=np.float32),
     }
 
     class FakeEnv:
