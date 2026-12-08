@@ -892,6 +892,7 @@ impl DecisionRunner {
 
 fn grid_metadata(grids: Option<&[[u32; 3]]>) -> VlaMetadata<'_> {
     VlaMetadata {
+        video: None,
         attention_mask: None,
         image_grid_thw: grids,
         embodiment_id: None,
@@ -1433,6 +1434,7 @@ impl ModelRunner {
             raw_rgb_resize: raw_frames,
         };
         let metadata = VlaMetadata {
+            video: None,
             attention_mask: Some(&input.attention_mask),
             image_grid_thw: Some(&input.image_grid_thw),
             embodiment_id: input.embodiment_id,
@@ -1509,6 +1511,104 @@ impl ModelRunner {
     }
 }
 
+fn host_float_tensor(array: PyReadonlyArrayDyn<'_, f32>) -> PyResult<Tensor> {
+    Tensor::from_f32(
+        array.shape().to_vec(),
+        array
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("HOST arrays must be C-contiguous float32"))?,
+    )
+    .map_err(runtime_err)
+}
+
+fn host_rgb_tensor(
+    rgb: PyReadonlyArrayDyn<'_, u8>,
+    frames: usize,
+    shape: Vec<usize>,
+) -> PyResult<Tensor> {
+    let bytes = rgb
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("HOST RGB arrays must be C-contiguous uint8"))?;
+    // Each frame contains the two views stacked vertically. Keep all frames of one channel together.
+    let plane = frames * 448 * 224;
+    let mut data = vec![0f32; bytes.len()];
+    for (channel, dst) in data.chunks_exact_mut(plane).enumerate() {
+        for (value, pixel) in dst.iter_mut().zip(bytes.chunks_exact(3)) {
+            *value = f32::from(pixel[channel]) / 127.5 - 1.0;
+        }
+    }
+    Tensor::from_f32(shape, &data).map_err(runtime_err)
+}
+
+impl ModelRunner {
+    fn host_actions<'py>(
+        &self,
+        py: Python<'py>,
+        current: Tensor,
+        video: Tensor,
+        state: PyReadonlyArrayDyn<'py, f32>,
+        token_ids: Vec<u32>,
+        num_video_frames: usize,
+        num_steps: usize,
+        seed: Option<u64>,
+        video_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        action_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_steps: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        use apxinf_model::vla::{PlanningOptions, VideoConditioning};
+        if num_video_frames % 4 != 1 || num_steps == 0 || progress_steps == Some(0) {
+            return Err(PyValueError::new_err(
+                "HOST requires 4k+1 generated video frames and positive num_steps",
+            ));
+        }
+        let observation = Observation {
+            vision: VisionObservation::Patches(current),
+            token_ids,
+            state: Some(host_float_tensor(state)?),
+            action_mask: None,
+        };
+
+        let vn = video_noise.map(host_float_tensor).transpose()?;
+        let an = action_noise.map(host_float_tensor).transpose()?;
+        let pn = progress_noise.map(host_float_tensor).transpose()?;
+        let plan = PlanningOptions {
+            num_steps: Some(num_steps),
+            ..Default::default()
+        };
+        let metadata = VlaMetadata {
+            video: Some(VideoConditioning {
+                task_video: &video,
+                latent_frames: 1 + num_video_frames / 4,
+                progress_steps,
+                video_noise: vn.as_ref(),
+                progress_noise: pn.as_ref(),
+            }),
+            planning: Some(&plan),
+            ..Default::default()
+        };
+        let req = match (&an, &vn, &pn) {
+            (Some(action), Some(_), Some(_)) if seed.is_none() => {
+                VlaRequest::provided_with_metadata(&observation, action, metadata)
+            }
+            (None, None, None) => VlaRequest::generated_with_metadata(
+                &observation,
+                match seed {
+                    Some(seed) => RngKey::new(seed, 0, 0),
+                    None => self.next_sampling_rng()?,
+                },
+                metadata,
+            ),
+            _ => {
+                return Err(PyValueError::new_err(
+                    "pass all three HOST noise tensors together, or use a seed",
+                ))
+            }
+        };
+        self.action_array(py, self.model.infer_host_f32(&req).map_err(runtime_err)?)
+    }
+}
+
 #[pymethods]
 impl ModelRunner {
     /// Load a VLA checkpoint through the unified `AutoModel` frontend.
@@ -1550,7 +1650,7 @@ impl ModelRunner {
     /// tokens per step. Nothing weight-shaped depends on the count; it only sizes
     /// the prefix, so this is a load-time constant, not a per-request one.
     #[staticmethod]
-    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=false, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None))]
+    #[pyo3(signature = (model, path, device="cuda:0", precision="auto", calibration=None, tactics=None, autotune=None, config_json=None, action_horizon=None, num_views=None, num_flow_steps=None, flow_start_time=None, sampling_seed=0, assets=None, model_variant=None, weight_layout_budget_bytes=None, execution=None, host_optimize=None))]
     fn load(
         model: &str,
         path: PathBuf,
@@ -1558,7 +1658,7 @@ impl ModelRunner {
         precision: &str,
         calibration: Option<PathBuf>,
         tactics: Option<PathBuf>,
-        autotune: bool,
+        autotune: Option<bool>,
         config_json: Option<&str>,
         action_horizon: Option<usize>,
         num_views: Option<usize>,
@@ -1569,11 +1669,13 @@ impl ModelRunner {
         model_variant: Option<String>,
         weight_layout_budget_bytes: Option<usize>,
         execution: Option<&str>,
+        host_optimize: Option<bool>,
     ) -> PyResult<Self> {
         let device = parse_device(device)?;
+        let host = matches!(model, "host" | "host-musa");
         // Only explicit PI0.5 overrides bypass AutoModel's config loading.
         let needs_pi05_config = config_json.is_some()
-            || action_horizon.is_some()
+            || (!host && action_horizon.is_some())
             || num_views.is_some()
             || num_flow_steps.is_some()
             || flow_start_time.is_some();
@@ -1616,8 +1718,10 @@ impl ModelRunner {
             calibration_path,
             uniform_fp8_scale,
             tuning_path: tactics,
+            host_optimize,
+            host_action_horizon: if host { action_horizon } else { None },
             assets: assets.unwrap_or_default(),
-            autotune,
+            autotune: autotune.unwrap_or(host),
             num_views,
             config,
             execution_policy: execution.map(parse_execution_policy).transpose()?,
@@ -1860,6 +1964,7 @@ impl ModelRunner {
             raw_rgb_resize: None,
         };
         let metadata = VlaMetadata {
+            video: None,
             attention_mask: Some(&input.attention_mask),
             image_grid_thw: Some(&input.image_grid_thw),
             embodiment_id: input.embodiment_id,
@@ -1870,6 +1975,86 @@ impl ModelRunner {
             VlaRequest::provided_with_metadata(&input.observation, &input.latent, metadata);
         let flat = self.model.infer_host_f32(&request).map_err(runtime_err)?;
         self.action_array(py, flat)
+    }
+
+    /// Joint video/action inference on normalized camera and proprioceptive inputs.
+    #[pyo3(signature = (current, task_video, state, token_ids, num_video_frames=5, num_steps=12, seed=None, video_noise=None, action_noise=None, progress_noise=None, progress_steps=None))]
+    fn infer_host<'py>(
+        &self,
+        py: Python<'py>,
+        current: PyReadonlyArrayDyn<'py, f32>,
+        task_video: PyReadonlyArrayDyn<'py, f32>,
+        state: PyReadonlyArrayDyn<'py, f32>,
+        token_ids: Vec<u32>,
+        num_video_frames: usize,
+        num_steps: usize,
+        seed: Option<u64>,
+        video_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        action_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_steps: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        self.host_actions(
+            py,
+            host_float_tensor(current)?,
+            host_float_tensor(task_video)?,
+            state,
+            token_ids,
+            num_video_frames,
+            num_steps,
+            seed,
+            video_noise,
+            action_noise,
+            progress_noise,
+            progress_steps,
+        )
+    }
+
+    /// L1 RGB entry: current [2,224,224,3], reference [T,2,224,224,3], top camera first.
+    #[pyo3(signature = (current, task_video, state, token_ids, num_video_frames=5, num_steps=12, seed=None, video_noise=None, action_noise=None, progress_noise=None, progress_steps=None))]
+    fn infer_host_rgb<'py>(
+        &self,
+        py: Python<'py>,
+        current: PyReadonlyArrayDyn<'py, u8>,
+        task_video: PyReadonlyArrayDyn<'py, u8>,
+        state: PyReadonlyArrayDyn<'py, f32>,
+        token_ids: Vec<u32>,
+        num_video_frames: usize,
+        num_steps: usize,
+        seed: Option<u64>,
+        video_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        action_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_noise: Option<PyReadonlyArrayDyn<'py, f32>>,
+        progress_steps: Option<usize>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        if current.shape() != [2, 224, 224, 3] {
+            return Err(PyValueError::new_err(
+                "HOST current RGB requires [2,224,224,3]",
+            ));
+        }
+        let clip = task_video.shape();
+        if clip.len() != 5 || clip[1..] != [2, 224, 224, 3] || clip[0] % 4 != 1 {
+            return Err(PyValueError::new_err(
+                "HOST reference RGB requires [4k+1,2,224,224,3]",
+            ));
+        }
+        let frames = clip[0];
+        let current = host_rgb_tensor(current, 1, vec![1, 3, 448, 224])?;
+        let video = host_rgb_tensor(task_video, frames, vec![3, frames, 448, 224])?;
+        self.host_actions(
+            py,
+            current,
+            video,
+            state,
+            token_ids,
+            num_video_frames,
+            num_steps,
+            seed,
+            video_noise,
+            action_noise,
+            progress_noise,
+            progress_steps,
+        )
     }
 
     /// Snapshot contiguous uint8 frames at the old concatenate point. The
@@ -2026,6 +2211,7 @@ impl ModelRunner {
             noise,
         )?;
         let metadata = VlaMetadata {
+            video: None,
             attention_mask: Some(&input.attention_mask),
             image_grid_thw: Some(&input.image_grid_thw),
             embodiment_id: input.embodiment_id,

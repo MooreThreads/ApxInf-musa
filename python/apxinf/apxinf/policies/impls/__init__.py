@@ -23,6 +23,7 @@ from __future__ import annotations
 from .cosmos_policy import CosmosPolicy
 from .gpt_sovits import GptSovitsPolicy
 from .gr00t import Gr00tPolicy
+from .host import HOSTPolicy
 from .pi05 import Pi05Policy
 from .pi0fast import Pi0FastPolicy
 from .qwen_drive import QwenDrivePolicy
@@ -36,6 +37,7 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "HOSTPolicy",
     "QwenDrivePolicy",
     "SmolVlaPolicy",
     "WallossPolicy",

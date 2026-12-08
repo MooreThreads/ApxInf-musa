@@ -1,5 +1,7 @@
 # MUSA backend
 
+For HOST checkpoint preparation, inference settings and measurements on M1000 and S5000, see [HOST inference on MUSA](musa-host.md).
+
 `crates/apxinf-musa` runs ApxInf on Moore Threads MUSA devices. Its runtime was
 ported from the former `apxinf-cuda` backend, but the two are independent now:
 the current CUDA runtime is `apxinf-cuda-new`, and MUSA owns its allocation,

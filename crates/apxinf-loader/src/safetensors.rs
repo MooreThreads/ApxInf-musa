@@ -324,6 +324,18 @@ impl CheckpointReader {
         &self.files
     }
 
+    /// Advise Linux that an uploaded checkpoint no longer needs its disk cache.
+    /// Unified-memory drivers can require free pages to reserve a large GPU arena.
+    pub fn release_page_cache(&self) {
+        #[cfg(target_os = "linux")]
+        for shard in &self.shards {
+            use std::os::fd::AsRawFd;
+            // SAFETY: this reader owns the open descriptor. The kernel advice
+            // covers the whole file and leaves its contents and offset intact.
+            unsafe { libc::posix_fadvise(shard.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+
     /// Read one tensor, removing it from the reader. `Ok(None)` when the name is
     /// absent or was already taken, matching a map's `remove` semantics.
     pub fn take(&mut self, name: &str) -> Result<Option<Tensor>, String> {

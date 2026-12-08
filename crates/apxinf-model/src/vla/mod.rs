@@ -94,6 +94,16 @@ pub struct RawRgbResizeFrame {
     pub final_height: u32,
 }
 
+/// Conditioning video and initial noise for joint video/action flow models.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoConditioning<'a> {
+    pub task_video: &'a Tensor,
+    pub latent_frames: usize,
+    pub progress_steps: Option<usize>,
+    pub video_noise: Option<&'a Tensor>,
+    pub progress_noise: Option<&'a Tensor>,
+}
+
 /// Optional typed metadata emitted by preprocessors for VLA families whose
 /// inputs include more than image patches and token IDs.
 ///
@@ -103,6 +113,7 @@ pub struct RawRgbResizeFrame {
 /// default.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VlaMetadata<'a> {
+    pub video: Option<VideoConditioning<'a>>,
     pub attention_mask: Option<&'a [u8]>,
     pub image_grid_thw: Option<&'a [[u32; 3]]>,
     pub embodiment_id: Option<usize>,
@@ -124,6 +135,7 @@ impl<'a> VlaRequest<'a> {
             observation,
             initial_latent: InitialLatent::Generate { rng },
             metadata: VlaMetadata {
+                video: None,
                 attention_mask: None,
                 image_grid_thw: None,
                 embodiment_id: None,
@@ -137,6 +149,7 @@ impl<'a> VlaRequest<'a> {
             observation,
             initial_latent: InitialLatent::Provided(latent),
             metadata: VlaMetadata {
+                video: None,
                 attention_mask: None,
                 image_grid_thw: None,
                 embodiment_id: None,

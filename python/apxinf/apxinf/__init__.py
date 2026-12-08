@@ -66,6 +66,7 @@ from .policies import (
     ComposablePolicy,
     GptSovitsPolicy,
     Gr00tPolicy,
+    HOSTPolicy,
     Pi05Policy,
     Pi0FastPolicy,
     Policy,
@@ -92,6 +93,7 @@ __all__ = [
     "Pi05Policy",
     "Pi0FastPolicy",
     "Gr00tPolicy",
+    "HOSTPolicy",
     "WallossPolicy",
     "AutoPolicy",
     # offline calibration framework

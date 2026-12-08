@@ -141,6 +141,45 @@ pub fn euler_update_bf16_into(
     launch_euler(ctx, state, velocity, output, count, dt)
 }
 
+/// Compute a BF16 flow-matching update, rounding each arithmetic operation.
+/// Supply the noise level for a sample prediction and omit it for a velocity.
+pub fn flow_step_bf16(
+    ctx: &MusaContext,
+    state: &Tensor,
+    prediction: &Tensor,
+    sigma: Option<f32>,
+    dt: f32,
+) -> Result<Tensor> {
+    if sigma.is_some_and(|s| !s.is_finite() || s <= 0.0) || !dt.is_finite() {
+        return Err(Error::Other("invalid flow-matching coefficients".into()));
+    }
+    require_dtype_on(ctx, state, DType::BF16, "flow_step", "state")?;
+    require_matching_bf16(ctx, "flow_step", "prediction", state, prediction)?;
+    #[cfg(apxinf_musa_available)]
+    {
+        let count = checked_i64("flow_step", "count", state.shape().numel())?;
+        let output = super::contracts::bf16_tensor(ctx, state.shape().dims())?;
+        // SAFETY: the checked BF16 buffers have identical sizes on the context device.
+        unsafe {
+            check_native(
+                ffi::custom::apxinf_musa_flow_step_bf16(
+                    tensor_ptr(state)?,
+                    tensor_ptr(prediction)?,
+                    tensor_ptr(&output)?,
+                    count,
+                    sigma.unwrap_or(0.0),
+                    dt,
+                    ctx.stream().handle(),
+                ),
+                "flow_step",
+            )?;
+        }
+        Ok(output)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable("elementwise::flow_step_bf16"))
+}
+
 /// The launch, split by whether this build has a MUSA toolkit.
 ///
 /// # Numerics
@@ -188,7 +227,7 @@ fn launch_euler(
     Err(native_unavailable("elementwise::euler_update_bf16"))
 }
 
-/// Multiply a BF16 matrix by a per-channel f32 scale vector.
+/// Multiply a BF16 matrix by a BF16 or f32 per-channel scale vector.
 ///
 /// The activation half of the W8A8 per-channel equalization: the projection's
 /// weight was multiplied by `c` at pack time, so the activation is divided by
@@ -223,7 +262,11 @@ fn require_mul_channels(
     channel_scale: &Tensor,
 ) -> Result<(usize, usize)> {
     let (rows, cols) = require_matrix_bf16(ctx, input, "mul_channels", "input")?;
-    require_dtype_on(ctx, channel_scale, DType::F32, "mul_channels", "channel_scale")?;
+    let scale_dtype = match channel_scale.dtype() {
+        DType::BF16 => DType::BF16,
+        _ => DType::F32,
+    };
+    require_dtype_on(ctx, channel_scale, scale_dtype, "mul_channels", "channel_scale")?;
     if channel_scale.shape().dims() != [cols] {
         return Err(Error::Other(format!(
             "MUSA mul_channels needs a [{cols}] channel scale, got {:?}",
@@ -242,11 +285,16 @@ fn launch_mul_channels(
     rows: usize,
     cols: usize,
 ) -> Result<()> {
+    let launch = if channel_scale.dtype() == DType::BF16 {
+        ffi::custom::apxinf_musa_mul_channels_bf16_scale
+    } else {
+        ffi::custom::apxinf_musa_mul_channels_bf16
+    };
     // SAFETY: shapes, dtypes and one device are established above, and every
     // buffer is owned by a caller `Tensor` that outlives the launch.
     unsafe {
         check_native(
-            ffi::custom::apxinf_musa_mul_channels_bf16(
+            launch(
                 tensor_ptr(input)?,
                 tensor_ptr(channel_scale)?,
                 tensor_ptr(output)?,

@@ -44,6 +44,7 @@ namespace {
 #include "../kernels/custom/activation.cuh"
 #include "../kernels/custom/attention.cuh"
 #include "../kernels/custom/elementwise.cuh"
+#include "../kernels/custom/token_modulation.cuh"
 #include "../kernels/custom/embedding.cuh"
 #include "../kernels/custom/normalization.cuh"
 #include "../kernels/custom/rope.cuh"
@@ -133,7 +134,8 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
   }
   const auto kind = static_cast<Activation>(activation);
   if (kind != Activation::None && kind != Activation::Gelu &&
-      kind != Activation::Silu && kind != Activation::Relu) {
+      kind != Activation::Silu && kind != Activation::Relu && kind != Activation::GeluErf &&
+      (kind != Activation::RoundedBiasGelu || bias == nullptr)) {
     // Reported rather than silently treated as "none": an unknown code reaching
     // here means the safe facade and this ABI disagree about the enum, and
     // computing the identity would look like a successful run.
@@ -143,7 +145,7 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
   // pointer is 16-byte aligned for the load; the arithmetic is the scalar
   // kernel's, so the two agree bit for bit. `[512, 4304]` -- the vision tower's
   // fc1 epilogue -- is `8 * 538` and takes this path.
-  if (cols % 8 == 0 && aligned_to(input, 16) && aligned_to(output, 16) &&
+  if (kind != Activation::GeluErf && cols % 8 == 0 && aligned_to(input, 16) && aligned_to(output, 16) &&
       (bias == nullptr || aligned_to(bias, 16))) {
     const dim3 grid = row_grid(rows, cols / 8);
     const auto* wide_in = static_cast<const __mt_bfloat16*>(input);
@@ -167,7 +169,10 @@ extern "C" musaError_t apxinf_musa_bias_activation_bf16(
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       }
     } else {
-      if (kind == Activation::None) {
+      if (kind == Activation::RoundedBiasGelu) {
+        bias_activation_bf16_vector8_kernel<Activation::RoundedBiasGelu, true>
+            <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
+      } else if (kind == Activation::None) {
         bias_activation_bf16_vector8_kernel<Activation::None, true>
             <<<grid, kThreads, 0, stream>>>(wide_in, wide_bias, wide_out, rows, cols);
       } else if (kind == Activation::Gelu) {
@@ -825,6 +830,20 @@ extern "C" musaError_t apxinf_musa_euler_update_bf16(
   return musaGetLastError();
 }
 
+extern "C" musaError_t apxinf_musa_flow_step_bf16(
+    const void* state, const void* prediction, void* output, int64_t count,
+    float sigma, float dt, musaStream_t stream) {
+  if (state == nullptr || prediction == nullptr || output == nullptr ||
+      count <= 0) {
+    return musaErrorInvalidValue;
+  }
+  flow_step_bf16_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(state),
+      static_cast<const __mt_bfloat16*>(prediction),
+      static_cast<__mt_bfloat16*>(output), count, sigma, dt);
+  return musaGetLastError();
+}
+
 extern "C" musaError_t apxinf_musa_add_position_bf16(
     const void* projection, const void* bias, const void* position, void* output,
     int rows, int cols, int tokens_per_view, musaStream_t stream) {
@@ -853,6 +872,19 @@ extern "C" musaError_t apxinf_musa_mul_channels_bf16(
   mul_channels_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
       static_cast<const __mt_bfloat16*>(input),
       static_cast<const float*>(channel_scale),
+      static_cast<__mt_bfloat16*>(output), rows, cols);
+  return musaGetLastError();
+}
+
+// HOST normalization and layer scales are stored in checkpoint BF16 precision.
+extern "C" musaError_t apxinf_musa_mul_channels_bf16_scale(
+    const void* input, const void* channel_scale, void* output, int rows,
+    int cols, musaStream_t stream) {
+  if (!input || !channel_scale || !output || rows <= 0 || cols <= 0)
+    return musaErrorInvalidValue;
+  mul_channels_bf16_kernel<<<row_grid(rows, cols), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input),
+      static_cast<const __mt_bfloat16*>(channel_scale),
       static_cast<__mt_bfloat16*>(output), rows, cols);
   return musaGetLastError();
 }
@@ -2162,5 +2194,83 @@ extern "C" musaError_t apxinf_musa_quantize_f16_e4m3(
   quantize_f16_e4m3_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
       static_cast<const __half*>(input), static_cast<uint8_t*>(output), count,
       inverse_scale);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_masked_sdpa(const void* q, const void* k,
+    const void* v, const void* mask, void* out, int batch, int queries,
+    int keys, int heads, int dim, float scale, musaStream_t stream) {
+  if (!q || !k || !v || !out || dim <= 0 || (dim > 128 && dim != 640) ||
+      batch <= 0 || heads <= 0 || queries <= 0 || keys <= 0 || batch > INT_MAX / queries / heads)
+    return musaErrorInvalidValue;
+  const auto* query = static_cast<const __mt_bfloat16*>(q);
+  const auto* key = static_cast<const __mt_bfloat16*>(k);
+  const auto* value = static_cast<const __mt_bfloat16*>(v);
+  const auto* allowed = static_cast<const int8_t*>(mask);
+  auto* output = static_cast<__mt_bfloat16*>(out);
+  if (dim == 640) {
+    masked_sdpa_kernel<20><<<batch * queries * heads, 32, 0, stream>>>(
+        query, key, value, allowed, output, queries, keys, heads, dim, scale);
+  } else {
+    masked_sdpa_kernel<4><<<batch * queries * heads, 32, 0, stream>>>(
+        query, key, value, allowed, output, queries, keys, heads, dim, scale);
+  }
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_token_modulation_bf16(
+    const void* input, const void* residual, const void* base, const void* step,
+    void* output, int rows, int width, int groups, int offset, int per_token,
+    musaStream_t stream) {
+  if (!input || !base || !step || !output || rows <= 0 || width <= 0 ||
+      offset < 0 || offset >= groups || (!residual && offset >= groups - 1))
+    return musaErrorInvalidValue;
+  if (width % 8 == 0 &&
+      ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(step) |
+        reinterpret_cast<uintptr_t>(base) |
+        reinterpret_cast<uintptr_t>(output) |
+        reinterpret_cast<uintptr_t>(residual)) &
+       15) == 0) {
+    const auto *x8 = static_cast<const uint4 *>(input);
+    const auto *t8 = static_cast<const uint4 *>(step);
+    const auto *b8 = static_cast<const uint4 *>(base);
+    const auto *u8 = static_cast<const uint4 *>(residual);
+    auto *o8 = static_cast<uint4 *>(output);
+    const dim3 grid = row_grid(rows, width / 8);
+    if (u8)
+      token_modulation8<true><<<grid, kThreads, 0, stream>>>(
+          x8, u8, b8, t8, o8, rows, width / 8, groups, offset, per_token);
+    else
+      token_modulation8<false><<<grid, kThreads, 0, stream>>>(
+          x8, nullptr, b8, t8, o8, rows, width / 8, groups, offset, per_token);
+    return musaGetLastError();
+  }
+  token_modulation_kernel<<<row_grid(rows, width), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(residual),
+      static_cast<const __mt_bfloat16*>(base), static_cast<const __mt_bfloat16*>(step),
+      static_cast<__mt_bfloat16*>(output), rows, width, groups, offset, per_token);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_interleaved_rope_bf16(
+    const void* input, const void* table, void* output,
+    int rows, int heads, int dim, musaStream_t stream) {
+  if (!input || !table || !output || rows <= 0 || heads <= 0 || dim <= 0 || dim % 2)
+    return musaErrorInvalidValue;
+  if (heads > INT_MAX / (dim / 2)) return musaErrorInvalidValue;
+  interleaved_rope_kernel<<<row_grid(rows, heads * (dim / 2)), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const float*>(table),
+      static_cast<__mt_bfloat16*>(output), rows, heads, dim);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_sigmoid_group_gate_bf16(
+    const void* input, const void* logits, void* output, int64_t count,
+    int group_width, musaStream_t stream) {
+  if (!input || !logits || !output || count <= 0 || group_width <= 0)
+    return musaErrorInvalidValue;
+  sigmoid_group_gate_kernel<<<elementwise_grid(count), kThreads, 0, stream>>>(
+      static_cast<const __mt_bfloat16*>(input), static_cast<const __mt_bfloat16*>(logits),
+      static_cast<__mt_bfloat16*>(output), count, group_width);
   return musaGetLastError();
 }

@@ -27,6 +27,11 @@ pub(super) const ACTIVATION_GELU: i32 = 1;
 pub(super) const ACTIVATION_SILU: i32 = 2;
 pub(super) const ACTIVATION_RELU: i32 = 3;
 
+/// Gaussian CDF GELU used by PyTorch's default GELU.
+pub fn gelu_erf_bf16(ctx: &MusaContext, input: &Tensor) -> Result<Tensor> {
+    bias_activation(ctx, input, None, 4)
+}
+
 /// Bias plus the activation selected by `activation`.
 ///
 /// Native: one elementwise kernel on the device, `kernels/custom/activation.cuh`
@@ -128,6 +133,11 @@ pub fn bias_gelu_bf16(
     value: Option<&Tensor>,
 ) -> Result<Tensor> {
     bias_activation(ctx, input, value, ACTIVATION_GELU)
+}
+
+/// GELU after a BF16-rounded bias sum, matching a separate BF16 bias operation.
+pub fn rounded_bias_gelu_bf16(ctx: &MusaContext, input: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    bias_activation(ctx, input, Some(bias), 5)
 }
 
 /// Write bias plus GELU into a caller-provided output.

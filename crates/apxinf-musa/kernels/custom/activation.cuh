@@ -20,6 +20,8 @@ enum class Activation : int {
   Gelu = 1,
   Silu = 2,
   Relu = 3,
+  GeluErf = 4,
+  RoundedBiasGelu = 5,
 };
 
 __global__ void bias_activation_bf16_kernel(const __mt_bfloat16* input,
@@ -42,7 +44,9 @@ __global__ void bias_activation_bf16_kernel(const __mt_bfloat16* input,
          col += stride) {
       float value = __bfloat162float(input[base + col]);
       if (bias != nullptr) value += __bfloat162float(bias[col]);
-      if (activation == Activation::Gelu) value = gelu_tanh(value);
+      if (activation == Activation::RoundedBiasGelu) value = __bfloat162float(__float2bfloat16(value));
+      if (activation == Activation::Gelu || activation == Activation::RoundedBiasGelu) value = gelu_tanh(value);
+      if (activation == Activation::GeluErf) value = 0.5f * value * (1.f + erff(value * 0.7071067811865475f));
       if (activation == Activation::Silu) value = value / (1.0f + apxinf_exp_f(-value));
       if (activation == Activation::Relu) value = fmaxf(value, 0.0f);
       output[base + col] = __float2bfloat16(value);
@@ -141,7 +145,8 @@ __global__ void bias_activation_bf16_vector8_kernel(
     const __mt_bfloat16* input, const __mt_bfloat16* bias,
     __mt_bfloat16* output, int rows, int cols) {
   static_assert(ACTIVATION == Activation::None || ACTIVATION == Activation::Gelu ||
-                    ACTIVATION == Activation::Silu || ACTIVATION == Activation::Relu,
+                    ACTIVATION == Activation::Silu || ACTIVATION == Activation::Relu ||
+                    (ACTIVATION == Activation::RoundedBiasGelu && HAS_BIAS),
                 "unknown activation code");
   const int width = cols / 8;
   const int stride = blockDim.x * gridDim.x;
@@ -159,7 +164,8 @@ __global__ void bias_activation_bf16_vector8_kernel(
       for (int i = 0; i < 8; ++i) {
         float value = __bfloat162float(input_raw.lanes[i]);
         if (HAS_BIAS) value += __bfloat162float(bias_raw.lanes[i]);
-        if (ACTIVATION == Activation::Gelu) value = gelu_tanh(value);
+        if (ACTIVATION == Activation::RoundedBiasGelu) value = __bfloat162float(__float2bfloat16(value));
+        if (ACTIVATION == Activation::Gelu || ACTIVATION == Activation::RoundedBiasGelu) value = gelu_tanh(value);
         if (ACTIVATION == Activation::Silu) value = value / (1.0f + apxinf_exp_f(-value));
         if (ACTIVATION == Activation::Relu) value = fmaxf(value, 0.0f);
         output_raw.lanes[i] = __float2bfloat16(value);

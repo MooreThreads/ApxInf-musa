@@ -190,7 +190,7 @@ fn note_flash_fallback(operation: &str, error: &Error) {
     ONCE.call_once(|| {
         eprintln!(
             "[apxinf] MUSA {operation}: general flash attention failed ({error}); \
-             falling back to the GEMM path."
+             using the fallback attention path."
         );
     });
 }
@@ -975,16 +975,15 @@ fn launch_mha(
                    stride_a: i64,
                    stride_b: i64,
                    stride_c: i64,
-                   alpha: f32,
-                   label: &str|
-     -> Result<()> {
+                   alpha: f32|
+     -> Result<i32> {
         // SAFETY: every operand is a contiguous device allocation whose element
         // type matches what `entry` declares, and whose batch count and leading
         // dimensions are passed explicitly, so mublas reads exactly the
         // elements it is told to. All of them outlive the asynchronous launch
         // on `ctx.stream()`.
         unsafe {
-            check_mublas(entry(
+            Ok(entry(
                 tensor_ptr(a)?,
                 tensor_ptr(b)?,
                 tensor_ptr(c)?,
@@ -1003,14 +1002,10 @@ fn launch_mha(
                 alpha,
                 stream,
             ))
-            .map_err(|message| {
-                crate::error::musa_error(format!("attention::mha_bf16 {label}: {message}"))
-            })?
         }
-        Ok(())
     };
 
-    batched(
+    let status = batched(
         ffi::mublas::apxinf_musa_bf16in_f32out_gemm_batched_colmajor,
         &k_heads,
         &q_heads,
@@ -1026,8 +1021,15 @@ fn launch_mha(
         (rows * head_dim) as i64,
         (rows * rows) as i64,
         scale,
-        "scores",
     )?;
+
+    if status == ffi::mublas::MUBLAS_STATUS_NOT_IMPLEMENTED && (1..=128).contains(&head_dim) {
+        return launch_masked_sdpa(
+            ctx, q, k, v, None, output, batches, rows, rows, heads, head_dim, scale,
+        );
+    }
+    check_mublas(status)
+        .map_err(|e| crate::error::musa_error(format!("attention::mha_bf16 scores: {e}")))?;
 
     // Softmax over the key axis, which is the contiguous one in this layout.
     let score_rows = as_i32("score rows", batch_heads * rows)?;
@@ -1047,7 +1049,7 @@ fn launch_mha(
 
     // `O^T = V^T @ P^T`, no transposes.
     let out_heads = f32_tensor(ctx, &[batch_heads, rows, head_dim])?;
-    batched(
+    let status = batched(
         ffi::mublas::apxinf_musa_f32_gemm_batched_colmajor,
         &v_heads,
         &scores,
@@ -1063,8 +1065,9 @@ fn launch_mha(
         (rows * rows) as i64,
         (rows * head_dim) as i64,
         1.0,
-        "values",
     )?;
+    check_mublas(status)
+        .map_err(|e| crate::error::musa_error(format!("attention::mha_bf16 values: {e}")))?;
 
     // Back out of the head-major layout, and back to BF16: this is the one
     // `permute` call whose destination is the operator's output.
@@ -1654,6 +1657,152 @@ pub fn try_gr00t_vision_e4m3(
             activation_scale,
         );
         Ok(None)
+    }
+}
+
+/// Batched SDPA on contiguous [batch*tokens,heads,dim] BF16 inputs. The
+/// optional device I8 mask is [batch,queries,keys], with nonzero meaning keep.
+pub fn masked_sdpa_bf16(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    batch: usize,
+    mask: Option<&Tensor>,
+    scale: f32,
+) -> Result<Tensor> {
+    sdpa_with_output(ctx,q,k,v,batch,mask,scale,None)
+}
+
+/// Evaluate disjoint query ranges directly into a single contiguous output buffer.
+pub fn prefix_sdpa_bf16(
+    ctx: &MusaContext, q: &Tensor, k: &Tensor, v: &Tensor,
+    groups: &[(usize,usize)], heads: usize, dim: usize, scale: f32,
+) -> Result<Tensor> {
+    let width = heads.checked_mul(dim).ok_or_else(|| Error::Other("prefix SDPA width overflow".into()))?;
+    let qrows=q.shape().dims();
+    if qrows.len()!=2 || qrows[1]!=width { return Err(Error::Other("invalid prefix SDPA shape".into())); }
+    let out=bf16_tensor(ctx,qrows)?;
+    let mut start=0;
+    for &(end,keys) in groups {
+        if end<start || end>qrows[0] { return Err(Error::Other("invalid prefix SDPA range".into())); }
+        if end==start {continue;}
+        let rows=end-start;
+        let view=|x,begin,n| -> Result<Tensor> {
+            super::elementwise::contiguous_rows(ctx,x,begin,n)?.reshape(vec![n,heads,dim])
+        };
+        let dst=view(&out,start,rows)?;
+        sdpa_with_output(ctx,&view(q,start,rows)?,&view(k,0,keys)?,&view(v,0,keys)?,
+                         1,None,scale,Some(dst))?;
+        start=end;
+    }
+    if start!=qrows[0] { return Err(Error::Other("incomplete prefix SDPA range".into())); }
+    Ok(out)
+}
+
+fn sdpa_with_output(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    batch: usize,
+    mask: Option<&Tensor>,
+    scale: f32,
+    output: Option<Tensor>,
+) -> Result<Tensor> {
+    let (qt, heads, dim) = require_3d_bf16(ctx, q, "masked_sdpa", "q")?;
+    let (kt, kh, kd) = require_3d_bf16(ctx, k, "masked_sdpa", "k")?;
+    let vs = require_3d_bf16(ctx, v, "masked_sdpa", "v")?;
+    if batch == 0
+        || qt == 0
+        || kt == 0
+        || heads == 0
+        || !scale.is_finite()
+        || !matches!(dim, 1..=128 | 640)
+        || qt % batch != 0
+        || kt % batch != 0
+        || (heads, dim) != (kh, kd)
+        || vs != (kt, kh, kd)
+    {
+        return Err(Error::Other("invalid masked SDPA geometry or scale".into()));
+    }
+    let queries = qt / batch;
+    let keys = kt / batch;
+    if let Some(mask) = mask {
+        require_output_dtype_tensor(
+            ctx,
+            mask,
+            &[batch, queries, keys],
+            DType::I8,
+            "masked_sdpa",
+            "mask",
+        )?;
+    }
+    let out = match output { Some(t) => t, None => bf16_tensor(ctx, &[qt, heads, dim])? };
+    #[cfg(apxinf_musa_available)]
+    {
+        // HOST experts (D128) and its two image encoders use the same
+        // token-major layout as GR00T's general muDNN flash descriptor.
+        if mask.is_none()
+            && matches!((heads, dim), (24, 128) | (12, 64) | (16, 72))
+            && scale == (dim as f32).sqrt().recip()
+            && bf16_sdpa_mode() != Bf16SdpaMode::Legacy
+        {
+            match launch_general_flash_bf16(
+                ctx, q, k, v, batch, heads, heads, queries, keys, dim, false, &out,
+            ) {
+                Ok(()) => return Ok(out),
+                Err(err) => note_flash_fallback("unmasked SDPA", &err),
+            }
+        }
+        launch_masked_sdpa(
+            ctx, q, k, v, mask, &out, batch, queries, keys, heads, dim, scale,
+        )?;
+        Ok(out)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    {
+        let _ = out;
+        Err(native_unavailable("attention::masked_sdpa"))
+    }
+}
+
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_masked_sdpa(
+    ctx: &MusaContext,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    out: &Tensor,
+    batch: usize,
+    queries: usize,
+    keys: usize,
+    heads: usize,
+    dim: usize,
+    scale: f32,
+) -> Result<()> {
+    let int = |name, value| checked_i32("masked_sdpa", name, value);
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_masked_sdpa(
+                tensor_ptr(q)?,
+                tensor_ptr(k)?,
+                tensor_ptr(v)?,
+                optional_tensor_ptr(mask)?,
+                tensor_ptr(out)?,
+                int("batch", batch)?,
+                int("queries", queries)?,
+                int("keys", keys)?,
+                int("heads", heads)?,
+                int("dim", dim)?,
+                scale,
+                ctx.stream().handle(),
+            ),
+            "attention::masked_sdpa",
+        )
     }
 }
 

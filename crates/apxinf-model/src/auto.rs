@@ -86,6 +86,10 @@ pub struct LoadOptions {
     /// Sum of token capacities across retained d3 text profiles. `None` uses
     /// the d3 runtime's safe default. A single request may exceed the budget.
     pub d3_text_profile_token_budget: Option<usize>,
+    /// Override the released HOST action chunk length for a fixed runner.
+    pub host_action_horizon: Option<usize>,
+    /// Cache HOST time conditioning, write grouped SDPA directly, and select the MP22 FFN tile.
+    pub host_optimize: Option<bool>,
     /// Serve fewer camera views than the checkpoint declares.
     pub num_views: Option<usize>,
     /// Explicit architecture config, overriding any on-disk `config.json`.
@@ -624,6 +628,9 @@ impl AutoModel {
         }
 
         register_builtin_models();
+        if let Some(factory) = registry::native(model_name) {
+            return factory(path, device, options);
+        }
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
@@ -908,7 +915,8 @@ fn supports_model_variant(model_name: &str, device: Device) -> bool {
             | "cuda_cosmos_policy"
             | "minimax-h3-image"
             | "cuda_minimax_h3_image"
-    ) || matches!(device, Device::Metal(_))
+    ) || (family_name(model_name) == "host" && matches!(device, Device::Musa(_)))
+        || matches!(device, Device::Metal(_))
 }
 #[cfg(test)]
 mod tests {
