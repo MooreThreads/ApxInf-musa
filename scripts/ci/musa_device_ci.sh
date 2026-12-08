@@ -12,7 +12,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$repo_root"
+cd "$repo_root" || exit 2
 
 missing=()
 for var in MUSA_PATH APXINF_MUSA_ARCH APXINF_PERF_ROOT APXINF_PERF_ASSETS PYTHON; do
@@ -143,7 +143,8 @@ if [[ "$MODE" == "full" || "$MODE" == "smoke" ]]; then
     "$PYTHON" -m pip install -e python/apxinf --no-deps >/dev/null
     "$PYTHON" -m pip install --force-reinstall --no-deps "$WHEEL" >/dev/null
     install -m 0644 "$WHEEL" "$ART_DIR/"
-    export ARTIFACT_WHEEL="$ART_DIR/$(basename "$WHEEL")"
+    ARTIFACT_WHEEL="$ART_DIR/$(basename "$WHEEL")"
+    export ARTIFACT_WHEEL
     SO=$("$PYTHON" - <<'PY'
 import pathlib
 import apxinf_py
@@ -153,7 +154,8 @@ PY
 )
     if [[ -n "$SO" && -f "$SO" ]]; then
         install -m 0644 "$SO" "$ART_DIR/"
-        export ARTIFACT_SO="$ART_DIR/$(basename "$SO")"
+        ARTIFACT_SO="$ART_DIR/$(basename "$SO")"
+        export ARTIFACT_SO
     fi
 fi
 

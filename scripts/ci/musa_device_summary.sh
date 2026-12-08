@@ -4,7 +4,7 @@
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$repo_root"
+cd "$repo_root" || exit 2
 PYTHON=${PYTHON:-python3}
 PERF_ROOT=${APXINF_PERF_ROOT:-}
 DATE=${DATE:-$(date +%F)}

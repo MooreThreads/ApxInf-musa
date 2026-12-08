@@ -558,8 +558,9 @@ gate that needs no MUSA toolkit and no device:
   with torch-backed cases in a separate job.
 
 `musa-wheel.yml` builds the PyO3 wheel against the inert no-device
-configuration, imports it and links the CLI. `workflow-lint.yml` runs
-actionlint and advisory shellcheck.
+configuration, verifies its payload and links the CLI; importing the binding
+requires the MUSA toolkit, so it is covered by the device smoke job.
+`workflow-lint.yml` runs actionlint and advisory shellcheck.
 
 Run the same stages locally with `bash scripts/ci/musa_small_ci.sh all`. On a
 machine with a MUSA toolkit installed, `--with-toolkit` also runs the MUSA

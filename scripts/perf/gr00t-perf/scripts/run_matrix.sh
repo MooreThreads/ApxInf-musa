@@ -33,7 +33,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-cd "$ROOT"
+cd "$ROOT" || exit 2
 
 PERF=${APXINF_PERF_ROOT:-$ROOT/devlocal/performance}/gr00t-perf
 HARNESS="$ROOT/scripts/perf/gr00t-perf"

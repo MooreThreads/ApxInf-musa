@@ -13,12 +13,16 @@ no kernel.
 | Workflow | Triggers | What it holds |
 | --- | --- | --- |
 | `musa-cpu.yml` | every PR, push to `musa-dev`, dispatch, weekly | repository checks, shell syntax, Python byte-compilation, `cargo check` (workspace, `--features musa`, all targets), linking build, CPU tests, Python 3.10/3.12 tests, torch-backed tests |
-| `musa-wheel.yml` | PRs touching crates/python/Cargo, push, dispatch | inert MUSA wheel build, `import apxinf_py`, `cargo build -p apxinf --bins`, wheel artifact |
+| `musa-wheel.yml` | PRs touching crates/python/Cargo, push, dispatch | inert MUSA wheel build, payload verification, `cargo build -p apxinf --bins`, wheel artifact |
 | `workflow-lint.yml` | `.github/**` and shell changes, push, dispatch | actionlint; shellcheck runs advisory (`continue-on-error`) |
 | existing backend/model workflows | their own paths, push, dispatch | cuda-new layering, MLX feature isolation, serving/audio/PI0.5/Qwen-Drive contracts |
 
 Every job has `permissions: contents: read`, a `timeout-minutes`, and a
 concurrency group that cancels superseded PR runs.
+
+The inert binding cannot be imported without the MUSA toolkit (`musaSetDevice`
+is resolved at import), so the wheel job verifies packaging instead; the
+device smoke job checks runtime import once a toolkit is present.
 
 Deliberately **not** in hosted CI:
 

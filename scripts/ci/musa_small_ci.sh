@@ -28,7 +28,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "$repo_root"
+cd "$repo_root" || exit 2
 
 python_bin="${PYTHON:-python3}"
 toolkit_mode="auto" # auto | no | yes
@@ -143,16 +143,16 @@ run_rust_checks() {
 
 run_rust_tests() {
     echo "== rust cpu tests (toolkit-independent crates)"
-    cargo test --locked -p apxinf-core -p apxinf-cpu -p apxinf-loader -p apxinf-model -p apxinf-tokenizer --lib
+    cargo test --locked -p apxinf-core -p apxinf-cpu -p apxinf-loader -p apxinf-model -p apxinf-tokenizer --lib -- --test-threads=1
 
     echo "== apxinf-musa device-free integration tests"
-    cargo test --locked -p apxinf-musa --test arch_gate --test backend_parity --test vendor_tree
+    cargo test --locked -p apxinf-musa --test arch_gate --test backend_parity --test vendor_tree -- --test-threads=1
 
     if toolkit_available; then
         run_counted_tests "apxinf-musa runtime host tests" \
-            cargo test --locked -p apxinf-musa --lib
+            cargo test --locked -p apxinf-musa --lib -- --test-threads=1
         run_counted_tests "apxinf-model musa_pi05 tests" \
-            cargo test --locked -p apxinf-model --features musa --lib musa_pi05::
+            cargo test --locked -p apxinf-model --features musa --lib musa_pi05:: -- --test-threads=1
     else
         echo "== skipping MUSA runtime host tests: no toolkit (their test binaries link musart/mublas)"
     fi

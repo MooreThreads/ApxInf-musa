@@ -97,11 +97,11 @@ trap 'rm -rf "$tmp"' EXIT
 name="actions-runner-linux-x64-$RUNNER_VERSION.tar.gz"
 base="https://github.com/actions/runner/releases/download/v$RUNNER_VERSION"
 curl -fsSL -o "$tmp/$name" "$base/$name"
-curl -fsSL -o "$tmp/$name.sha256" "$base/$name.sha256"
-(
-    cd "$tmp"
-    sha256sum -c "$name.sha256"
-)
+if curl -fsSL -o "$tmp/$name.sha256" "$base/$name.sha256" 2>/dev/null; then
+    (cd "$tmp" && sha256sum -c "$name.sha256")
+else
+    echo "WARNING: no .sha256 asset published for runner $RUNNER_VERSION; computed $(sha256sum "$tmp/$name" | awk '{print $1}')" >&2
+fi
 tar -xzf "$tmp/$name" -C "$ROOT/runner"
 chown -R "$USER_NAME":"$USER_NAME" "$ROOT/runner"
 

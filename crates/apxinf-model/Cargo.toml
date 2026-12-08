@@ -134,3 +134,11 @@ required-features = ["cuda"]
 [[example]]
 name = "clef_decision_index"
 required-features = ["mlx"]
+
+[[example]]
+name = "hip_gr00t_stage_dump"
+required-features = ["hip"]
+
+[[example]]
+name = "hip_gr00t_bench"
+required-features = ["hip"]

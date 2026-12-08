@@ -9,8 +9,6 @@
 # runner user (the installer prints the exact command).
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-
 ROOT=${ROOT:-/srv/apxinf-ci}
 USER_NAME=${USER_NAME:-apxinf-ci}
 SOURCE_HOME=${SOURCE_HOME:-/home/dev}
