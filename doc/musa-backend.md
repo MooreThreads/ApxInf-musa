@@ -6,13 +6,123 @@ the current CUDA runtime is `apxinf-cuda-new`, and MUSA owns its allocation,
 stream, tensor, workspace and graph contracts through `musaMalloc`, `musart`
 and `mublas`.
 
-PI0.5 and GR00T N1.7 reach it through backend-native ports under
-`crates/apxinf-model/src/musa_pi05/` and `musa_gr00t/`. The ports copy what they
-need instead of importing a CUDA family; an upstream change to a CUDA family
-cannot alter a MUSA port's numbers. `musa_qwen3vl/` is a standalone experimental
-executor (`Qwen3VlMusaExecutor::load`), not wired into `AutoModel`, the CLI or
-the Python binding, so Qwen3-VL 2B has no MUSA entry point yet; graph capture
-and GPU token sampling are also unsupported.
+PI0.5, π0-FAST and GR00T reach it through `crates/apxinf-model/src/musa_pi05/`,
+`crates/apxinf-model/src/musa_pi0fast/` and `crates/apxinf-model/src/musa_gr00t/`,
+backend-native ports that **copy** what they need instead of sharing the CUDA
+families' code. That placement is the rule in
+[model-layer-architecture](model-layer-architecture.md#where-backend-native-model-code-lives),
+and it is what makes an upstream change to a CUDA family unable to alter the
+MUSA port's numbers. `musa_qwen3vl/` is a standalone experimental executor
+(`Qwen3VlMusaExecutor::load`), not wired into `AutoModel`, the CLI or the Python
+binding, so Qwen3-VL 2B has no MUSA entry point yet; graph capture and GPU token
+sampling are also unsupported.
+
+What is measured on M1000 (mp_22), PI0.5 BF16, 2 views, H = 10, 10 flow steps,
+against the `torch-eager-gold.v1` bundle recorded on Orin:
+
+| | captured graph | eager |
+|---|---|---|
+| p50, 15 samples after 3 warm-ups | 507.6 ± 1.3 ms | 512.6 ± 9.5 ms |
+| vs Orin `raw_actions` | cosine 0.99995867, max abs 0.0128611 | same |
+
+Both policies are bit-identical to each other, and repeated replays are
+bit-identical to the first. Read the numbers with
+[the benchmark caveats](#measuring-a-change) below; they move with host load,
+which is why every figure here names the run it came from.
+
+π0-FAST is BF16 only: `auto` and `bf16` resolve to the same compute path, and
+the family refuses FP8 because its argmax decoder has no error budget for a
+guessed activation scale.
+
+It has no prepared or captured execution, matching `pi0fast` on CUDA: `prepare`
+returns an error, every request takes the eager traversal, and `load` rejects
+`execution=require-graph` instead of silently ignoring it. A fixed-shape plan
+would be keyed on the prompt token count, and the policy's prompt
+(`Task: …, State: …`) changes length from frame to frame, so the plan would be
+rebuilt whenever the state string does. The graph saved single-digit
+milliseconds on a ~500 ms request, which does not pay for that machinery.
+
+Measured on M1000 (mp_22), π0-FAST BF16, 2 views, 40-token prompt, through the
+Python binding's policy entry point on a random frame. A random frame never
+emits the FAST terminator, so the stop rows use the stream's own ids:
+
+| measurement | eager |
+|---|---|
+| `stop_token` on the 1st id (prefix only), p50 of 20 | 0.392 s |
+| `stop_token` on the 8th id, p50 of 20 | 0.75 s |
+| whole 256-id budget, p50 of 5 | 13.79 s |
+
+These were taken with an ad-hoc same-process harness, so read them with
+[the benchmark caveats](#measuring-a-change) below; the eager path has not
+changed since. The 40-token prompt is the benchmark's fixed frame, not the
+policy's real prompt: the policy's `Task: …, State: …` prompts run
+133–149 tokens. At 140 tokens the prefix-only path is 0.417 s p50 of 20 on the
+same harness; the difference from the 40-token row is prefill rows, not decode.
+
+An idle decode step is about 52.5 ms, and most of that is the 18-layer GEMMs,
+not attention: the attention loop stops at the valid KV length, so a step at
+depth `d` costs `ceil(d / 64)` tiles of 64 rows -- 31 µs of attention per call
+at one valid row and 217 µs at the 808-row capacity on the M1000. The decode
+cache is reserved at full capacity and narrowed on the host to the rows written
+so far, because the eager path hands attention exactly the buffer it should
+read.
+
+`stop_token_ends_the_decode_early` in `crates/apxinf-model/tests/pi0fast_musa.rs`
+checks that the stream stops on the first id and on a mid-stream id, after as
+many steps as there are ids before it.
+
+The decoded stream is checked against a PyTorch reference rather than only
+against a second run of the port. `scripts/pi0fast_torch_reference.py` loads the
+same checkpoint into `transformers'` PaliGemma and runs the FAST recipe: the
+SigLIP patch projection at FP32 from the checkpoint's own tensors (the port
+uploads those F32 tensors unchanged; converting the model to BF16 first and
+widening the weight back would run a rounded one), with the tower, projector and
+Gemma stack at the checkpoint's BF16, image embeddings unscaled and
+prompt/generated ids scaled by `bf16(sqrt(2048))`, the two-view prefix, and the
+pruned action window under the upstream `torch.argmax` rule (the first maximum
+wins a tie). The checkpoint stores those three patch tensors as F32 and they are
+not on the BF16 grid, so the reference keeps the originals rather than a
+rounded-then-widened-back copy; on this frame that leaves the ids unchanged,
+but the code no longer depends on the rounding being harmless.
+
+The port's own argmax keeps the higher index on an exact tie, as the CUDA kernel
+does, so the two rules can disagree in principle. On the recorded stream they do
+not: the reference has no ties, and the port's single tie (step 3, between
+255686 and 255689) resolves to the id the reference ranks strictly highest.
+
+The reference's 256-token output is checked in as
+`crates/apxinf-model/tests/fixtures/pi0fast_reference_smoke.json`, together with
+the checkpoint's SHA-256 and the command that produced it; the script also
+asserts its hand-built config against the checkpoint's LeRobot `config.json`
+(variant, resolution, empty-camera count, action budget). The port reproduces
+the stream id for id over the first 146 steps and then forks. Step 146 is
+numerically undecidable in BF16, not a port bug: running the same `transformers`
+model with a `DynamicCache` instead of recomputing the prefix (`--decode cache`)
+leaves the recompute stream at exactly step 146, and the port agrees with both
+references up to that step. At 146 the three orders pick three ids from one
+top-3 cluster (255693 for recompute, 255692 for the cache, pad for the port)
+whose spread is at most 0.19; the cache's own top two there are exactly tied.
+`matches_the_torch_eager_reference_token_for_token` therefore pins the first
+128 ids -- well before that fork -- and the fixture still carries the whole
+budget; `scripts/pi0fast_musa_compare.py --compare-tokens 256` prints where the
+fork lands.
+
+The window's `|` terminator is 235371, and the from-zero stream on the
+synthetic prompt never emits it. `terminator_ends_the_stream_at_the_reference_step_and_a_limit_shortens_it`
+therefore uses a second fixture recorded from a real LIBERO frame, with the
+prompt teacher-forced: the policy's prompt for that episode plus `Action: `
+plus the reference's own first 21 action ids. Decoding from there, the
+reference emits `|` on its second generated token; the from-zero run that
+supplied the seed reached `|` at its 23rd generated token, inside the 12-30
+range real requests terminate in. The port reproduces the short teacher-forced
+stream exactly. `pi0fast_terminator_trace.txt` records every step's top two and
+gap (0.039 at step 0, 6.16 at the terminator), so the margins behind that
+comparison are auditable instead of asserted. The same test pins the CUDA
+`max_new_tokens` rule: a budget ending one token before `|` cannot emit it, one
+more step includes it, and 0/257 are rejected. `stop_token_ends_the_decode_early`
+covers the same seam on the synthetic frame. Both fixtures record the exact
+command and the checkpoint/frame digests; `scripts/pi0fast_musa_compare.py`
+replays them through the Python binding, including the image-backed one.
 
 ## Enabling it
 

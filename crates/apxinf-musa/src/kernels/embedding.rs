@@ -1,6 +1,6 @@
 //! Embedding operator contracts.
 
-use apxinf_core::{Error, Result, Tensor};
+use apxinf_core::{DType, Error, Result, Tensor};
 
 use super::contracts::{
     bf16_output, matrix_tensor, require_matrix_bf16, require_optional_vector_bf16,
@@ -79,6 +79,39 @@ pub fn lookup_bf16_into(
     output: &mut Tensor,
     tokens: usize,
 ) -> Result<()> {
+    lookup_bf16_into_impl(ctx, table, ids, output, tokens, true)
+}
+
+/// Same gather for ids this crate produced itself.
+///
+/// The π0-FAST decode loop feeds its own argmax output -- already remapped into
+/// the table's rows -- straight back in. Re-reading those ids to host-check them
+/// would put a device-to-host round trip inside every generated token, which
+/// dominates an m=1 step, so this entry point skips the check.
+///
+/// # Safety
+///
+/// Every id in the first `tokens` entries of `ids` must be `< table.rows`. The
+/// kernel indexes `table[ids[token] * width + col]` without a bounds check, so
+/// an out-of-range id is an out-of-bounds device read.
+pub unsafe fn lookup_bf16_into_trusted(
+    ctx: &MusaContext,
+    table: &Tensor,
+    ids: &MusaBuffer,
+    output: &mut Tensor,
+    tokens: usize,
+) -> Result<()> {
+    lookup_bf16_into_impl(ctx, table, ids, output, tokens, false)
+}
+
+fn lookup_bf16_into_impl(
+    ctx: &MusaContext,
+    table: &Tensor,
+    ids: &MusaBuffer,
+    output: &mut Tensor,
+    tokens: usize,
+    check_ids: bool,
+) -> Result<()> {
     let (vocab, width) = require_matrix_bf16(ctx, table, "embedding lookup", "table")?;
     if tokens == 0 {
         return Err(Error::Other(
@@ -101,7 +134,7 @@ pub fn lookup_bf16_into(
         )));
     }
     require_output_matrix(ctx, output, tokens, width, "embedding lookup", "out")?;
-    launch_lookup(ctx, table, ids, output, tokens, width, vocab)
+    launch_lookup(ctx, table, ids, output, tokens, width, vocab, check_ids)
 }
 
 /// The bf16 value `sqrtf(width)` rounds to, as an f32.
@@ -132,21 +165,25 @@ fn scaled_sqrt_bf16(width: usize) -> f32 {
 /// embedding row downstream.
 ///
 /// # Why the check is conditional
-/// It is a **host round trip inside the model's execution**, which
+/// The `is_capturing()` term belongs to the **PI0.5 shared path**, not to a
+/// graph mode π0-FAST once had: π0-FAST is eager-only and enters through
+/// [`lookup_bf16_into_trusted`], so for it `check_ids` is always false and the
+/// guard is never reached. PI0.5 calls [`lookup_bf16_into`] (`check_ids` true)
+/// and still captures, so it is the only reason this branch exists.
+///
+/// The check is a **host round trip inside the model's execution**, which
 /// `doc/model-execution-wiring.md`'s residency gate forbids between the public
 /// inputs and the outputs, and a synchronous device-to-host copy cannot appear
-/// inside a capture region at all. So it runs on every traversal **outside**
-/// one -- which includes the prepare pass `ExecutionSession::prepare` runs before
-/// `musaStreamBeginCapture`, on the same stream and the same buffers, so a
-/// prepared plan does validate the ids its buffers hold at preparation time.
+/// inside a capture region at all. PI0.5 therefore runs the check during
+/// preparation -- before `musaStreamBeginCapture`, on the same stream and
+/// buffers -- so its prepared plan does validate the ids the buffers hold.
 ///
-/// What it cannot do is re-validate at replay: a graph owns no host code, so a
-/// caller that overwrites the id buffer afterwards and replays is unguarded
-/// here. That is why the model layer checks ids where it publishes them
-/// (`pi05/model_runner/runner.rs::validate_token_ids`), on every request, and
-/// that check -- not this one -- is what keeps a replayed plan safe.
-/// `graph::is_capturing()` is the seam between the two: it is set only between
-/// `musaStreamBeginCapture` and `musaStreamEndCapture`.
+/// A plan is replayed only by those PI0.5 models, and the validity of its ids
+/// is checked by the model layer where it publishes them
+/// (`pi05/model_runner/runner.rs::validate_token_ids` and the π0-FAST frontend's
+/// `device_tokens`), on every request. That check -- not this one -- is what
+/// keeps a prepared plan safe. `graph::is_capturing()` is the seam: it is set
+/// only between `musaStreamBeginCapture` and `musaStreamEndCapture`.
 #[cfg(apxinf_musa_available)]
 fn launch_lookup(
     ctx: &MusaContext,
@@ -156,8 +193,11 @@ fn launch_lookup(
     tokens: usize,
     width: usize,
     vocab: usize,
+    check_ids: bool,
 ) -> Result<()> {
-    if !crate::workspace::is_capturing() {
+    // PI0.5 capture seam (see the doc above); π0-FAST always arrives through
+    // `lookup_bf16_into_trusted`, i.e. with `check_ids == false`.
+    if check_ids && !crate::workspace::is_capturing() {
         let mut raw = vec![0u8; tokens * std::mem::size_of::<u32>()];
         ids.copy_to_host(&mut raw)
             .map_err(|message| Error::Other(format!("MUSA embedding lookup ids: {message}")))?;
@@ -202,6 +242,7 @@ fn launch_lookup(
     _tokens: usize,
     _width: usize,
     _vocab: usize,
+    _check_ids: bool,
 ) -> Result<()> {
     Err(native_unavailable("embedding::lookup_bf16"))
 }
@@ -318,6 +359,148 @@ fn launch_position(
     Err(native_unavailable("embedding::add_position_bf16"))
 }
 
+/// Add a per-position bias to an FP32 projection, rounding to BF16 once.
+///
+/// PI0-FAST's SigLIP patch embedding is FP32 end to end: the projection is the
+/// raw `[-1, 1]` pixels against the checkpoint's FP32 patch weights, and the
+/// position table and bias stay FP32 too. Only the result is BF16, because the
+/// vision tower that consumes it is BF16. This is that epilogue: `projection +
+/// position[row % tokens_per_view] + bias`, all in f32, rounded once.
+pub fn add_position_f32_bf16(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    tokens_per_view: usize,
+) -> Result<Tensor> {
+    let dims = projection.shape().dims();
+    let [rows, cols] = dims else {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects a 2-D projection, got {dims:?}"
+        )));
+    };
+    let mut output = matrix_tensor(ctx, *rows, *cols, bf16_output(ctx, *rows, *cols)?);
+    add_position_f32_bf16_into(ctx, projection, bias, position, &mut output, tokens_per_view)?;
+    Ok(output)
+}
+
+/// Write the FP32 position-added projection into a caller-provided BF16 output.
+pub fn add_position_f32_bf16_into(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    output: &mut Tensor,
+    tokens_per_view: usize,
+) -> Result<()> {
+    let dims = projection.shape().dims();
+    let expected = apxinf_core::Device::Musa(ctx.device_id());
+    if projection.dtype() != DType::F32 || dims.len() != 2 || projection.device() != expected {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects an FP32 [rows, cols] projection on {expected}, \
+             got {} {:?} on {}",
+            projection.dtype(),
+            dims,
+            projection.device()
+        )));
+    }
+    let (rows, cols) = (dims[0], dims[1]);
+    if tokens_per_view == 0 || rows % tokens_per_view != 0 {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding needs tokens_per_view dividing {rows} rows, got \
+             {tokens_per_view}"
+        )));
+    }
+    let position_dims = position.shape().dims();
+    let position_ok = match position_dims {
+        [tokens, width] => *tokens == tokens_per_view && *width == cols,
+        [one, tokens, width] => *one == 1 && *tokens == tokens_per_view && *width == cols,
+        _ => false,
+    };
+    if position.dtype() != DType::F32 || position.device() != expected || !position_ok {
+        return Err(Error::Other(format!(
+            "MUSA FP32 position embedding expects an F32 [{tokens_per_view}, {cols}] or \
+             [1, {tokens_per_view}, {cols}] position table on {expected}, got {} {:?} on {}",
+            position.dtype(),
+            position_dims,
+            position.device()
+        )));
+    }
+    if let Some(bias) = bias {
+        let bias_dims = bias.shape().dims();
+        if bias.dtype() != DType::F32 || bias.device() != expected || bias_dims != [cols] {
+            return Err(Error::Other(format!(
+                "MUSA FP32 position embedding expects an F32 [{cols}] bias on {expected}, got {} \
+                 {:?} on {}",
+                bias.dtype(),
+                bias_dims,
+                bias.device()
+            )));
+        }
+    }
+    require_output_matrix(ctx, output, rows, cols, "FP32 position embedding", "out")?;
+    launch_position_f32_bf16(
+        ctx,
+        projection,
+        bias,
+        position,
+        output,
+        rows,
+        cols,
+        tokens_per_view,
+    )
+}
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_position_f32_bf16(
+    ctx: &MusaContext,
+    projection: &Tensor,
+    bias: Option<&Tensor>,
+    position: &Tensor,
+    output: &Tensor,
+    rows: usize,
+    cols: usize,
+    tokens_per_view: usize,
+) -> Result<()> {
+    let rows = checked_i32("FP32 position embedding", "rows", rows)?;
+    let cols = checked_i32("FP32 position embedding", "cols", cols)?;
+    let tokens_per_view =
+        checked_i32("FP32 position embedding", "tokens_per_view", tokens_per_view)?;
+    // SAFETY: shapes, dtypes and one device are established by the caller; the
+    // buffers outlive the asynchronous launch on `ctx.stream()`.
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_add_position_f32_bf16(
+                tensor_ptr(projection)?,
+                optional_tensor_ptr(bias)?,
+                tensor_ptr(position)?,
+                tensor_ptr(output)?,
+                rows,
+                cols,
+                tokens_per_view,
+                ctx.stream().handle(),
+            ),
+            "FP32 position embedding",
+        )
+    }
+}
+
+#[cfg(not(apxinf_musa_available))]
+#[allow(clippy::too_many_arguments)]
+fn launch_position_f32_bf16(
+    _ctx: &MusaContext,
+    _projection: &Tensor,
+    _bias: Option<&Tensor>,
+    _position: &Tensor,
+    _output: &Tensor,
+    _rows: usize,
+    _cols: usize,
+    _tokens_per_view: usize,
+) -> Result<()> {
+    Err(native_unavailable("embedding::add_position_f32_bf16"))
+}
+
 // ── FP16 embedding (not ported) ──────────────────────────────────────────
 
 /// Gather rows from an FP16 embedding table by device-resident ids.
@@ -347,14 +530,17 @@ pub fn add_position_f16(
 mod tests {
     //! Device tests for the embedding kernels.
     //!
-    //! The replay harness covers `embedding.lookup_bf16` on the real 1.05 GB
-    //! table with the recorded ids, and it comes out bit-identical -- which is
-    //! the strongest statement available about the multiplier, since a
-    //! `sqrtf(width)` instead of `bf16(sqrt(width))` would move 542 of those
-    //! 20480 elements. What it cannot reach is the **refusal**: the recorded
-    //! ids are all inside the table, so the branch that rejects an out-of-range
-    //! one has no reference to be compared against. That is what this checks,
-    //! along with the gather itself on a table small enough to write down.
+    //! The eager π0-FAST device test runs `embedding.lookup_bf16` against the
+    //! real 1.05 GB table with the checkpoint's weights, and the result is
+    //! bit-identical over all 20480 recorded elements -- the strongest
+    //! statement available about the multiplier, since `sqrtf(width)` instead
+    //! of `bf16(sqrt(width))` would move 542 of them (the kernel source records
+    //! that measurement in `kernels/custom/embedding.cuh`). What that path
+    //! cannot reach is the **refusal**:
+    //! every id the model emits is inside the table, so the branch that rejects
+    //! an out-of-range one has no reference to be compared against. That is what
+    //! this checks, along with the gather itself on a table small enough to
+    //! write down.
     //!
     //! `add_position_bf16` gets the same treatment from the other side: its
     //! `position` operand is checked by hand (two ranks, so `require_matrix_bf16`
@@ -490,5 +676,55 @@ mod tests {
             "unhelpful refusal: {error}"
         );
         println!("  position embedding refused: {error}");
+    }
+
+    fn upload_f32(ctx: &MusaContext, host: &[f32], dims: &[usize]) -> Tensor {
+        let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+        let buffer = MusaBuffer::alloc_on(ctx, bytes.len()).expect("allocate f32 operand");
+        buffer.copy_from_host(&bytes).expect("upload f32 operand");
+        buffer
+            .as_tensor(Shape::new(dims.to_vec()), DType::F32)
+            .expect("view as f32")
+    }
+
+    /// `add_position_f32_bf16`: FP32 projection plus a per-view position row
+    /// and an optional bias, rounded once to BF16 per element.
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn add_position_f32_bf16_adds_both_tables_and_rounds_once() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        let (tokens_per_view, views, cols) = (4usize, 2usize, 6usize);
+        let rows = tokens_per_view * views;
+        let projection = values(rows * cols, 0x1234_5678);
+        let position = values(tokens_per_view * cols, 0x0f0f_2222);
+        let bias = values(cols, 0x7777_1234);
+        let projection_device = upload_f32(&ctx, &projection, &[rows, cols]);
+        let position_device = upload_f32(&ctx, &position, &[tokens_per_view, cols]);
+        let bias_device = upload_f32(&ctx, &bias, &[cols]);
+
+        for use_bias in [false, true] {
+            let output = super::add_position_f32_bf16(
+                &ctx,
+                &projection_device,
+                use_bias.then_some(&bias_device),
+                &position_device,
+                tokens_per_view,
+            )
+            .expect("native FP32 position embedding");
+            ctx.stream().synchronize().expect("synchronise");
+
+            let mut expected = Vec::with_capacity(rows * cols);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let mut value =
+                        projection[row * cols + col] + position[(row % tokens_per_view) * cols + col];
+                    if use_bias {
+                        value += bias[col];
+                    }
+                    expected.push(from_bf16_bits(to_bf16_bits(value)));
+                }
+            }
+            assert_eq!(read_back(&output), expected, "use_bias={use_bias}");
+        }
     }
 }

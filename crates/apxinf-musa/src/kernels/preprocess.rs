@@ -155,6 +155,105 @@ fn launch_rgb_u8_to_patches_bf16(
     Err(native_unavailable("preprocess::rgb_u8_to_patches_bf16"))
 }
 
+/// Fused image preprocessing into an FP32 patch-major layout.
+///
+/// The FP32 sibling of [`rgb_u8_to_patches_bf16`], with the same gather, the
+/// same `(u8 / 255) * 2 - 1` affine map and the same row order; the only
+/// difference is that the normalized pixel is written as f32 rather than
+/// rounded to BF16. PI0-FAST needs it because PaliGemma's SigLIP patch
+/// embedding is FP32 in the reference: rounding an 8-bit pixel to BF16 first,
+/// or projecting BF16 patches, changes the image tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb_u8_to_patches_f32(
+    ctx: &MusaContext,
+    images: &MusaBuffer,
+    patches: &Tensor,
+    views: usize,
+    image_size: usize,
+    patch_size: usize,
+    layout: ImageLayout,
+) -> Result<()> {
+    if views == 0 || image_size == 0 || patch_size == 0 || image_size % patch_size != 0 {
+        return Err(Error::Other(
+            "invalid static inference FP32 image preprocessing shape".into(),
+        ));
+    }
+    let expected_bytes = views
+        .checked_mul(3)
+        .and_then(|bytes| bytes.checked_mul(image_size))
+        .and_then(|bytes| bytes.checked_mul(image_size))
+        .ok_or_else(|| Error::Other("preprocess image byte count overflow".into()))?;
+    let side = image_size / patch_size;
+    let expected_shape = [views * side * side, 3 * patch_size * patch_size];
+    require_buffers(
+        ctx,
+        "preprocess::rgb_u8_to_patches_f32",
+        &[("images", images, expected_bytes)],
+    )?;
+    require_dtype_on(
+        ctx,
+        patches,
+        DType::F32,
+        "preprocess::rgb_u8_to_patches_f32",
+        "patches",
+    )?;
+    if patches.shape().dims() != expected_shape {
+        return Err(Error::Other(format!(
+            "MUSA preprocess::rgb_u8_to_patches_f32 patches expects {expected_shape:?}, got {:?}",
+            patches.shape().dims()
+        )));
+    }
+    launch_rgb_u8_to_patches_f32(ctx, images, patches, views, image_size, patch_size, layout)
+}
+
+#[cfg(apxinf_musa_available)]
+#[allow(clippy::too_many_arguments)]
+fn launch_rgb_u8_to_patches_f32(
+    ctx: &MusaContext,
+    images: &MusaBuffer,
+    patches: &Tensor,
+    views: usize,
+    image_size: usize,
+    patch_size: usize,
+    layout: ImageLayout,
+) -> Result<()> {
+    let views = checked_i32("image preprocessing", "views", views)?;
+    let image_size = checked_i32("image preprocessing", "image_size", image_size)?;
+    let patch_size = checked_i32("image preprocessing", "patch_size", patch_size)?;
+    // SAFETY: the tensor contract above established a `views * 3 * image_size^2`
+    // byte device buffer and an F32 `patches` of exactly the matching element
+    // count on this context's device, and both outlive the asynchronous launch
+    // on `ctx.stream()`.
+    unsafe {
+        check_native(
+            ffi::custom::apxinf_musa_rgb_u8_to_patches_f32(
+                images.ptr(),
+                tensor_ptr(patches)?,
+                views,
+                image_size,
+                patch_size,
+                layout.kernel_value(),
+                ctx.stream().handle(),
+            ),
+            "preprocess::rgb_u8_to_patches_f32",
+        )
+    }
+}
+
+#[cfg(not(apxinf_musa_available))]
+#[allow(clippy::too_many_arguments)]
+fn launch_rgb_u8_to_patches_f32(
+    _ctx: &MusaContext,
+    _images: &MusaBuffer,
+    _patches: &Tensor,
+    _views: usize,
+    _image_size: usize,
+    _patch_size: usize,
+    _layout: ImageLayout,
+) -> Result<()> {
+    Err(native_unavailable("preprocess::rgb_u8_to_patches_f32"))
+}
+
 /// Fused image preprocessing into a static FP8 (E4M3) patch-major layout.
 ///
 /// Normalization, channel-first patch reordering, FP16 rounding and the static
@@ -238,7 +337,7 @@ mod tests {
     use crate::buffer::MusaBuffer;
     use crate::context::MusaContext;
     use crate::kernels::contracts::{bf16_tensor, f32_tensor};
-    use crate::kernels::preprocess::{rgb_u8_to_patches_bf16, ImageLayout};
+    use crate::kernels::preprocess::{rgb_u8_to_patches_bf16, rgb_u8_to_patches_f32, ImageLayout};
     use crate::kernels::test_support::to_bf16_bits;
 
     /// Bytes that are cheap to recompute on either side of the comparison.
@@ -529,6 +628,83 @@ mod tests {
         for (name, rate) in [("offset", offset), ("layout_swap", layout_swap), ("no_255", unscaled)]
         {
             assert!(rate < 0.05, "negative control {name} matched {rate}");
+        }
+    }
+
+    /// FP32 output, so there is one rounding step fewer than the BF16 path:
+    /// the reference is the same index derivation with the normalized pixel
+    /// kept in f32, and the comparison is still bit equality.
+    fn reference_f32(
+        bytes: &[u8],
+        views: usize,
+        image_size: usize,
+        patch_size: usize,
+        nhwc: bool,
+    ) -> Vec<u32> {
+        let side = image_size / patch_size;
+        let patch_area = patch_size * patch_size;
+        let patch_width = 3 * patch_area;
+        let mut out = Vec::with_capacity(views * side * side * patch_width);
+        for patch_index in 0..views * side * side {
+            let view = patch_index / (side * side);
+            let patch_in_view = patch_index % (side * side);
+            let (patch_y, patch_x) = (patch_in_view / side, patch_in_view % side);
+            for patch_element in 0..patch_width {
+                let channel = patch_element / patch_area;
+                let pixel = patch_element % patch_area;
+                let (dy, dx) = (pixel / patch_size, pixel % patch_size);
+                let (y, x) = (patch_y * patch_size + dy, patch_x * patch_size + dx);
+                let index = if nhwc {
+                    ((view * image_size + y) * image_size + x) * 3 + channel
+                } else {
+                    ((view * 3 + channel) * image_size + y) * image_size + x
+                };
+                let value = bytes[index] as f32;
+                out.push((((value / 255.0) * 2.0) - 1.0).to_bits());
+            }
+        }
+        out
+    }
+
+    fn output_f32_bits(tensor: &Tensor) -> Vec<u32> {
+        let buffer = MusaBuffer::from_tensor(tensor).expect("device tensor");
+        let mut bytes = vec![0u8; tensor.size_in_bytes()];
+        buffer.copy_to_host(&mut bytes).expect("read back");
+        bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a MUSA device"]
+    fn rgb_u8_to_patches_f32_normalizes_and_orders_exactly() {
+        let ctx = MusaContext::new(0).expect("MUSA device 0");
+        for (views, image_size, patch_size) in [(2usize, 224usize, 14usize), (1, 30, 5)] {
+            let bytes = image_bytes(views * 3 * image_size * image_size);
+            let side = image_size / patch_size;
+            let mut patches =
+                f32_tensor(&ctx, &[views * side * side, 3 * patch_size * patch_size])
+                    .expect("allocate patches");
+            let images = upload_rgb(&ctx, &bytes);
+            rgb_u8_to_patches_f32(
+                &ctx,
+                &images,
+                &mut patches,
+                views,
+                image_size,
+                patch_size,
+                ImageLayout::Nhwc,
+            )
+            .expect("native FP32 preprocess");
+            ctx.stream().synchronize().expect("synchronise");
+
+            let got = output_f32_bits(&patches);
+            let expected = reference_f32(&bytes, views, image_size, patch_size, true);
+            assert_eq!(
+                got, expected,
+                "views={views} image_size={image_size} patch_size={patch_size}"
+            );
         }
     }
 }

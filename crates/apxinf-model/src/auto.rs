@@ -591,6 +591,32 @@ impl AutoModel {
                 return crate::musa_gr00t::load(path, device, options);
             }
         }
+
+        if matches!(
+            model_name,
+            "pi0fast"
+                | "pi0_fast"
+                | "pi0fast-cuda"
+                | "pi0_fast-cuda"
+                | "pi0fast-musa"
+                | "pi0_fast-musa"
+        ) {
+            // The CUDA runtime registers `pi0fast-cuda` / `pi0_fast-cuda` as
+            // backend-native factories; MUSA resolves through this seam instead
+            // because its context is a concrete type rather than `dyn Backend`.
+            #[cfg(feature = "musa")]
+            if matches!(device, Device::Musa(_)) {
+                return crate::musa_pi0fast::load(path, device, options);
+            }
+
+            #[cfg(not(feature = "musa"))]
+            if matches!(device, Device::Musa(_)) {
+                return Err(Error::Other(
+                    "π0-FAST requires MUSA support for MUSA devices".into(),
+                ));
+            }
+        }
+
         // On Metal, fall through to the registered `metal_d3` port, which
         // `metal_registry_name` resolves from the detected `d3` name.
         if matches!(model_name, "d3" | "d3-cuda") && !matches!(device, Device::Metal(_)) {
@@ -627,8 +653,9 @@ impl AutoModel {
         let device_name = match device {
             Device::Cuda(_) => Some("cuda"),
             Device::Hip(_) => Some("hip"),
-            // No family registers a `<family>-musa` suffix yet; PI0.5 and
-            // GR00T resolve through the seams above.
+            // A family that brings a MUSA port registers `<family>-musa`, the
+            // same way a CUDA or HIP family registers its own suffix. None does
+            // yet: PI0.5, GR00T and π0-FAST resolve through their seams above.
             Device::Musa(_) => Some("musa"),
             // Metal owns its own admission below; CPU has no registry suffix.
             Device::Metal(_) | Device::Cpu => None,
@@ -1224,6 +1251,39 @@ mod tests {
             assert!(
                 !error.contains("no model implementation"),
                 "{name} did not resolve to the MUSA GR00T loader: {error}"
+            );
+        }
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    /// π0-FAST's MUSA branch must be reachable under every spelling the policy
+    /// layer or a caller may hand it. A frontend `config` override is what the
+    /// loader refuses, so the error proves routing landed in
+    /// `musa_pi0fast::load` rather than in admission.
+    #[cfg(feature = "musa")]
+    #[test]
+    fn pi0fast_musa_aliases_reach_the_musa_loader() {
+        let path = temporary_directory("pi0fast-musa-routing");
+        std::fs::write(path.join("config.json"), br#"{"model_type":"pi0_fast"}"#).unwrap();
+        for alias in [
+            "pi0fast",
+            "pi0_fast",
+            "pi0fast-musa",
+            "pi0_fast-musa",
+            "pi0_fast-cuda",
+        ] {
+            let options = LoadOptions {
+                model_name: Some(alias.into()),
+                config: Some(crate::pi05::Pi05Config::default()),
+                ..LoadOptions::default()
+            };
+            let error = match AutoModel::load_model(Device::Musa(0), &path, &options) {
+                Ok(_) => panic!("{alias}: an empty directory cannot load as π0-FAST"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("π0-FAST takes its shape"),
+                "model_name={alias} did not reach the π0-FAST loader: {error}"
             );
         }
         std::fs::remove_dir_all(path).unwrap();

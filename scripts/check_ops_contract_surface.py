@@ -2,9 +2,10 @@
 """Check that MUSA exports the typed operators its model port imports.
 
 The MUSA backend mirrors `apxinf-cuda-new`'s `ops` public surface, but only the
-part PI0.5's BF16, INT8 and static-FP8 paths actually name. This script is the
-check on that claim: it collects every `backend::ops` name the model tree
-mentions and compares the set against what `crates/apxinf-musa/src/ops/` exports.
+part the model ports actually name (PI0.5's BF16, INT8 and static-FP8 paths and
+the π0-FAST port). This script is the check on that claim: it collects every
+`backend::ops` name the model tree mentions and compares the set against what
+`crates/apxinf-musa/src/ops/` exports.
 
 `--tree` may be repeated to check additional MUSA model ports.
 """
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_TREES = (
     "crates/apxinf-model/src/musa_pi05",
+    "crates/apxinf-model/src/musa_pi0fast",
 )
 # Files whose imports do not describe this backend's surface, keyed by tree.
 # `pi05/` is not compiled on MUSA, so its FP8 and INT8 files describe cuda-new's
@@ -27,6 +29,7 @@ DEFAULT_TREES = (
 TREE_EXCLUSIONS = {
     "crates/apxinf-model/src/pi05": ("fp8_static", "int8_dynamic"),
     "crates/apxinf-model/src/musa_pi05": (),
+    "crates/apxinf-model/src/musa_pi0fast": (),
 }
 DEFAULT_EXCLUSIONS = ()
 
