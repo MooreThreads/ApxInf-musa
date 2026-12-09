@@ -43,7 +43,7 @@ __global__ __launch_bounds__(256, 1) void attention_partials(
   __musa_async_bar_record(2 + 3 * ST); // Include reserved CTA barrier 0.
   // Barrier initialization is a single elected thread operation on MP31.
   // Initializing from every lane of warp 0 races the hardware barrier state;
-  // the generated muDNN TileLang kernels use the same election primitive.
+  // the generated TileLang kernels use the same election primitive.
   if (tl::tl_shuffle_elect<0>())
     for (int barrier = 1; barrier <= 1 + 3 * ST; ++barrier)
       // A single producer warp owns each DMA barrier; expect_tx and arrive

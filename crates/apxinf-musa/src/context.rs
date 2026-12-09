@@ -38,7 +38,7 @@ fn library_fingerprints() -> std::collections::BTreeMap<String, String> {
         else {
             continue;
         };
-        if !["libmublas", "libmudnn", "libmusart", "libmusa.so"]
+        if !["libmublas", "libmusart", "libmusa.so"]
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || result.contains_key(name)

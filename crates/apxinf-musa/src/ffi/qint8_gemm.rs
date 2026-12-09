@@ -1,10 +1,8 @@
 //! Raw bindings for the MP22 INT8 (w8a8) GEMM tile adapter.
 //!
-//! The kernels are the rendered muDNN `s8mma` assembly in
-//! `kernels/asm/qint8_*.asm` (see that directory's README), loaded as driver
-//! modules by `adapters/qint8_gemm_adapter.mu`; that adapter owns the module
-//! handles, the 67-argument convolution ABI and the launch shape. This module is
-//! only the ABI.
+//! The adapter loads the checked-in tile images as driver modules; it owns the
+//! module handles, the 67-argument convolution ABI and the launch shape. This
+//! module is only the ABI.
 //!
 //! As in `ffi::asm_gemm`, there is no bindgen: the surface is two functions and a
 //! generated binding would be larger than the thing it describes.

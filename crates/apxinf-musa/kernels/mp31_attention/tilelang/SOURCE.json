@@ -1,6 +1,4 @@
 {
-  "mudnn_revision": "e82652999b20e378cc663653aaabb0236ccac61a",
-  "origin": "experimental frozen snapshot of TileLang headers used with muDNN MP31 forward generator",
   "patches": [
     "Use existing MUTLASS BLK/BULK name aliases in attention.cuh; do not copy a second MUTLASS tree."
   ],

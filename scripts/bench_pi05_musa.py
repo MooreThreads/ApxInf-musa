@@ -197,7 +197,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tactics", type=pathlib.Path, default=None,
                         help="tactic-store DIRECTORY (the loader appends tactics.json); "
                              "selects BF16 GEMM providers only -- the fp8_static route "
-                             "uses the vendor muDNN GEMM and is not tuned")
+                             "uses the vendor GEMM and is not tuned")
     parser.add_argument("--autotune", action="store_true",
                         help="measure missing exact BF16 GEMM shapes and persist them under "
                              "configs/tuning/musa/<device>-mp<N>/; the fp8_static route is "

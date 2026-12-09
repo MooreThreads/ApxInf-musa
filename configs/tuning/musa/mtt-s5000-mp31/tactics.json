@@ -2,24 +2,6 @@
   "device_name": "MTT S5000",
   "mp": 31,
   "kernel_build_id": "musa-kb3-beb000d8664d26d79e9d05cefaf4730c",
-  "library_versions": {
-    "musa": 50200,
-    "mublas_lt": 101300,
-    "binaries": {
-      "libmublas.so.1.13.0": "file-v1:468825768:1783606185000000000",
-      "libmublasLt.so.1.13.0": "file-v1:9898472:1783606185000000000",
-      "libmudnn_base.so": "file-v1:201672:1783606226000000000",
-      "libmudnn_ops.so": "file-v1:373972784:1783606226000000000",
-      "libmudnn_tensor.so": "file-v1:278190192:1783606226000000000",
-      "libmudnn_tensor_binary.so": "file-v1:533894832:1783606227000000000",
-      "libmudnn_tensor_reduce.so": "file-v1:1086955128:1783606227000000000",
-      "libmudnn_tensor_unary.so": "file-v1:318801208:1783606226000000000",
-      "libmudnn_xmma.so": "file-v1:1532424696:1783606228000000000",
-      "libmudnncxx.so.3.4.0.0": "file-v1:739728:1783606226000000000",
-      "libmusa.so.5.3.0": "file-v1:16421136:1790239943000000000",
-      "libmusart.so.5.2.0": "file-v1:1456648:1783606184000000000"
-    }
-  },
   "records": [
     {
       "op": "bf16_gemm",

@@ -7,19 +7,17 @@ tanh GeGLU and static E4M3 output. It uses BM16/BN64/BK256, one pipeline stage,
 loops have separate warp-uniform scopes, every used stage is drained, and all
 threads rendezvous before and after the epilogue. The gate/up pairs have width 32.
 
-The BM16 SQMMA/TME producer/consumer schedule derives from muDNN commit
-`aaa2127d1`, `3rdparty/tilelang_kern_gen/gen_kernels/benchmark_gemv_cases.py`,
-`small_m_bm16_sqmma_tme_pc_transb`. The local wrapper only uses the already
-vendored MATE 0.2.7 MUTLASS headers; no external checkout or TileLang installation
-is required to build.
+The BM16 SQMMA/TME producer/consumer schedule uses the already vendored
+MATE 0.2.7 MUTLASS headers; no external checkout or TileLang installation is
+required to build.
 
 `prepare_fp8_weight` retains the immutable canonical `[K,N]` tensor and packs
 its E4M3 bytes to `[N,K]` once, on the context stream. It allocates K*N bytes per
 registered weight. The context owns both allocations and the host TME descriptor.
 Activation descriptors are created during eager preparation; a missing descriptor
 is rejected during capture. Replay launches one kernel, with no runtime pack or
-intermediate BF16 gate/up allocation. Zero alpha follows muDNN's positive-zero
-output. Runtime calls require the same immutable registered weight.
+intermediate BF16 gate/up allocation. Zero alpha follows the vendor library's
+positive-zero output. Runtime calls require the same immutable registered weight.
 
 The existing `ops::gemm_geglu` interface selects this epilogue for the exact
 verified geometry and `GateUpPairs { pair_width: 32 }`. Other shapes, layouts,

@@ -1,9 +1,8 @@
 // Host side of the MP22 INT8 (w8a8) GEMM tiles.
 //
-// The kernels are `kernels/asm/qint8_*.asm`, rendered from the muDNN
-// `ComputeAsmKern` `s8mma` convolution templates configured as a 1x1 GEMM and
-// assembled by `build.rs` into `muModuleLoadData` images. This file loads them
-// and launches one; it owns no arithmetic that the assembly does not.
+// The checked-in tile images are assembled by `build.rs` into
+// `muModuleLoadData` images. This file loads them and launches one; it owns no
+// arithmetic of its own.
 //
 // Contract
 // --------

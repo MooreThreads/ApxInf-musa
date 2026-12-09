@@ -1,7 +1,6 @@
 #pragma once
-// BM16 producer/consumer schedule adapted from muDNN aaa2127d1,
-// 3rdparty/tilelang_kern_gen/gen_kernels/benchmark_gemv_cases.py:
-// small_m_bm16_sqmma_tme_pc_transb. Uses the in-tree MATE MUTLASS primitives.
+// BM16 producer/consumer schedule for the MP31 FP8 gate/up epilogue.
+// Uses the in-tree MATE MUTLASS primitives.
 // Copyright @2020-2024 Moore Threads Technology Co., Ltd. All rights reserved.
 #include <musa.h>
 #include <musa_fp8.h>

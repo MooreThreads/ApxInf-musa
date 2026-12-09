@@ -1,8 +1,7 @@
 # TileLang Operators in the MUSA Backend
 
-TileLang is the MUSA backend's fourth operator source, alongside hand-written
-assembly (`kernels/asm`), MUSA-C kernels (`kernels/custom`) and the vendor
-libraries. An operator whose tile-language description beats every
+TileLang is the MUSA backend's fourth operator source, alongside MUSA-C
+kernels (`kernels/custom`) and the vendor libraries. An operator whose tile-language description beats every
 hand-written candidate is written once in TileLang; the build compiles it into
 the same kernel static library as everything else. The first operators are the
 two INT8 decode GEMMs the migration experiment validated (the action MLP down
@@ -73,7 +72,7 @@ cannot mistake one kernel set for another.
 
 ## Runtime: dispatch, weights, escape hatch
 
-`launch_quantized` consults the table before the assembly tiles. The model loader
+`launch_quantized` consults the table before the native GEMM routes. The model loader
 uses the `(n, k)` capability query early to prepare a possible KN weight before
 the runtime batch is known; dispatch later requires an exact `(m, n, k)` match.
 For the current π0.5 `m=10` decode shapes these conditions align. A served

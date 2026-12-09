@@ -1,7 +1,7 @@
 # TileLang 算子目录
 
 本目录是 TileLang 算子定义的作者入口——TileLang 是 APxInf 的第四种算子实现来源
-（与 `kernels/asm` 手写汇编、`kernels/custom` MUSA-C、厂商库并列）。设计方案见
+（与 `kernels/custom` MUSA-C、厂商库并列）。设计方案见
 `doc/tilelang-kernels.md` 与 `../../tools/tilelang/gen.py` 的 docstring。
 
 ## 目录约定

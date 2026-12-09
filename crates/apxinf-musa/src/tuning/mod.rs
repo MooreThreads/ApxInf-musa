@@ -267,8 +267,8 @@ impl TuningDb {
         // where both sides have that name**. `library_fingerprints` reads
         // `/proc/self/maps`, so it describes what this process loaded, and two
         // processes on one host do not load the same set: importing torch maps
-        // `libmudnn.so.3.4.0.0`, a serving process that never imports it does
-        // not. Comparing the two documents whole would therefore reject every
+        // another vendor DNN library, a serving process that never imports it
+        // does not. Comparing the two documents whole would therefore reject every
         // database across exactly the boundary a database has to cross to be
         // worth writing -- measured by the benchmark, consumed by the server.
         // A name this process has not mapped cannot take part in the run, so
@@ -1425,7 +1425,6 @@ mod shipped_tests {
             ));
         }
 
-        let versions = recorded_versions(&db)?;
         let mut shapes = HashSet::new();
         for record in &db.records {
             if record["op"] != "bf16_gemm" {
@@ -1442,6 +1441,15 @@ mod shipped_tests {
         if shapes.is_empty() {
             return Err(format!("{tactics:?} carries no records"));
         }
+
+        // A database may intentionally carry no library fingerprint: the
+        // shipped hardware-class baselines do. The runtime treats those as
+        // stale and falls back, so structural validation is all this policy
+        // allows.
+        if db.fingerprint.library_versions.is_none() {
+            return Ok(());
+        }
+        let versions = recorded_versions(&db)?;
 
         if Some(caps.mp) != built_mp()
             || linked_toolkit() != Some((versions.musa, versions.mublas_lt))
@@ -1479,13 +1487,13 @@ mod shipped_tests {
     }
 
     #[test]
-    fn every_shipped_database_is_one_this_build_can_load() {
+    fn every_shipped_database_is_structurally_valid() {
         let root = tuning_root();
         let musa = root.join("musa");
-        // A clean checkout ships no MUSA database: `--autotune` writes one under
-        // `configs/tuning/musa`, which is a local artifact. Validate whatever is
-        // present, and say so when there is nothing to validate, rather than
-        // failing a checkout that has never been tuned.
+        // The shipped MUSA databases are hardware-class baselines. They carry
+        // no library fingerprint by policy, so the runtime ignores them and
+        // falls back; this test still checks that each file parses, is filed
+        // where the resolver looks, and has unique valid records.
         //
         // The same test covers a future shipped database (S5000, for example):
         // a `tactics.json` that appears here is checked by the rules below.

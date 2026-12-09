@@ -245,7 +245,7 @@ const MUBIN_VARIANTS: &[(&str, &str)] = &[
 /// (INT8), `B[n,k]` (INT8, **output-major**) and per-row and per-column FP16
 /// scales, and write `D[m,n]` in **BF16** -- the contract's output, no
 /// widening pass. The final image is the 256x128 tile with M-fast block
-/// traversal, reproduced by `aot/export_qint8_mfast.py`.
+/// traversal.
 /// **The order is load-bearing**:
 /// `adapters/qint8_gemm_adapter.mu`'s `kTiles` and
 /// `src/kernels/gemm/qint8_tiles.rs`'s `QINT8_TILES` are indexed by the same

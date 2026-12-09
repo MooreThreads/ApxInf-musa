@@ -1,0 +1,30 @@
+name: repo-policy
+
+on:
+  pull_request:
+  push:
+    branches: [musa-dev, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject prohibited kernel sources
+        run: |
+          hits=$(git ls-files '*.asm')
+          if [ -d crates/apxinf-musa/kernels/asm ] || [ -n "$hits" ]; then
+            echo "Prohibited MUSA kernel source files are not allowed in this repository:"
+            echo "$hits"
+            exit 1
+          fi
+          scripts=$(git ls-files 'crates/apxinf-musa/aot/export_qint8_*.py')
+          if [ -n "$scripts" ]; then
+            echo "MUSA int8 export scripts are not allowed in this repository:"
+            echo "$scripts"
+            exit 1
+          fi
+          if git grep -n -I -E 'MOV[.]LD[.]LM[.]B32' -- . ':(exclude).github/workflows/repo-policy.yml'; then
+            echo "MUSA kernel instruction fragments are not allowed in this repository"
+            exit 1
+          fi
