@@ -531,8 +531,12 @@ mod tests {
     //! Device tests for the embedding kernels.
     //!
     //! The eager π0-FAST device test runs `embedding.lookup_bf16` against the
-    //! real 1.05 GB table with the checkpoint's weights, so the multiplier has
-    //! an end-to-end reference. What that path cannot reach is the **refusal**:
+    //! real 1.05 GB table with the checkpoint's weights, and the result is
+    //! bit-identical over all 20480 recorded elements -- the strongest
+    //! statement available about the multiplier, since `sqrtf(width)` instead
+    //! of `bf16(sqrt(width))` would move 542 of them (the kernel source records
+    //! that measurement in `kernels/custom/embedding.cuh`). What that path
+    //! cannot reach is the **refusal**:
     //! every id the model emits is inside the table, so the branch that rejects
     //! an out-of-range one has no reference to be compared against. That is what
     //! this checks, along with the gather itself on a table small enough to
