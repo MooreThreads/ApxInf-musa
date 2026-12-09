@@ -139,6 +139,11 @@ run_rust_checks() {
     echo "== rust compile checks"
     cargo check --locked --workspace --lib --bins --tests
     cargo check --locked --features musa
+    if [[ "$toolkit_mode" == "no" ]]; then
+        # --all-targets skips examples with required-features; check the hip
+        # examples explicitly so they cannot silently rot on toolkit-less hosts.
+        cargo check --locked -p apxinf-model --features hip --examples
+    fi
 }
 
 run_rust_tests() {
@@ -146,7 +151,10 @@ run_rust_tests() {
     cargo test --locked -p apxinf-core -p apxinf-cpu -p apxinf-loader -p apxinf-model -p apxinf-tokenizer --lib -- --test-threads=1
 
     echo "== apxinf-musa device-free integration tests"
-    cargo test --locked -p apxinf-musa --test arch_gate --test backend_parity --test vendor_tree -- --test-threads=1
+    cargo test --locked -p apxinf-musa --test arch_gate --test backend_parity --test vendor_tree --test kernel_specializations -- --test-threads=1
+
+    echo "== apxinf-model CPU integration tests"
+    cargo test --locked -p apxinf-model --test decision_api_compat --test unified_llm_input -- --test-threads=1
 
     if toolkit_available; then
         run_counted_tests "apxinf-musa runtime host tests" \

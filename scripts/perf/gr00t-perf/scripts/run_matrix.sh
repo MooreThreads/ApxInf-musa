@@ -17,7 +17,7 @@
 #   REPLICATES=3      WARMUP=10            ITERATIONS=100
 #   FORCE=0           DRY_RUN=0            KEEP_LOGS=0
 #   DEVICE=musa:<N>   (default: musa:0 on M1000, musa:4 on S5000)
-#   TACTICS=<dir>     PYTHON=<repo>/.venv/bin/python
+#   TACTICS=<dir|file>  PYTHON=<repo>/.venv/bin/python
 #   BIN=<gr00t_bench_musa>   CKPT=<checkpoint>   BACKBONE=<cosmos>
 #   FIXTURE=<dir>     CALIBRATION=<json>   REF=<debug.npz>   REFN=<inputs.npz>
 #
@@ -92,6 +92,9 @@ case "$MACHINE" in
         ;;
 esac
 TACTICS=${TACTICS:-$DEFAULT_TACTICS}
+if [[ -n "$TACTICS" && -d "$TACTICS" ]]; then
+    TACTICS="$TACTICS/tactics.json"
+fi
 CAL=${CALIBRATION:-$DEFAULT_CALIBRATION}
 
 DATE=${DATE:-$(date +%F)}

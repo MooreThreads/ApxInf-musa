@@ -551,9 +551,10 @@ gate that needs no MUSA toolkit and no device:
 - the four repository checks under `scripts/`, shell syntax and Python
   byte-compilation;
 - `cargo check` for the workspace and with `--features musa`, every target,
-  and a linking build of the workspace binaries;
-- CPU unit tests plus the device-free `apxinf-musa` integration tests
-  (`arch_gate`, `backend_parity`, `vendor_tree`);
+  the hip examples, and a linking build of the workspace binaries;
+- CPU unit tests, the device-free `apxinf-musa` integration tests
+  (`arch_gate`, `backend_parity`, `vendor_tree`, `kernel_specializations`)
+  and the `apxinf-model` CPU tests (`decision_api_compat`, `unified_llm_input`);
 - `python/apxinf`, top-level, GR00T and reference tests on Python 3.10/3.12,
   with torch-backed cases in a separate job.
 

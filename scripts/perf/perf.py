@@ -406,20 +406,38 @@ def capture_gmi() -> tuple[dict, list[dict]]:
 _LOCAL_MACHINE_CACHE: dict[str, str | None] = {}
 
 
+def machine_from_devices(devices: list[dict]) -> str | None:
+    """Machine contract name for a parsed mthreads-gmi device list."""
+    names = " ".join(str(device.get("name", "")) for device in devices)
+    if "MTT S5000" in names:
+        return "S5000_80"
+    if "M1000" in names:
+        return "E300_64"
+    return None
+
+
 def local_machine() -> str | None:
     """Machine name of the current host, or None when it cannot be detected."""
     if "value" in _LOCAL_MACHINE_CACHE:
         return _LOCAL_MACHINE_CACHE["value"]
     _, devices = capture_gmi()
-    names = " ".join(str(device.get("name", "")) for device in devices)
-    if "MTT S5000" in names:
-        value = "S5000_80"
-    elif "M1000" in names:
-        value = "E300_64"
-    else:
-        value = None
+    value = machine_from_devices(devices)
     _LOCAL_MACHINE_CACHE["value"] = value
     return value
+
+
+# The M1000 reserves about 6.9 GiB at idle (driver/display), so the old
+# 1024 MiB ceiling marked every scheduled run busy and the nightly gate never
+# measured. Keep 1024 MiB as the generic default and raise it per machine.
+IDLE_MEM_MAX_BY_MACHINE = {"E300_64": 8192}
+
+
+def idle_mem_max_mib(machine: str | None = None) -> int:
+    """Per-machine idle memory ceiling (MiB); env override for one-off hosts."""
+    override = os.environ.get("APXINF_IDLE_MEM_MAX_MIB")
+    if override:
+        return int(override)
+    return IDLE_MEM_MAX_BY_MACHINE.get(machine or local_machine() or "", IDLE_MEM_MAX_MIB)
 
 
 def capture_mcc() -> dict:
@@ -812,7 +830,11 @@ def cmd_preflight(args) -> int:
     if device is None:
         print(f"ERROR: device {index} not found in mthreads-gmi", file=sys.stderr)
         return 2
-    threshold = args.mem_max_mib
+    threshold = (
+        args.mem_max_mib
+        if args.mem_max_mib is not None
+        else idle_mem_max_mib(machine_from_devices(devices))
+    )
     busy = device["util_percent"] != 0 or device["mem_used_mib"] > threshold
     allow = args.allow_busy or os.environ.get("ALLOW_BUSY") == "1"
     if busy and not allow:
@@ -866,24 +888,25 @@ def build_real_meta(args, directory: pathlib.Path) -> dict:
     index = parse_device_index(args.device)
     state_before = [row for row in devices if index is None or row["index"] == index]
     allowed_busy = os.environ.get("ALLOW_BUSY") == "1"
+    threshold = idle_mem_max_mib(machine)
     preflight = {
         "target": index,
         "idle": None,
         "status": "not_checked",
-        "threshold_mib": IDLE_MEM_MAX_MIB,
+        "threshold_mib": threshold,
         "allowed_busy": allowed_busy,
         "reason": "runner 未执行 preflight",
     }
     if state_before:
         row = state_before[0]
-        idle = row["util_percent"] == 0 and row["mem_used_mib"] <= IDLE_MEM_MAX_MIB
+        idle = row["util_percent"] == 0 and row["mem_used_mib"] <= threshold
         preflight = {
             "target": row["index"],
             "idle": idle,
             "util_percent": row["util_percent"],
             "mem_used_mib": row["mem_used_mib"],
             "mem_total_mib": row["mem_total_mib"],
-            "threshold_mib": IDLE_MEM_MAX_MIB,
+            "threshold_mib": threshold,
             "allowed_busy": allowed_busy,
             "status": "passed" if idle else "busy",
             "reason": None,
@@ -2649,7 +2672,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     preflight = sub.add_parser("preflight", help="fail if the target card is busy")
     preflight.add_argument("--device", required=True, help="musa:N or N")
-    preflight.add_argument("--mem-max-mib", type=int, default=IDLE_MEM_MAX_MIB)
+    preflight.add_argument(
+        "--mem-max-mib",
+        type=int,
+        default=None,
+        help="override the per-machine idle memory threshold (MiB)",
+    )
     preflight.add_argument("--allow-busy", action="store_true")
     add_roots(preflight)
     preflight.set_defaults(func=cmd_preflight)

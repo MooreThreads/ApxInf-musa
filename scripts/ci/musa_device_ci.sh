@@ -112,13 +112,9 @@ finish() {
 }
 trap finish EXIT
 
-preflight_args=()
-if [[ "$ALLOW_BUSY" == "1" ]]; then
-    preflight_args+=(--allow-busy)
-fi
 if [[ "$MODE" != "report-only" ]]; then
     set +e
-    "$PYTHON" scripts/perf/perf.py preflight --device "$DEVICE" "${preflight_args[@]}"
+    ALLOW_BUSY=0 "$PYTHON" scripts/perf/perf.py preflight --device "$DEVICE"
     rc=$?
     set -e
     if ((rc == 3)); then

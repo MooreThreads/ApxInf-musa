@@ -44,7 +44,7 @@ python3 scripts/perf/perf.py check --model pi05
 
 ## 规则
 
-- 严格串行；同一张卡禁止并行。跑前 `perf.py preflight --device musa:N` 必须通过（利用率 0%、显存 ≤ 1024 MiB）。
+- 严格串行；同一张卡禁止并行。跑前 `perf.py preflight --device musa:N` 必须通过（利用率 0%、显存不超过该机器的空闲上限：E300_64 8192 MiB，其余默认 1024 MiB；`APXINF_IDLE_MEM_MAX_MIB` 可覆盖）。
 - JSON 是唯一原始证据；报告、索引、meta 均由脚本生成，禁止手改。
 - `meta.json` 记录 commit/dirty、构建 sha256、kernel build id、tactics、calibration、驱动、卡位、时间窗、逐格状态；缺字段由 `check` 报错。
 - 基线自动取同一 model+machine 的上一主轮，并持久化到 `meta.baseline`；首次运行写“首轮，无基线”。

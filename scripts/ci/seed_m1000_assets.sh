@@ -53,7 +53,8 @@ rsync -a "$SOURCE_REPO/devlocal/hf_download/groot/libero_10/" \
 rsync -a "$SOURCE_REPO/devlocal/torch-eager-ref/gr00t-ref/orin/" \
     "$ROOT/assets/gr00t-ref/orin/"
 
-find "$ROOT/assets" -type f -print0 | sort -z | xargs -0 sha256sum \
+find "$ROOT/assets" -type f -not -name MANIFEST.sha256 -print0 \
+    | sort -z | xargs -0 -r sha256sum \
     | tee "$ROOT/assets/MANIFEST.sha256" >/dev/null
 chown -R root:"$USER_NAME" "$ROOT/assets"
 chmod -R g+rX,o-rwx "$ROOT/assets"

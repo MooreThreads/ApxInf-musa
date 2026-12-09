@@ -81,12 +81,14 @@ jobs:
           if [ "$rc" = "3" ]; then
             echo "busy=true" >> "$GITHUB_OUTPUT"
             echo "::warning title=Device busy, not measured::preflight returned 3; no performance data this run"
-            exit 0
+            if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+              exit 0
+            fi
           fi
           exit "$rc"
 
       - name: Busy summary
-        if: steps.device.outputs.busy == 'true'
+        if: always() && steps.device.outputs.busy == 'true'
         run: |
           {
             echo "## Not measured: M1000 is occupied"
@@ -104,16 +106,21 @@ jobs:
       - name: Collect artifacts
         if: always()
         run: |
+          ROOT=${APXINF_PERF_ROOT:?APXINF_PERF_ROOT is not set}
           DATE=$(date +%F)
           OUT="$GITHUB_WORKSPACE/ci-artifacts"
           mkdir -p "$OUT/status" "$OUT/artifacts" "$OUT/reports" "$OUT/results"
-          cp -a /srv/apxinf-ci/perf/status/. "$OUT/status/" 2>/dev/null || true
-          cp -a "/srv/apxinf-ci/perf/artifacts/$DATE" "$OUT/artifacts/" 2>/dev/null || true
+          cp -a "$ROOT/status/." "$OUT/status/" 2>/dev/null || true
+          cp -a "$ROOT/artifacts/$DATE" "$OUT/artifacts/" 2>/dev/null || true
           for model in pi05 gr00t; do
-            cp -a "/srv/apxinf-ci/perf/$model-perf/E300_64/results/$DATE" \
-              "$OUT/results/$model-$DATE" 2>/dev/null || true
-            cp -a "/srv/apxinf-ci/perf/$model-perf/E300_64/$DATE.md" \
-              "$OUT/reports/$model-$DATE.md" 2>/dev/null || true
+            for dir in "$ROOT/$model-perf"/*/results/"$DATE" "$ROOT/$model-perf"/*/results/"$DATE"-*; do
+              [ -d "$dir" ] || continue
+              cp -a "$dir" "$OUT/results/$model-$(basename "$dir")"
+            done
+            for report in "$ROOT/$model-perf"/*/"$DATE".md; do
+              [ -f "$report" ] || continue
+              cp -a "$report" "$OUT/reports/$model-$(basename "$report")"
+            done
           done
 
       - uses: actions/upload-artifact@v4

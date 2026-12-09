@@ -37,6 +37,10 @@ while (($#)); do
     esac
 done
 
+[[ "$ROOT" == /* && "$ROOT" != "/" ]] || {
+    echo "ERROR: --root must be an absolute path other than /" >&2
+    exit 2
+}
 [[ $EUID -eq 0 ]] || {
     echo "ERROR: run as root" >&2
     exit 2
@@ -50,7 +54,7 @@ done
     exit 2
 }
 
-for command in systemctl curl tar sha256sum rsync python3.10; do
+for command in systemctl curl tar sha256sum rsync sudo python3.10; do
     command -v "$command" >/dev/null 2>&1 || {
         echo "ERROR: missing command: $command" >&2
         exit 2
@@ -111,16 +115,16 @@ if curl -fsSL -o "$tmp/$name.sha256" "$base/$name.sha256" 2>/dev/null; then
 else
     echo "WARNING: no .sha256 asset published for runner $RUNNER_VERSION; computed $(sha256sum "$tmp/$name" | awk '{print $1}')" >&2
 fi
-rm -rf "$ROOT/runner"
-install -d -o "$USER_NAME" -g "$USER_NAME" "$ROOT/runner"
-tar -xzf "$tmp/$name" -C "$ROOT/runner"
-chown -R "$USER_NAME":"$USER_NAME" "$ROOT/runner"
-
 TOKEN=$(tr -d '\r\n' <"$TOKEN_FILE")
 [[ -n "$TOKEN" ]] || {
     echo "ERROR: registration token is empty" >&2
     exit 2
 }
+
+rm -rf "$ROOT/runner"
+install -d -o "$USER_NAME" -g "$USER_NAME" "$ROOT/runner"
+tar -xzf "$tmp/$name" -C "$ROOT/runner"
+chown -R "$USER_NAME":"$USER_NAME" "$ROOT/runner"
 sudo -u "$USER_NAME" env HOME="$ROOT/home" \
     "$ROOT/runner/config.sh" --unattended --replace \
     --url "https://github.com/$REPO" --token "$TOKEN" \

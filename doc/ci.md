@@ -12,7 +12,7 @@ no kernel.
 
 | Workflow | Triggers | What it holds |
 | --- | --- | --- |
-| `musa-cpu.yml` | every PR, push to `musa-dev`, dispatch, weekly | repository checks, shell syntax, Python byte-compilation, `cargo check` (workspace, `--features musa`, all targets), linking build, CPU tests, Python 3.10/3.12 tests, torch-backed tests |
+| `musa-cpu.yml` | every PR, push to `musa-dev`, dispatch, weekly | repository checks, shell syntax, Python byte-compilation, `cargo check` (workspace, `--features musa`, all targets, hip examples), linking build, CPU tests (`kernel_specializations`, `decision_api_compat`, `unified_llm_input`), Python 3.10/3.12 tests, torch-backed tests |
 | `musa-wheel.yml` | PRs touching crates/python/Cargo, push, dispatch | inert MUSA wheel build, payload verification, `cargo build -p apxinf --bins`, wheel artifact |
 | `workflow-lint.yml` | `.github/**` and shell changes, push, dispatch | actionlint; shellcheck runs advisory (`continue-on-error`) |
 | existing backend/model workflows | their own paths, push, dispatch | cuda-new layering, MLX feature isolation, serving/audio/PI0.5/Qwen-Drive contracts |
@@ -80,7 +80,7 @@ existing results without touching the device.
 | 0 | measured and passed |
 | 1 | gate, check or regression failure |
 | 2 | usage error or missing prerequisite |
-| 3 | target device busy (preflight: utilization != 0% or memory > 1024 MiB) |
+| 3 | target device busy (preflight: utilization != 0% or memory above the per-machine idle ceiling: 1024 MiB default, 8192 MiB on E300_64/M1000; `APXINF_IDLE_MEM_MAX_MIB` overrides) |
 
 - A **scheduled** run that hits code 3 stays green but emits a warning and a
   summary that says "not measured"; it writes `status/<date>.json` with
@@ -228,7 +228,7 @@ judges when the baseline is `same_condition` (same device, sampling and
 | Symptom | Cause | Action |
 | --- | --- | --- |
 | job stays queued | runner offline or labels mismatch | `systemctl status actions.runner.*`; check `musa-mp22,m1000` |
-| preflight returns 3 | card in use | wait for the next night; use `allow_busy` only for debugging |
+| preflight returns 3 | card in use, or the idle ceiling is too low for this device | wait for the next night; raise `APXINF_IDLE_MEM_MAX_MIB` when the device has a large idle baseline (M1000 idles near 6.9 GiB); use `allow_busy` only for debugging |
 | host check fails on assets | assets not seeded or wrong `APXINF_PERF_ASSETS` | run `scripts/ci/seed_m1000_assets.sh` |
 | `check` reports missing artifacts | historical results from a cleaned checkout | use `--since <date>` in CI; do not delete `/srv/apxinf-ci/perf/artifacts` |
 | wheel measures the old code | stale wheel | the daily job rebuilds and `--force-reinstall`s every run |
