@@ -963,12 +963,32 @@ extern "C" musaError_t apxinf_musa_permute_heads_to_f32(
   return musaGetLastError();
 }
 
+namespace {
+__global__ void contiguous_bf16_cast4(const float4* input, uint2* output, int groups) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= groups) return;
+  const float4 v = input[i];
+  union { uint2 bits; __mt_bfloat16 bf[4]; } out;
+  out.bf[0] = __float2bfloat16(v.x); out.bf[1] = __float2bfloat16(v.y);
+  out.bf[2] = __float2bfloat16(v.z); out.bf[3] = __float2bfloat16(v.w);
+  output[i] = out.bits;
+}
+}
 extern "C" musaError_t apxinf_musa_permute_heads_from_f32(
     const void* in, void* out, int tokens, int heads, int dim,
     int tokens_per_batch, musaStream_t stream) {
   if (in == nullptr || out == nullptr || tokens <= 0 || heads <= 0 || dim <= 0 ||
       tokens_per_batch <= 0 || tokens % tokens_per_batch != 0) {
     return musaErrorInvalidValue;
+  }
+  // A single head has the same physical order in both layouts.
+  const int64_t count = int64_t(tokens) * dim;
+  if (heads == 1 && (dim == 384 || dim == 400) && count <= 2147483647 &&
+      aligned_to(in, 16) && aligned_to(out, 8)) {
+    const int groups = static_cast<int>(count / 4);
+    contiguous_bf16_cast4<<<(groups + 255) / 256, 256, 0, stream>>>(
+        static_cast<const float4*>(in), static_cast<uint2*>(out), groups);
+    return musaGetLastError();
   }
   permute_heads_kernel<float, __mt_bfloat16>
       <<<tokens, kPermuteThreads, 0, stream>>>(
