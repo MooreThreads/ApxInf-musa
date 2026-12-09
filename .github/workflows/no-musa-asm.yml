@@ -18,3 +18,13 @@ jobs:
             echo "$hits"
             exit 1
           fi
+          scripts=$(git ls-files 'crates/apxinf-musa/aot/export_qint8_*.py')
+          if [ -n "$scripts" ]; then
+            echo "MUSA int8 export scripts are not allowed in this repository:"
+            echo "$scripts"
+            exit 1
+          fi
+          if git grep -n -I -E 'MOV[.]LD[.]LM[.]B32' -- . ':(exclude).github/workflows/no-musa-asm.yml'; then
+            echo "MUSA assembly instruction fragments are not allowed in this repository"
+            exit 1
+          fi
