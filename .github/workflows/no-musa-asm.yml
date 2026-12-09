@@ -1,0 +1,20 @@
+name: no-musa-asm
+
+on:
+  pull_request:
+  push:
+    branches: [musa-dev, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reject MUSA assembly
+        run: |
+          hits=$(git ls-files '*.asm')
+          if [ -d crates/apxinf-musa/kernels/asm ] || [ -n "$hits" ]; then
+            echo "MUSA assembly files are not allowed in this repository:"
+            echo "$hits"
+            exit 1
+          fi
