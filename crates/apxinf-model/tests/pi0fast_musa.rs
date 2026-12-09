@@ -267,17 +267,20 @@ const TERMINATOR_WRIST: &[u8] = include_bytes!("fixtures/pi0fast_terminator_wris
 /// (`Task: put the white mug on the left plate and put the yellow and white mug
 /// on the right plate, State: <32 bins>;\n`, then `Action: `), with the
 /// reference's own first 21 action ids appended to the prompt. Decoding from
-/// there emits `|` (235371) on its second step, i.e. the 23rd generated token,
-/// inside the 12-30 range real requests terminate in.
+/// there emits `|` (235371) on its second step; the from-zero run that supplied
+/// the seed reached `|` at its 23rd generated token, inside the 12-30 range
+/// real requests terminate in.
 ///
 /// The prompt is teacher-forced because this checkpoint's BF16 action stream
 /// leaves gaps of 0.01-0.2 between adjacent action ids on real frames, so a
 /// from-scratch decode forks between the reference and the port within the
 /// first few steps (`matches_the_torch_eager_reference_token_for_token` pins a
 /// step-146 fork on the synthetic frame for the same reason). Seeding the
-/// prompt with the reference's own ids keeps the comparison on the decidable
-/// tail, where the terminator's top-2 margin is 10.0. The fixture records the
-/// exact command, the prompt ids and the checkpoint/frame digests.
+/// prompt with the reference's own ids keeps the comparison on a recorded
+/// tail; `fixtures/pi0fast_terminator_trace.txt` logs every step's top two and
+/// gap (0.039 at step 0, 6.16 at the terminator) so its margins are auditable.
+/// The fixture records the exact command, the prompt ids, the seed's stage-1
+/// provenance and the checkpoint/frame digests.
 const TERMINATOR_REFERENCE: &str =
     include_str!("fixtures/pi0fast_reference_terminator.json");
 

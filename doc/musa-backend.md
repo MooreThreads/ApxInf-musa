@@ -112,12 +112,14 @@ synthetic prompt never emits it. `terminator_ends_the_stream_at_the_reference_st
 therefore uses a second fixture recorded from a real LIBERO frame, with the
 prompt teacher-forced: the policy's prompt for that episode plus `Action: `
 plus the reference's own first 21 action ids. Decoding from there, the
-reference emits `|` on its next step (the 23rd generated token, inside the
-12-30 range real requests terminate in), and the port reproduces that short
-stream exactly -- the teacher-forced tail has a top-2 margin of 10.0 there,
-unlike the from-zero stream. The same test pins the CUDA `max_new_tokens`
-rule: a budget ending one token before `|` cannot emit it, one more step
-includes it, and 0/257 are rejected. `stop_token_ends_the_decode_early`
+reference emits `|` on its second generated token; the from-zero run that
+supplied the seed reached `|` at its 23rd generated token, inside the 12-30
+range real requests terminate in. The port reproduces the short teacher-forced
+stream exactly. `pi0fast_terminator_trace.txt` records every step's top two and
+gap (0.039 at step 0, 6.16 at the terminator), so the margins behind that
+comparison are auditable instead of asserted. The same test pins the CUDA
+`max_new_tokens` rule: a budget ending one token before `|` cannot emit it, one
+more step includes it, and 0/257 are rejected. `stop_token_ends_the_decode_early`
 covers the same seam on the synthetic frame. Both fixtures record the exact
 command and the checkpoint/frame digests; `scripts/pi0fast_musa_compare.py`
 replays them through the Python binding, including the image-backed one.

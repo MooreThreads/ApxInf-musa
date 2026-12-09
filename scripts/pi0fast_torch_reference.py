@@ -25,10 +25,11 @@ The two are mathematically identical, but their BF16 reduction orders can pick
 different ids once a near-tied argmax comes up, so the cached stream is what
 isolates "cache vs recompute" from "port vs torch".
 
-The output records the checkpoint path, the exact command, the SHA-256 of the
-checkpoint (unless `--no-sha256`) and of each `--image-file`, and the script
-asserts that its hand-built PaliGemma config agrees with the checkpoint's
-LeRobot `config.json` on the fields that file declares.
+The output records the checkpoint (relative to `$APXINF_PI0FAST_CKPT` when it
+lives under it), the exact command, the SHA-256 of the checkpoint (unless
+`--no-sha256`) and of each `--image-file`, and the script asserts that its
+hand-built PaliGemma config agrees with the checkpoint's LeRobot `config.json`
+on the fields that file declares.
 
 Usage: `python scripts/pi0fast_torch_reference.py [--steps N] [--decode cache]
 [--no-sha256] [--out FILE]`. Needs torch (a MUSA build works on M1000),
@@ -350,6 +351,35 @@ def checkpoint_sha256(checkpoint: str) -> str:
     return file_sha256(str(checkpoint_file(checkpoint)))
 
 
+def checkpoint_label(checkpoint: str) -> str:
+    """Name the checkpoint without baking in this machine's absolute path.
+
+    Repo fixtures are recorded on a dev box whose checkpoint lives under
+    `$APXINF_PI0FAST_CKPT`; keeping the recorded command relative lets anyone
+    with the same checkpoint rerun it.
+    """
+    path = checkpoint_file(checkpoint)
+    root = os.environ.get("APXINF_PI0FAST_CKPT")
+    if root:
+        try:
+            relative = path.relative_to(Path(root))
+        except ValueError:
+            pass
+        else:
+            if str(relative) == ".":
+                return "$APXINF_PI0FAST_CKPT"
+            return f"$APXINF_PI0FAST_CKPT/{relative}"
+    return str(path)
+
+
+def recorded_command(checkpoint: str) -> str:
+    argv = sys.argv[:]
+    for index in range(len(argv) - 1):
+        if argv[index] == "--checkpoint":
+            argv[index + 1] = checkpoint
+    return " ".join(argv)
+
+
 def check_checkpoint_config(checkpoint: str, views: int, steps: int) -> None:
     """Cross-check the hand-built PaliGemma config against the LeRobot one.
 
@@ -437,10 +467,12 @@ def main() -> None:
         decode=args.decode,
         image_file=args.image_file,
     )
+    checkpoint = checkpoint_label(args.checkpoint)
     document = {
         "source": "transformers PaliGemma eager, FP32 patch embed + BF16 encoder, MUSA",
-        "checkpoint": str(checkpoint_file(args.checkpoint)),
-        "command": " ".join(sys.argv),
+        "checkpoint": checkpoint,
+        "checkpoint_env": "APXINF_PI0FAST_CKPT",
+        "command": recorded_command(checkpoint),
         "steps": args.steps,
         "input": {
             "views": VIEWS,
