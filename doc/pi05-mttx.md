@@ -82,8 +82,8 @@ prefix from the denoising loop by label. Adding them means calling
 `profiling::trace::range` at the port's own stage boundaries in
 `musa_pi05/model/`.
 
-Keep the ranges out of `adapters/`, `kernels/custom/` and `kernels/asm/` when
-adding them: those trees are hashed into `APXINF_KERNEL_BUILD_ID`, and a
+Keep the ranges out of `adapters/` and `kernels/custom/` when adding them:
+those trees are hashed into `APXINF_KERNEL_BUILD_ID`, and a
 host-side marker that moves the id retires a valid device cache and buries a
 false difference in every later "the id changed, so the kernels changed"
 reading.
