@@ -91,28 +91,17 @@ pub(super) fn forward(
             eps,
         )?;
         let qkv = apxinf_musa::kernels::gemm::bf16(runtime.context(), &z, &b.qkv_w)?;
-        let qkv =
-            apxinf_musa::kernels::elementwise::bias_bf16(runtime.context(), &qkv, Some(&b.qkv_b))?;
-        let (q, k, v) = apxinf_musa::kernels::elementwise::split_qkv_uneven_bf16(
-            runtime.context(),
-            &qkv,
-            hidden,
-            hidden,
-            hidden,
+        let parts = apxinf_musa::kernels::attention::split_qkv_bias_bf16(
+            runtime.context(), &qkv, Some(&b.qkv_b), heads, dim,
         )?;
-        let q = q.reshape(vec![n, heads, dim])?;
-        let k = k.reshape(vec![n, heads, dim])?;
-        let v = v.reshape(vec![n, heads, dim])?;
-        let q = apxinf_musa::ops::vision_axial_rope(runtime.context(), &q, &angles)?;
-        let k = apxinf_musa::ops::vision_axial_rope(runtime.context(), &k, &angles)?;
+        let q = apxinf_musa::ops::vision_axial_rope(runtime.context(), &parts.q, &angles)?;
+        let k = apxinf_musa::ops::vision_axial_rope(runtime.context(), &parts.k, &angles)?;
+        let v = parts.v;
         let attn = apxinf_musa::ops::vision_self_attention(runtime.context(), &q, &k, &v)?;
         let attn = apxinf_musa::kernels::gemm::bf16(runtime.context(), &attn, &b.proj_w)?;
-        let attn = apxinf_musa::kernels::elementwise::bias_bf16(
-            runtime.context(),
-            &attn,
-            Some(&b.proj_b),
+        x = apxinf_musa::kernels::fused::bias_then_residual_bf16(
+            runtime.context(), &attn, Some(&b.proj_b), &x,
         )?;
-        x = apxinf_musa::kernels::elementwise::add(runtime.context(), &x, &attn)?;
         let z = apxinf_musa::kernels::norm::layer_bf16(
             runtime.context(),
             &x,
@@ -123,9 +112,9 @@ pub(super) fn forward(
         let h1 = apxinf_musa::kernels::gemm::bf16(runtime.context(), &z, &b.fc1_w)?;
         let h1 = gelu_after_bias(runtime, &h1, &b.fc1_b)?;
         let h2 = apxinf_musa::kernels::gemm::bf16(runtime.context(), &h1, &b.fc2_w)?;
-        let h2 =
-            apxinf_musa::kernels::elementwise::bias_bf16(runtime.context(), &h2, Some(&b.fc2_b))?;
-        x = apxinf_musa::kernels::elementwise::add(runtime.context(), &x, &h2)?;
+        x = apxinf_musa::kernels::fused::bias_then_residual_bf16(
+            runtime.context(), &h2, Some(&b.fc2_b), &x,
+        )?;
         if weights.config.vision.deepstack_visual_indexes.contains(&i) {
             deep.push(x.clone());
         }

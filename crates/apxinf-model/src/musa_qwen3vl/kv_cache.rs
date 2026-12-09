@@ -7,6 +7,25 @@ pub(super) struct LayerCache {
     written: usize,
 }
 impl LayerCache {
+    pub(super) fn full_views(
+        &self,
+        cap: usize,
+        heads: usize,
+        dim: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let view = |b: &MusaBuffer| {
+            b.as_tensor(vec![cap, heads, dim].into(), DType::BF16)
+                .map_err(Error::Other)
+        };
+        Ok((view(&self.k)?, view(&self.v)?))
+    }
+    pub(super) fn advance_replay(&mut self, start: usize) -> Result<()> {
+        if self.written != start {
+            return Err(Error::Other("KV replay position mismatch".into()));
+        }
+        self.written += 1;
+        Ok(())
+    }
     /// Prior rows stay allocated but no longer belong to the new sequence.
     pub(super) fn rewind(&mut self) {
         self.written = 0;

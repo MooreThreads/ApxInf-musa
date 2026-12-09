@@ -88,10 +88,10 @@ struct Matmul {
   md::Tensor a, w, y;
   md::MatMul operation;
   Scratch scratch;
-  Matmul(int m,int n,int k,musaStream_t stream) : scratch(stream) {
+  Matmul(int m,int n,int k,bool nt,musaStream_t stream) : scratch(stream) {
     for(auto p:{&a,&w,&y}) check(p->SetType(md::Tensor::Type::BFLOAT16));
-    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({k,n})); check(y.SetNdInfo({m,n}));
-    check(operation.SetTranspose(false,false));
+    check(a.SetNdInfo({m,k})); check(w.SetNdInfo({nt ? n : k,nt ? k : n})); check(y.SetNdInfo({m,n}));
+    check(operation.SetTranspose(false,nt));
     check(operation.SetComputeMode(md::MatMul::ComputeMode::TENSOR));
     check(operation.SetAlpha(1)); check(operation.SetBeta(0));
     check(operation.SetDeterministic(true));
@@ -239,7 +239,7 @@ struct Greedy {
 struct Stream {
   md::Handle handle;
   std::unique_ptr<Greedy> greedy;
-  std::map<std::tuple<int,int,int>,std::unique_ptr<Matmul>> matmuls;
+  std::map<std::tuple<int,int,int,bool>,std::unique_ptr<Matmul>> matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8>> fp8_matmuls;
   std::map<std::tuple<int,int,int>,std::unique_ptr<MatmulFp8Bias>> fp8_bias_matmuls;
   std::map<std::tuple<int,int,int,int>,std::unique_ptr<Flash>> flashes;
@@ -362,19 +362,19 @@ extern "C" int apxinf_musa_mudnn_vision_rope(const void* x, void* y, const void*
 }
 
 extern "C" int apxinf_musa_mudnn_bf16_gemm(const void* a,const void* w,void* y,
- int m,int n,int k,musaStream_t stream) {
+ int m,int n,int k,bool nt,musaStream_t stream) {
  if(!a||!w||!y||m<=0||n<=0||k<=0) {
    record_failure(kStatusInvalidArgument, "muDNN BF16 GEMM");
    return kStatusInvalidArgument;
  }
  try {
-  auto& s=state(stream); auto key=std::make_tuple(m,n,k); auto it=s.matmuls.find(key);
+  auto& s=state(stream); auto key=std::make_tuple(m,n,k,nt); auto it=s.matmuls.find(key);
   if(it==s.matmuls.end()) {
     if(capturing(stream)) {
       record_failure(kStatusCaptureInProgress, "muDNN BF16 GEMM");
       return kStatusCaptureInProgress;
     }
-    it=s.matmuls.emplace(key,std::make_unique<Matmul>(m,n,k,stream)).first;
+    it=s.matmuls.emplace(key,std::make_unique<Matmul>(m,n,k,nt,stream)).first;
   }
   auto& p=*it->second; check(p.a.SetAddr(const_cast<void*>(a)));
   check(p.w.SetAddr(const_cast<void*>(w))); check(p.y.SetAddr(y)); p.scratch.cursor=0;

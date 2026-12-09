@@ -963,12 +963,32 @@ extern "C" musaError_t apxinf_musa_permute_heads_to_f32(
   return musaGetLastError();
 }
 
+namespace {
+__global__ void contiguous_bf16_cast4(const float4* input, uint2* output, int groups) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= groups) return;
+  const float4 v = input[i];
+  union { uint2 bits; __mt_bfloat16 bf[4]; } out;
+  out.bf[0] = __float2bfloat16(v.x); out.bf[1] = __float2bfloat16(v.y);
+  out.bf[2] = __float2bfloat16(v.z); out.bf[3] = __float2bfloat16(v.w);
+  output[i] = out.bits;
+}
+}
 extern "C" musaError_t apxinf_musa_permute_heads_from_f32(
     const void* in, void* out, int tokens, int heads, int dim,
     int tokens_per_batch, musaStream_t stream) {
   if (in == nullptr || out == nullptr || tokens <= 0 || heads <= 0 || dim <= 0 ||
       tokens_per_batch <= 0 || tokens % tokens_per_batch != 0) {
     return musaErrorInvalidValue;
+  }
+  // A single head has the same physical order in both layouts.
+  const int64_t count = int64_t(tokens) * dim;
+  if (heads == 1 && (dim == 384 || dim == 400) && count <= 2147483647 &&
+      aligned_to(in, 16) && aligned_to(out, 8)) {
+    const int groups = static_cast<int>(count / 4);
+    contiguous_bf16_cast4<<<(groups + 255) / 256, 256, 0, stream>>>(
+        static_cast<const float4*>(in), static_cast<uint2*>(out), groups);
+    return musaGetLastError();
   }
   permute_heads_kernel<float, __mt_bfloat16>
       <<<tokens, kPermuteThreads, 0, stream>>>(
@@ -2163,4 +2183,72 @@ extern "C" musaError_t apxinf_musa_quantize_f16_e4m3(
       static_cast<const __half*>(input), static_cast<uint8_t*>(output), count,
       inverse_scale);
   return musaGetLastError();
+}
+
+// One block per Q/K head, one thread per rotary pair. Materialize the
+// intermediate BF16 normalization rounding used by the unfused path.
+__global__ void graph_qk_norm_rotate_append(const __mt_bfloat16* q, const __mt_bfloat16* k,
+    const __mt_bfloat16* v, const __mt_bfloat16* qw, const __mt_bfloat16* kw,
+    __mt_bfloat16* qo, __mt_bfloat16* ck, __mt_bfloat16* cv, const uint32_t* slot,
+    const uint32_t* positions, int capacity, float eps, float theta, int sh, int sw) {
+  const int h=blockIdx.x, i=threadIdx.x;
+  const uint32_t token=*slot;
+  if(token >= (uint32_t)capacity) return;
+  const bool key=h>=32;
+  int row=key?h-32:h;
+  const auto* src=(key?k:q)+row*128;
+  const auto* weight=key?kw:qw;
+  const float a=__bfloat162float(src[i]), b=__bfloat162float(src[i+64]);
+  __shared__ float sums[64];
+  sums[i]=a*a+b*b;
+  __syncthreads();
+  for(int stride=32;stride;stride>>=1){if(i<stride)sums[i]+=sums[i+stride]; __syncthreads();}
+  const float inv=rsqrtf(sums[0]/128.f+eps);
+  const float x=__bfloat162float(__float2bfloat16(a*inv*__bfloat162float(weight[i])));
+  const float y=__bfloat162float(__float2bfloat16(b*inv*__bfloat162float(weight[i+64])));
+  const int axis=(i%3==1 && i<3*sh)?1:((i%3==2 && i<3*sw)?2:0);
+  const float angle=positions[axis]*powf(theta,-2.f*i/128.f);
+  const float co=cosf(angle), si=sinf(angle);
+  const size_t off=(size_t)token*1024+row*128;
+  auto* dst=key?ck+off:qo+row*128;
+  dst[i]=__float2bfloat16(__fsub_rn(__fmul_rn(x,co),__fmul_rn(y,si)));
+  dst[i+64]=__float2bfloat16(__fadd_rn(__fmul_rn(y,co),__fmul_rn(x,si)));
+  if(key){cv[off+i]=v[row*128+i]; cv[off+i+64]=v[row*128+i+64];}
+}
+
+static musaError_t launch_graph_attention(const __mt_bfloat16* q, __mt_bfloat16* cache_k,
+    __mt_bfloat16* cache_v, __mt_bfloat16* out, const uint32_t* pos,
+    int capacity, int heads, int kv_heads, int dim, musaStream_t stream) {
+  const char* warp = std::getenv("APXINF_QWEN3VL_GRAPH_WARP_ATTN");
+  if(dim==128 && warp && std::strcmp(warp,"1")==0){
+    graph_decode_warp128<<<heads,32,0,stream>>>(q,cache_k,cache_v,out,pos,capacity,heads,kv_heads);
+    return musaGetLastError();
+  }
+  const int tiles = 1 + (dim - 1) / kGraphDecodeThreads;
+  graph_decode_gqa<<<heads * tiles, kGraphDecodeThreads, 0, stream>>>(
+      q, cache_k, cache_v, out, pos, capacity, heads, kv_heads, dim);
+  return musaGetLastError();
+}
+
+extern "C" musaError_t apxinf_musa_graph_post_gqa(const __mt_bfloat16* q,const __mt_bfloat16* k,
+    const __mt_bfloat16* v,const __mt_bfloat16* qw,const __mt_bfloat16* kw,__mt_bfloat16* qo,
+    __mt_bfloat16* ck,__mt_bfloat16* cv,__mt_bfloat16* out,const uint32_t* slot,const uint32_t* positions,
+    int capacity,float eps,float theta,int sh,int sw,musaStream_t stream){
+  graph_qk_norm_rotate_append<<<40,64,0,stream>>>(q,k,v,qw,kw,qo,ck,cv,slot,positions,capacity,eps,theta,sh,sw);
+  auto status=musaGetLastError();
+  if(status!=musaSuccess)return status;
+  return launch_graph_attention(qo,ck,cv,out,slot,capacity,32,8,128,stream);
+}
+
+extern "C" musaError_t apxinf_musa_graph_decode_gqa(
+    const __mt_bfloat16* q, const __mt_bfloat16* k, const __mt_bfloat16* v,
+    __mt_bfloat16* cache_k, __mt_bfloat16* cache_v, __mt_bfloat16* out,
+    const uint32_t* pos, int capacity, int heads, int kv_heads, int dim,
+    musaStream_t stream) {
+  const int width = kv_heads * dim;
+  graph_append_kv<<<1 + (width - 1) / kThreads, kThreads, 0, stream>>>(
+      k, v, cache_k, cache_v, pos, capacity, width);
+  musaError_t status = musaGetLastError();
+  if (status != musaSuccess) return status;
+  return launch_graph_attention(q,cache_k,cache_v,out,pos,capacity,heads,kv_heads,dim,stream);
 }

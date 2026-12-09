@@ -274,3 +274,77 @@ __global__ void qkv_split_bias_bf16_vector8_kernel(
     }
   }
 }
+
+// The append and attention are separate stream-ordered nodes: query heads
+// sharing a KV head must all see the new row before computing their scores.
+__global__ void graph_append_kv(const __mt_bfloat16* k, const __mt_bfloat16* v,
+                                __mt_bfloat16* cache_k, __mt_bfloat16* cache_v,
+                                const uint32_t* pos, int capacity, int width) {
+  const uint32_t row = *pos;
+  if (row >= capacity) return;
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < width) {
+    cache_k[int64_t(row) * width + i] = k[i];
+    cache_v[int64_t(row) * width + i] = v[i];
+  }
+}
+
+// One block computes 128 output columns of a query head. Online softmax
+// keeps only one weighted sum per lane; no scores or dynamic scratch buffers.
+constexpr int kGraphDecodeThreads = 128;
+__global__ void graph_decode_gqa(const __mt_bfloat16* q, const __mt_bfloat16* k,
+                                 const __mt_bfloat16* v, __mt_bfloat16* out,
+                                 const uint32_t* pos, int capacity, int heads,
+                                 int kv_heads, int dim) {
+  const int head = blockIdx.x % heads;
+  const int lane = threadIdx.x;
+  const int col = (blockIdx.x / heads) * kGraphDecodeThreads + lane;
+  const uint32_t last = *pos;
+  const int64_t base = int64_t(head) * dim;
+  if (last >= capacity) {
+    if (col < dim) out[base + col] = __float2bfloat16(0.f);
+    return;
+  }
+  __shared__ float warp_dots[kGraphDecodeThreads / 32];
+  float maximum = -INFINITY, sum = 0.f, weighted = 0.f;
+  const float scale = rsqrtf(float(dim));
+  for (uint32_t t = 0; t <= last; ++t) {
+    const int64_t row = (int64_t(t) * kv_heads + head / (heads / kv_heads)) * dim;
+    float dot = 0.f;
+    for (int64_t j = lane; j < dim; j += kGraphDecodeThreads)
+      dot += __bfloat162float(q[base + j]) * __bfloat162float(k[row + j]);
+    for (int delta = 16; delta; delta >>= 1)
+      dot += __shfl_xor_sync(0xffffffffu, dot, delta);
+    if ((lane & 31) == 0) warp_dots[lane >> 5] = dot;
+    __syncthreads();
+    const float score = (warp_dots[0] + warp_dots[1] + warp_dots[2] + warp_dots[3]) * scale;
+    __syncthreads();
+    const float next = fmaxf(maximum, score);
+    const float old_weight = apxinf_exp_f(maximum - next);
+    const float weight = apxinf_exp_f(score - next);
+    sum = sum * old_weight + weight;
+    if (col < dim) weighted = weighted * old_weight + weight * __bfloat162float(v[row + col]);
+    maximum = next;
+  }
+  if (col < dim) out[base + col] = __float2bfloat16(weighted / sum);
+}
+
+// One warp per query head. For d=128 every lane owns four dimensions;
+// the dot product and online softmax need no inter-warp barriers.
+__global__ void graph_decode_warp128(const __mt_bfloat16* q,const __mt_bfloat16* k,
+    const __mt_bfloat16* v,__mt_bfloat16* out,const uint32_t* pos,int cap,int heads,int kh){
+  const int head=blockIdx.x, lane=threadIdx.x; const uint32_t last=*pos;
+  float query[4], acc[4]={}, mx=-INFINITY, sum=0.f;
+  for(int i=0;i<4;++i) query[i]=__bfloat162float(q[head*128+lane+i*32]);
+  if(last < (uint32_t)cap) for(uint32_t t=0;t<=last;++t){
+    const int64_t row=((int64_t)t*kh+head/(heads/kh))*128+lane;
+    float dot=0.f;
+    for(int i=0;i<4;++i)dot+=query[i]*__bfloat162float(k[row+i*32]);
+    for(int d=16;d;d>>=1)dot+=__shfl_xor_sync(0xffffffffu,dot,d);
+    const float score=dot*rsqrtf(128.f), next=fmaxf(mx,score);
+    const float a=apxinf_exp_f(mx-next),b=apxinf_exp_f(score-next);
+    sum=sum*a+b;mx=next;
+    for(int i=0;i<4;++i)acc[i]=acc[i]*a+b*__bfloat162float(v[row+i*32]);
+  }
+  for(int i=0;i<4;++i)out[head*128+lane+i*32]=__float2bfloat16(sum?acc[i]/sum:0.f);
+}

@@ -40,6 +40,7 @@ impl NativeQwenWeights {
         let mut text = self.text;
         text.token_embedding = copy(runtime, &text.token_embedding)?;
         text.output_norm_weight = copy(runtime, &text.output_norm_weight)?;
+        text.head_nt=text.head_nt.as_ref().map(|t|copy(runtime,t)).transpose()?;
         let lm_head = copy(runtime, &self.lm_head)?;
         if text.lm_head.is_some() {
             text.lm_head = Some(lm_head.clone());
@@ -49,6 +50,8 @@ impl NativeQwenWeights {
             layer.wq = copy(runtime, &layer.wq)?;
             layer.wk = copy(runtime, &layer.wk)?;
             layer.wv = copy(runtime, &layer.wv)?;
+            layer.wo_nt=layer.wo_nt.as_ref().map(|t|copy(runtime,t)).transpose()?;
+            layer.w_qkv_nt = layer.w_qkv_nt.as_ref().map(|w| copy(runtime, w)).transpose()?;
             layer.wo = copy(runtime, &layer.wo)?;
             layer.q_norm_weight = copy(runtime, &layer.q_norm_weight)?;
             layer.k_norm_weight = copy(runtime, &layer.k_norm_weight)?;
@@ -56,6 +59,8 @@ impl NativeQwenWeights {
             layer.w_gate = copy(runtime, &layer.w_gate)?;
             layer.w_up = copy(runtime, &layer.w_up)?;
             layer.w_down = copy(runtime, &layer.w_down)?;
+            layer.w_gate_up_nt = layer.w_gate_up_nt.as_ref().map(|w|copy(runtime,w)).transpose()?;
+            layer.w_down_nt = layer.w_down_nt.as_ref().map(|w| copy(runtime, w)).transpose()?;
         }
         let mut vision = self.vision;
         vision.patch_embed_weight = copy(runtime, &vision.patch_embed_weight)?;

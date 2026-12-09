@@ -32,6 +32,39 @@ pub fn gemm_bf16(ctx: &MusaContext, activation: &Tensor, weight: &Tensor) -> Res
     Ok(output)
 }
 
+/// Single BF16 row times contiguous output-major weights: `[1,K] @ [N,K]^T`.
+pub fn bf16_gemv_nt(ctx: &MusaContext, x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    let (m, k) = require_matrix_bf16(ctx, x, "gemv_nt", "activation")?;
+    let (n, wk) = require_matrix_bf16(ctx, weight, "gemv_nt", "weight")?;
+    if m != 1 || k != wk {
+        return Err(Error::Other(format!(
+            "invalid gemv_nt shapes [{m},{k}], [{n},{wk}]"
+        )));
+    }
+    #[cfg(apxinf_musa_available)]
+    {
+        crate::workspace::note_shape(crate::workspace::OperationShape::Gemm { m, n, k })?;
+        let out = matrix_tensor(ctx, m, n, bf16_output(ctx, m, n)?);
+        let status = unsafe {
+            ffi::custom::apxinf_musa_mudnn_bf16_gemm(
+                tensor_ptr(x)?,
+                tensor_ptr(weight)?,
+                tensor_ptr(&out)?,
+                1,
+                checked_i32("gemv_nt", "n", n)?,
+                checked_i32("gemv_nt", "k", k)?,
+                true,
+                ctx.stream().handle(),
+            )
+        };
+        ffi::custom::check_mudnn(status, || format!("muDNN BF16 NT GEMV {n}x{k}"))
+            .map_err(musa_error)?;
+        Ok(out)
+    }
+    #[cfg(not(apxinf_musa_available))]
+    Err(native_unavailable("gemv_nt"))
+}
+
 /// Write `[M, K] @ [K, N] -> [M, N]` into a caller-provided output.
 pub fn gemm_bf16_into(
     ctx: &MusaContext,
@@ -201,6 +234,7 @@ fn dispatch(
                 m,
                 n,
                 k,
+                false,
                 ctx.stream().handle(),
             )
         };
@@ -653,5 +687,30 @@ mod policy_tests {
             choose_bf16(None, false, false, 11, 1024, 1024).expect("the default is allowed"),
             Bf16Choice::Miss
         );
+    }
+}
+
+#[cfg(test)]
+mod nt_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires MUSA hardware"]
+    fn contiguous_output_rows_contract_over_k() -> Result<()> {
+        let ctx = MusaContext::new(0)?;
+        let upload = |rows, cols, data: &[f32]| {
+            let values = data
+                .iter()
+                .copied()
+                .map(half::bf16::from_f32)
+                .collect::<Vec<_>>();
+            crate::transfers::to_device(&Tensor::from_bf16(vec![rows, cols], &values)?, 0)
+        };
+        let x = upload(1, 2, &[2., 3.])?;
+        let nk = upload(2, 2, &[1., 4., 5., 9.])?;
+        let y = bf16_gemv_nt(&ctx, &x, &nk)?;
+        ctx.synchronize()?;
+        assert_eq!(crate::transfers::to_cpu(&y)?.to_f32_vec()?, [14., 37.]);
+        Ok(())
     }
 }

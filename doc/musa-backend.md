@@ -14,6 +14,16 @@ executor (`Qwen3VlMusaExecutor::load`), not wired into `AutoModel`, the CLI or
 the Python binding, so Qwen3-VL 2B has no MUSA entry point yet; graph capture
 and GPU token sampling are also unsupported.
 
+## Qwen3-VL graph decode: optional BF16 down projection
+
+Set `APXINF_QWEN3VL_GRAPH_DOWN_NT=1` **before loading the executor** to
+retain the contiguous checkpoint rows for BF16 `[4096, 12288]` down projections.
+Only single-token graph decode uses them (`set_decode_graph_enabled(true)`);
+muDNN computes `[1, K] @ [N, K]^T`. Prefill and eager decode continue to use
+the original GEMM. The extra copy costs 96 MiB per eligible layer (3.375 GiB
+for all 36 Qwen3-VL-8B layers), even if graph decode is never enabled. Leave
+the variable unset for the original memory footprint and dispatch.
+
 ## Enabling it
 
 `musa` is an additive feature. It coexists with the other backends in one
