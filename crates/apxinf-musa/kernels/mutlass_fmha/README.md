@@ -10,13 +10,11 @@ launches them. No MATE install, no `tvm_ffi`, no JIT at build or run time.
 
 ## Why there is no small artifact here
 
-`kernels/asm/` could vendor three rendered `.asm` files and be done, because
-MP22 has an assembly path. mp_31 does not, for this shape:
+mp_31 has no small prebuilt artifact for this shape:
 
-* MATE's published mubin map carries 16 attention kernels and all of them are
-  head dimension 128 or 192x128. `_check_valid_asm_input` refuses 256 outright
-  (`headdim_qk == headdim_v and headdim_qk <= 128`, or `192`/`128`), so nothing
-  is fetched and nothing is refused for being absent.
+* MATE's published kernel map carries 16 attention kernels and all of them are
+  head dimension 128 or 192x128, so head dimension 256 is refused outright
+  rather than fetched.
 * The only d256 route MATE has on this target is the MUTLASS template in
   `mate/jit/attention/fmha/fmha_fwd.py`, which renders a `.mu` and compiles it
   with `mcc` + ninja on first call. Its `CONFIG_TABLE` lists `(256, 256)`.

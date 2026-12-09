@@ -429,8 +429,8 @@ The kernel predicates cover 129/141/145/255/256 tokens; end-to-end validation
 is limited to the measured 145-token profile. Shapes outside an exact
 optimization predicate remain on the model-neutral GEMM, attention,
 normalization, and RoPE fallbacks; 145 is a measured profile, not a required
-constant. MUSA-specific assembly images are selected inside the backend
-dispatcher and never by model-layer kernel names.
+constant. Kernel selection happens inside the backend dispatcher and never by
+model-layer kernel names.
 
 On MUSA, the shared LIBERO evaluator uses the GR00T state adapter and the
 checkpoint's official processor:

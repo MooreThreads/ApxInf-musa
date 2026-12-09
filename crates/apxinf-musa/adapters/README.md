@@ -4,24 +4,23 @@ This directory is the MUSA/C++ host boundary consumed by Rust FFI. It mirrors
 `crates/apxinf-cuda/adapters/` in structure and responsibility; the toolchain
 underneath is `mcc` instead of `nvcc`.
 
-MP22 decode and selected NN encode GEMMs are native: `asm_gemm_adapter.mu` loads the vendored NN/NT
-images built into `mubin_images.h`. Gate/up retains KN layout, other decode
-weights are transposed once by the same adapter. Eager and capture use the
-same tile selection and engine stream, without Python or a MATE library.
-Registered language KN weights additionally use measured M=522 encode tiles;
-other encode shapes retain vendor dispatch. Grid order is stored per image.
-See `../kernels/asm/README.md` for provenance and the full epilogue ABI.
+MP22 decode and selected NN encode GEMMs have native adapters in this tree,
+but their kernel images are not shipped, so those routes report an empty image
+if reached. Gate/up retains KN layout, other decode weights are transposed once
+by the same adapter. Eager and capture use the same tile selection and engine
+stream, without Python or a MATE library. Registered language KN weights
+additionally use measured M=522 encode tiles; other encode shapes retain
+vendor dispatch. Grid order is stored per image.
 
 - `mublas_adapter.mu` owns the mublas handle and the stable C ABI for the BF16
   GEMM operator. It is the one adapter that documents why it uses the API it
   does: `mublasLtMatmul` paired every launch with a `copyMatrixColMajorTiled`
   kernel, and `mublasGemmEx` does not.
-- `mubin_fa_adapter.mu` owns the driver-API side of the MP22 attention assembly:
-  loading the three `muModuleLoadData` images `build.rs` produces from
-  `kernels/asm/`, the device metadata the kernels take, and the split-KV
-  workspace. It is also where the split-KV merge kernel lives, because that
-  kernel is device code the assembly does not contain but whose constants are
-  tied to the assembly's layout.
+- `mubin_fa_adapter.mu` owns the driver-API side of the MP22 attention route:
+  loading the three `muModuleLoadData` images `build.rs` produces (not shipped
+  in this tree), the device metadata the kernels take, and the split-KV
+  workspace. It is also where the split-KV merge kernel lives; its constants
+  are tied to the image layout.
 - `mutlass_fa_adapter.mu` is the same boundary for the vendored mp_31 FMHA in
   `kernels/mutlass_fmha/`: the two `cu_seqlens` arrays those kernels take, the
   LSE buffer their epilogue writes, and a capture guard, because the first touch
@@ -63,7 +62,6 @@ here. Those trees are not all read the same way:
 |---|---|---|
 | `adapters` | top level | `*.mu` |
 | `kernels/custom` | top level | nothing — `.cuh` headers, pulled in by `#include` |
-| `kernels/asm` | top level | nothing — `llvm-mc` and `lld` take it |
 | `kernels/mutlass_fmha` | **recursive** | `*.mu`, with the vendor's flags |
 
 The last row is the one exception to this crate's own build rules. Its sources

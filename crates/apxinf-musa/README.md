@@ -11,10 +11,10 @@ Installing the MUSA driver and SDK on an M1000 is covered by Moore Threads'
 | Build contract (`build.rs`, `MUSA_PATH`, optional toolkit) | in place |
 | `musa` / `mttx` features | in place |
 | Device runtime (context, stream, buffer, transfers, workspace, graph) | in place |
-| Native kernel facades and W8A8 GEMM | in place |
+| Native kernel facades | in place |
 | Typed-operator facade (`ops`) | in place |
 | PI0.5 BF16 port | in place (`crates/apxinf-model/src/musa_pi05/`) |
-| PI0.5 INT8 (W8A8) routes | in place: `int8_dynamic` and `int8_dynamic_no_encode`, fused GeGLU quantization, NN/NT decode images |
+| PI0.5 INT8 (W8A8) routes | unavailable in this tree: the native kernels are not shipped, so the route reports a kernel gap unless a vendor path covers the shape |
 | PI0.5 FP8 (static E4M3) route | in place on mp_31: muDNN FP8 MatMul, calibration and `uniform:<scale>` bring-up; mp_22 reports the gap |
 | GR00T N1.7 BF16 port | in place (`crates/apxinf-model/src/musa_gr00t/`), mp_22 and mp_31 |
 | GR00T N1.7 static FP8 route | in place on mp_31 |

@@ -84,33 +84,26 @@ GR00T N1.7 is model-core p50. Measured p50 by precision:
 
 | Model | Device | Precision | p50 | Accuracy |
 |---|---|---|---:|---|
-| PI0.5 | M1000 `mp_22` | `bf16`, graph | 456.41 ms | cosine 0.99996157 |
-| PI0.5 | M1000 `mp_22` | `int8_dynamic`, graph+tactics | **306.13 ms** | cosine 0.99936157 |
 | PI0.5 | MTT S5000 `mp_31` | `bf16`, graph | 35.05 ms | cosine 0.99995741 |
 | PI0.5 | MTT S5000 `mp_31` | `fp8_static`, graph | **21.88 ms** | cosine 0.99931780 |
-| GR00T N1.7 | M1000 `mp_22` | `bf16`, require-graph | 269.0079 ms | cosine 0.99999710 |
 | GR00T N1.7 | MTT S5000 `mp_31` | `bf16`, require-graph | 21.8372 ms | cosine 0.99999597 |
 | GR00T N1.7 | MTT S5000 `mp_31` | `fp8`, require-graph | **16.0338 ms** | cosine 0.99994476 |
 
 Conditions:
 
 - PI0.5: warmup 5 / samples 20, 10 PaliGemma tokens, 10 flow steps, action
-  horizon 10; M1000 and S5000 both measured 2026-12-05.
+  horizon 10; S5000 measured 2026-12-05.
 - GR00T: warmup 10 / iterations 100, 3 repetitions, 145-token preprocessed fixture;
-  M1000 and S5000 both measured 2026-12-05.
-- M1000 data: MTT E300 64 GB module with compute-only high-performance mode
-  enabled; the card held ~6.4 GiB at measurement time (preflight busy, 0%
-  utilization). S5000 results on an idle card.
-- Kernel build id: `musa-kb3-c843cd1fd1b9bc8fc12ce5b88d950665` (M1000),
-  `musa-kb3-beb000d8664d26d79e9d05cefaf4730c` (S5000).
-- Tactics: `configs/tuning/musa/m1000-mp22/tactics.json` (8 records, sha256
-  `1d6c8050…`); `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
-  sha256 `3f3abc13…`). Both files were regenerated on their target machines
-  with the new kernel build id: the S5000 PI0.5 autotune produced the 18
-  PI0.5 records, and the GR00T BF16 autotune merged the 30 GR00T records into
-  the same file.
+  S5000 measured 2026-12-05.
+- S5000 results on an idle card.
+- Kernel build id: `musa-kb3-beb000d8664d26d79e9d05cefaf4730c` (S5000).
+- Tactics: `configs/tuning/musa/mtt-s5000-mp31/tactics.json` (48 records,
+  sha256 `3f3abc13…`). The file was regenerated on its target machine with
+  the new kernel build id: the S5000 PI0.5 autotune produced the 18 PI0.5
+  records, and the GR00T BF16 autotune merged the 30 GR00T records into the
+  same file.
 - Accuracy gate: PI0.5 needs cosine ≥ 0.999; GR00T's recorded gates pass 12/12.
-- PI0.5 still misses 16.67 ms / 60 Hz on both devices. GR00T N1.7 FP8 passes
+- PI0.5 still misses 16.67 ms / 60 Hz on S5000. GR00T N1.7 FP8 passes
   60 Hz with +0.6329 ms margin.
 
 Result records use `apxinf.pi05.latency.v2` and
@@ -124,8 +117,8 @@ reader can check against the tree.
 `crate::pi05`. The BF16 layers follow the upstream operator order and rounding
 points; the INT8 and FP8 routes are described below. Immutable weights are
 registered once at load by `prepare_assembly_weights`; there is no per-call
-candidate cache. Decode GEMMs use the MP22 assembly tiles and the encode path
-takes the registered variant; both are prepared at load. Per-step modulation is
+candidate cache. The encode path takes the registered variant; it is prepared
+at load. Per-step modulation is
 a model constant built once at load, which is also what makes it safe to
 capture.
 
@@ -135,10 +128,11 @@ benchmark's default is `prefer-graph`, and the published numbers use
 
 ### INT8 (W8A8)
 
-`model_variant=int8_dynamic` and `int8_dynamic_no_encode` run the W8A8 route.
+`model_variant=int8_dynamic` and `int8_dynamic_no_encode` name the W8A8 route.
 `auto` never selects INT8: whether a projection can be quantized is a per-shape
-question. The route is measured on `mp_22`; `mp_31`'s 8-bit route is static FP8.
-The port adds:
+question. The native kernels for this route are not shipped in this tree, so
+the route reports a kernel gap unless a vendor path covers the shape; `mp_31`'s
+8-bit route is static FP8. The port adds:
 
 - FP16 dequantization scales with a 512-entry zero pad, rendered once by the
   weight packer; the row quantizer writes the activation half in the same form.
@@ -147,8 +141,7 @@ The port adds:
 - Language-layer RMSNorm and vision-layer normalization fuse into the row
   quantizer; fused producers are used only when the consuming projection is
   quantized and the width/alignment matches.
-- NN/NT decode images rendered from the BF16 GEMM template; gate/up's KN weight
-  copy is packed once at load.
+- Gate/up's KN weight copy is packed once at load.
 - A projection no tile serves keeps BF16 arithmetic: the ViT patch embedding
   (`k = 588`), the action input and the action head; the ViT MLP is zero padded
   from 4304 to 4352.
@@ -178,8 +171,7 @@ line per successful plan.
 ### FP8 (static E4M3)
 
 `model_variant=fp8_static` is the `mp_31` route. `mp_22` refuses it before
-weights load: its 8-bit tensor-core path is INT8 `s8mma` assembly, it has no
-E4M3 MMA, and the port has no emulation fallback. The loader rejects
+weights load: it has no E4M3 MMA, and the port has no emulation fallback. The loader rejects
 `fp8_static` when `FP8_ROUTE` is `unsupported` or the device family is not
 `mp_31`; the FP8 kernel additionally requires `MusaArchFamily::has_native_fp8`.
 
@@ -206,15 +198,16 @@ BF16 graph, cosine 0.99931780. It still misses 16.67 ms / 60 Hz.
 
 ## TileLang operators
 
-Assembly, MUSA-C and the vendor libraries are the standing operator sources;
-TileLang adds a fourth, generated. `crates/apxinf-musa/kernels/tilelang/` holds
+MUSA-C and the vendor libraries are the standing operator sources; TileLang
+adds another, generated. `crates/apxinf-musa/kernels/tilelang/` holds
 the definitions, and `tools/tilelang/gen.py` (driven from `build.rs`) compiles
 them and emits the shape-exact `TILELANG_GEMMS` inventory. TileLang is opt-in:
 `--features tilelang` (or `musa-tilelang` through the model layer) enables it,
 and a missing toolchain with the feature on is a hard error. `tools/tilelang/gen.py`
 is part of the kernel build id, so changing the generator changes the id even
-though the recipes are generated. At run time `launch_quantized` consults the table before the assembly tiles;
-`APXINF_TILELANG=off` empties the route without a rebuild. See
+though the recipes are generated. At run time `launch_quantized` consults the
+table before the native GEMM routes; `APXINF_TILELANG=off` empties the route
+without a rebuild. See
 [TileLang kernels](tilelang-kernels.md).
 
 ## GR00T N1.7 on MUSA
